@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyNetwork "github.com/moby/moby/api/types/network"
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
@@ -23,8 +25,49 @@ const (
 	InternalResourceLabel = "com.getarcaneapp.internal.resource"
 	HiddenResourceLabel   = "com.getarcaneapp.arcane.hidden"
 	LabelArcaneUpgrader   = "com.getarcaneapp.arcane.upgrader"
+	UpgraderAlias         = "arcane-upgrader"
 	mountInfoPath         = "/proc/self/mountinfo"
 )
+
+func UpgraderNetworking(networkMode mobyContainer.NetworkMode) *mobyNetwork.NetworkingConfig {
+	if networkMode == "" || !networkMode.IsUserDefined() {
+		return nil
+	}
+	return &mobyNetwork.NetworkingConfig{
+		EndpointsConfig: map[string]*mobyNetwork.EndpointSettings{
+			string(networkMode): {Aliases: []string{UpgraderAlias}},
+		},
+	}
+}
+
+// HelperSecurityOpt inherits the current container's SecurityOpt slice and
+// appends "label=disable" on non-privileged SELinux hosts when no label option
+// is already configured, allowing short-lived helper containers to access the
+// Docker socket.
+func HelperSecurityOpt(
+	ctx context.Context,
+	hostConfig *mobyContainer.HostConfig,
+	queryInfo func(context.Context) (mobyClient.SystemInfoResult, error),
+) []string {
+	cfg := kit.FromPtr(hostConfig)
+	securityOpt := slices.Clone(cfg.SecurityOpt)
+	// On SELinux-enforcing hosts the socket is container_var_run_t, so without a label opt helper containers exit with EACCES.
+	if cfg.Privileged || slices.ContainsFunc(securityOpt, func(opt string) bool {
+		return strings.HasPrefix(strings.TrimSpace(opt), "label")
+	}) || queryInfo == nil {
+		return securityOpt
+	}
+
+	infoResult, infoErr := queryInfo(ctx)
+	if infoErr != nil {
+		slog.DebugContext(ctx, "Failed to query daemon info for SELinux detection", "error", infoErr)
+		return securityOpt
+	}
+	if slices.Contains(infoResult.Info.SecurityOptions, "name=selinux") {
+		securityOpt = append(securityOpt, "label=disable")
+	}
+	return securityOpt
+}
 
 func CurrentContainerID() (string, error) {
 	return currentContainerID(cgroup.CurrentContainerID, func() (string, error) {
