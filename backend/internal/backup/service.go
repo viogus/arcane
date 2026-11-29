@@ -1229,7 +1229,7 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 				if !r.AllowCreateWithID {
 					return fmt.Errorf("%s backup policy not found", r.Domain)
 				}
-				policy = Policy{BaseModel: database.BaseModel{ID: updateID}, SubjectKind: r.Kind, SubjectID: r.SubjectID}
+				policy = Policy{BaseModel: database.BaseModel{ID: updateID}, SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx)}
 			}
 			if _, duplicate := kept[updateID]; duplicate {
 				return fmt.Errorf("duplicate %s backup policy", r.Domain)

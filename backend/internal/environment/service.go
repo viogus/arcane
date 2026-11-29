@@ -922,6 +922,11 @@ func (s *EnvironmentService) ListActiveRemoteEnvironments(ctx context.Context) (
 		}
 	}
 
+	// Docker-host environments are served in-process against their Docker API endpoint rather than
+	// through an agent tunnel, so agent-proxy fan-out callers must not treat them as remote agents.
+	environments = slices.DeleteFunc(environments, func(env Environment) bool {
+		return env.IsDockerHost()
+	})
 	slices.SortFunc(environments, func(a, b Environment) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
