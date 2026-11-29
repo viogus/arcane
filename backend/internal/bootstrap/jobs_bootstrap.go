@@ -161,8 +161,9 @@ func startJobScheduler(p startJobSchedulerParams) {
 			}
 			p.GitOpsSync.RegisterAutoSyncJobsOnStartup(ctx)
 			p.GitOpsSync.SubscribeProjectFileChanges()
-			// Image polling only checks the manager's own Docker images.
-			if p.Config.LocalDockerEnabled {
+			// Manager mode still runs ImageUpdateWatcher when local Docker is disabled so docker-host
+			// environments continue receiving scheduled image update checks.
+			if p.Config.LocalDockerEnabled || !p.Config.AgentEnabled {
 				if registerBusWatcherErr := p.Scheduler.RegisterBusWatcher(p.ImageUpdateWatcher, true); registerBusWatcherErr != nil {
 					return registerBusWatcherErr
 				}
@@ -174,7 +175,7 @@ func startJobScheduler(p startJobSchedulerParams) {
 			if _, submitErr := p.Coordinator.Submit(ctx, types.SchedulerRequest{JobID: p.Analytics.Name(), EnvironmentID: "0", Trigger: "startup"}); submitErr != nil {
 				slog.WarnContext(ctx, "Failed to submit startup job", "job", p.Analytics.Name(), "error", submitErr)
 			}
-			if p.Config.LocalDockerEnabled {
+			if p.Config.LocalDockerEnabled && !p.Config.BackupsDisabled {
 				if _, submitErr := p.Coordinator.Submit(ctx, types.SchedulerRequest{JobID: scheduler.ProjectBackupDiscoveryJobName, EnvironmentID: "0", Trigger: "startup"}); submitErr != nil {
 					slog.WarnContext(ctx, "Failed to submit startup job", "job", scheduler.ProjectBackupDiscoveryJobName, "error", submitErr)
 				}
@@ -288,7 +289,10 @@ func registerJobs(params registerJobsParams) error {
 		params.UpgradeLogCleanup,
 	}
 	if params.Config.LocalDockerEnabled {
-		jobs = append(jobs, params.PruningVolumeHelper, params.BackupRepositoryPrune, params.ProjectDiscovery)
+		jobs = append(jobs, params.PruningVolumeHelper)
+		if !params.Config.BackupsDisabled {
+			jobs = append(jobs, params.BackupRepositoryPrune, params.ProjectDiscovery)
+		}
 	}
 	for _, job := range jobs {
 		if err := params.Scheduler.RegisterJob(job); err != nil {

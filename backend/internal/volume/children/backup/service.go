@@ -781,7 +781,7 @@ func (s *Service) expiredUnmanagedBackupIDs(ctx context.Context, sweep types.Unm
 	var candidates []unmanagedCandidate
 	if loadErr := s.deps.DB.WithContext(ctx).Table("volume_backups").
 		Select("id", "volume_name", "COALESCE(policy_id, '') AS policy_id", "trigger").
-		Where("status <> ? AND trigger <> ? AND remote_instance_id = ''", types.VolumeBackupStatusRunning, types.VolumeBackupTriggerSafety).
+		Where("environment_id = ? AND status <> ? AND trigger <> ? AND remote_instance_id = ''", envcontext.EnvironmentIDOrDefault(ctx), types.VolumeBackupStatusRunning, types.VolumeBackupTriggerSafety).
 		Find(&candidates).Error; loadErr != nil {
 		return nil, fmt.Errorf("failed to load volume backups: %w", loadErr)
 	}

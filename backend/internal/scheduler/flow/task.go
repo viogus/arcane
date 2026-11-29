@@ -22,7 +22,9 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/jsonx"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/types/v3"
 )
 
@@ -148,6 +150,12 @@ func (e *Engine) standaloneContext(ctx context.Context, binding Binding) (contex
 		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("load instance %s progress: %w", binding.RootID, err))
 	}
 	ctx = activitylib.WithActivityBatchID(ctx, binding.RootID)
+	if e.coordinator != nil {
+		ctx = e.coordinator.ScopeContext(ctx, run.EnvironmentID)
+		if run.EnvironmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
+			return nil, fmt.Errorf("%w: environment %s is not a configured docker-host target", actor.ErrJobPermanentFailure, run.EnvironmentID)
+		}
+	}
 	return jobcontext.WithExecution(ctx, run, func(target types.TargetOutcome) error {
 		defer e.evidence.Lock(binding.RootID)()
 		var targets []types.TargetOutcome
@@ -177,7 +185,7 @@ func classify(ctx context.Context, err error) error {
 
 func Retryable(err error) bool {
 	var netErr net.Error
-	if errors.Is(err, common.ErrLocalDockerDisabled) {
+	if errors.Is(err, common.ErrLocalDockerDisabled) || errors.Is(err, rustic.ErrDisabled) {
 		return false
 	}
 	return errors.Is(err, common.ErrUnavailable) || errors.Is(err, common.ErrTimeout) ||

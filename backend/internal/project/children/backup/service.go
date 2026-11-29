@@ -47,6 +47,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	s3util "getarcane.dev/arcane/v3/pkg/s3"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/arcane/v3/pkg/volumes"
@@ -263,6 +264,9 @@ func (s *Service) RegisterWorkflows(engine *flow.Engine) error {
 }
 
 func (s *Service) StartBackup(ctx context.Context, opts StartOptions) (types.ProjectBackup, error) {
+	if s.deps.Engine.Disabled() {
+		return types.ProjectBackup{}, rustic.ErrDisabled
+	}
 	requester := backup.NewResourceRequester(ctx, opts.User, opts.EnvironmentID, authz.PermProjectsBackup, authz.ResourceTypeProject, opts.ProjectID)
 	project, err := s.deps.Project(ctx, opts.ProjectID, projectDetails)
 	if err != nil {
@@ -1469,6 +1473,9 @@ func snapshotTag(tags []string, prefix string) string {
 }
 
 func (s *Service) StartRestore(ctx context.Context, opts StartRestoreOptions) (string, error) {
+	if s.deps.Engine.Disabled() {
+		return "", rustic.ErrDisabled
+	}
 	entry, err := s.restorable(ctx, opts.ProjectID, opts.BackupID)
 	if err != nil {
 		return "", err

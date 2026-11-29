@@ -41,6 +41,11 @@
 		onSuccess: async (created, variables) => {
 			await environmentStore.initialize([...environmentStore.available, created]);
 			await queryClient.invalidateQueries({ queryKey: queryKeys.environments.all });
+			if (variables.dto.dockerHost) {
+				toast.success(m.environments_created_success());
+				handleDone();
+				return;
+			}
 			createdEnvironment = { id: created.id, useMTLS: variables.useMTLS };
 			snippetsMutation.mutate(created.id);
 			toast.success(m.environments_created_success());

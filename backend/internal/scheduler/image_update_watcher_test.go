@@ -350,7 +350,8 @@ func TestImageUpdateWatcher_RunNowReturnsContainedScanPanic(t *testing.T) {
 	// Wait for durable startup admission and the startup scan itself to finish,
 	// not just for the scanner to start; RunNow rejects a scan still running.
 	require.Eventually(t, func() bool {
-		return scanner.count() == 1 && watcher.triggerGeneration.Load() == watcher.acknowledgedGeneration.Load() && !watcher.scanRunning.Load()
+		_, running := watcher.scanRunning.Load("0")
+		return scanner.count() == 1 && watcher.triggerGeneration.Load() == watcher.acknowledgedGeneration.Load() && !running
 	}, time.Second, time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

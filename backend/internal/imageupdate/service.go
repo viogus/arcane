@@ -1196,6 +1196,7 @@ func (s *ImageUpdateService) MarkImageRefUpToDateAfterPull(ctx context.Context, 
 			if refreshProjectChecksErr := tx.Model(&ImageUpdateRecord{}).
 				Where(map[string]any{
 					"id":             record.ID,
+					"environment_id": record.EnvironmentID,
 					"check_time":     record.CheckTime,
 					"policy_key":     record.PolicyKey,
 					"latest_digest":  record.LatestDigest,
@@ -1284,7 +1285,7 @@ func (s *ImageUpdateService) StoredUpdateByImageID(ctx context.Context, imageID 
 func (s *ImageUpdateService) GetUnnotifiedUpdates(ctx context.Context) (map[string]*ImageUpdateRecord, error) {
 	var records []ImageUpdateRecord
 	if err := s.db.WithContext(ctx).
-		Where("has_update = ? AND notification_sent = ? AND project_id = ?", true, false, "").
+		Where("environment_id = ? AND has_update = ? AND notification_sent = ? AND project_id = ?", envcontext.EnvironmentIDOrDefault(ctx), true, false, "").
 		Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("failed to get unnotified updates: %w", err)
 	}

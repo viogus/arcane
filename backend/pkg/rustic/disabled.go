@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"strings"
+
+	"getarcane.dev/arcane/v3/internal/common"
 )
 
 // EnvDisabled switches the Rustic-backed backup engine off. Config loads it into
@@ -13,16 +15,21 @@ import (
 const EnvDisabled = "ARCANE_BACKUPS_DISABLED"
 
 // ErrDisabled is returned by every Rustic entry point while the engine is disabled.
-var ErrDisabled = errors.New("backup engine is disabled: " + EnvDisabled + " is set")
+var ErrDisabled = common.Classify(common.ErrUnavailable, errors.New("backup engine is disabled: "+EnvDisabled+" is set"))
 
-// DisabledFromEnv reports whether the environment switches the engine off. It is the one place the
-// variable is parsed, so config-driven callers and env-only callers (the recovery helper) agree on
-// which values disable the engine.
-func DisabledFromEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvDisabled))) {
+// ParseDisabled reports whether value enables the backup-engine kill switch.
+func ParseDisabled(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "1", "true", "yes", "on":
 		return true
 	default:
 		return false
 	}
+}
+
+// DisabledFromEnv reports whether the environment switches the engine off. It is the one place the
+// variable is parsed, so config-driven callers and env-only callers (the recovery helper) agree on
+// which values disable the engine.
+func DisabledFromEnv() bool {
+	return ParseDisabled(os.Getenv(EnvDisabled))
 }
