@@ -392,6 +392,16 @@ func (h *EnvironmentHandler) CreateEnvironment(ctx context.Context, input *Creat
 		return nil, huma.NewError(apiErr.HTTPStatus(), apiErr.Message)
 	}
 
+	if created.IsDockerHost() && created.Enabled {
+		go func(syncCtx context.Context, envID, envName string) {
+			status, testErr := h.environmentService.TestConnection(syncCtx, envID)
+			if testErr != nil {
+				slog.WarnContext(syncCtx, "Failed to test connection after environment creation",
+					"environmentId", envID, "environmentName", envName, "status", status, "error", testErr)
+			}
+		}(context.WithoutCancel(ctx), created.ID, created.Name)
+	}
+
 	out, mapErr := mapping.MapOne[*Environment, types.Environment](created)
 	if mapErr != nil {
 		return nil, huma.Error500InternalServerError("Failed to map environment")

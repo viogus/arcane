@@ -366,7 +366,7 @@ func (s *VolumeService) backupStore() volumebackup.Store {
 		RemoteSnapshotIDs: func(ctx context.Context, destinationID string) ([]string, error) {
 			var knownIDs []string
 			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).
-				Where("environment_id = ? AND s3_destination_id = ? AND remote_snapshot_id <> ''", envcontext.EnvironmentIDOrDefault(ctx), destinationID).
+				Where("s3_destination_id = ? AND remote_snapshot_id <> ''", destinationID).
 				Pluck("remote_snapshot_id", &knownIDs).Error
 			return knownIDs, err
 		},

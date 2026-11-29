@@ -336,7 +336,13 @@ func (w *ImageUpdateWatcher) RunNow(ctx context.Context) (err error) {
 		return errors.New("image update watcher is not running")
 	}
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
-	if _, executing := jobcontext.Run(ctx); executing {
+	if run, executing := jobcontext.Run(ctx); executing {
+		if run.Trigger == "scheduled" && run.EnvironmentID == "0" {
+			w.submitScheduledDockerHosts(ctx)
+			if w.localDockerDisabled {
+				return nil
+			}
+		}
 		if _, loaded := w.scanRunning.LoadOrStore(envID, struct{}{}); loaded {
 			return common.Classify(common.ErrImageScanInProgress, errors.New("an image update check is already in progress"))
 		}
@@ -371,6 +377,30 @@ func (w *ImageUpdateWatcher) RunNow(ctx context.Context) (err error) {
 		case <-time.After((concurrency.Backoff{Base: 50 * time.Millisecond, Max: time.Second}).Delay(attempt)):
 		case <-w.stopped:
 			return errors.New("image update watcher stopped")
+		}
+	}
+}
+
+func (w *ImageUpdateWatcher) submitScheduledDockerHosts(ctx context.Context) {
+	if !w.settingsService.GetBoolSetting(ctx, "pollingEnabled") || w.environments == nil {
+		return
+	}
+	hosts, err := w.environments.ListDockerHostEnvironments(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to list docker-host environments for scheduled image polling", "error", err)
+		return
+	}
+	ids := make([]string, 0, len(hosts))
+	for environmentID := range hosts {
+		if environmentID == "" || environmentID == "0" {
+			continue
+		}
+		ids = append(ids, environmentID)
+	}
+	slices.Sort(ids)
+	for _, environmentID := range ids {
+		if _, submitErr := w.coordinator.Submit(ctx, types.SchedulerRequest{JobID: w.Name(), EnvironmentID: environmentID, Trigger: "scheduled"}); submitErr != nil {
+			slog.WarnContext(ctx, "Failed to submit scheduled image scan", "environmentId", environmentID, "error", submitErr)
 		}
 	}
 }

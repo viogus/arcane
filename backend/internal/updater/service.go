@@ -1159,8 +1159,9 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 	if records, ok := s.recovery.FrozenRecords(ctx); ok {
 		return slices.DeleteFunc(records, outOfScope), nil
 	}
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	var records []imageupdate.ImageUpdateRecord
-	if err := s.deps.DB.WithContext(ctx).Where("has_update = ? AND project_id = ?", true, "").Find(&records).Error; err != nil {
+	if err := s.deps.DB.WithContext(ctx).Where("environment_id = ? AND has_update = ? AND project_id = ?", envID, true, "").Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("query pending image updates: %w", err)
 	}
 
@@ -1173,7 +1174,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 
 	// Image-ID records, and any unscoped record once container-scoped records exist, apply per running non-tag-policy container of that image.
 	var scopedCount int64
-	if err := s.deps.DB.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where("container_id <> ?", "").Limit(1).Count(&scopedCount).Error; err != nil {
+	if err := s.deps.DB.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where("environment_id = ? AND container_id <> ?", envID, "").Limit(1).Count(&scopedCount).Error; err != nil {
 		return nil, err
 	}
 	type eligibleContainer struct {
@@ -1235,7 +1236,10 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 			return nil, nil
 		}
 		var found []imageupdate.ImageUpdateRecord
-		if findErr := s.deps.DB.WithContext(ctx).Where("has_update = ? AND id IN ?", true, kit.Unique(kit.TrimNonEmpty(slices.Collect(maps.Values(scoped))))).Find(&found).Error; findErr != nil {
+		ids := kit.Unique(kit.TrimNonEmpty(slices.Collect(maps.Values(scoped))))
+		if findErr := s.deps.DB.WithContext(ctx).
+			Where("environment_id = ? AND has_update = ? AND id IN ?", envID, true, ids).
+			Find(&found).Error; findErr != nil {
 			return nil, fmt.Errorf("query project update checks: %w", findErr)
 		}
 		return found, nil
@@ -1279,8 +1283,8 @@ func (s *UpdaterService) ClearImageUpdateRecord(ctx context.Context, record upda
 	}
 	// Leave records from a newer check targeting a different digest or version untouched.
 	query := s.deps.DB.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where(
-		"COALESCE(latest_digest, '') = ? AND COALESCE(latest_version, '') = ?",
-		kit.FromPtr(record.LatestDigest), kit.FromPtr(record.LatestVersion),
+		"environment_id = ? AND COALESCE(latest_digest, '') = ? AND COALESCE(latest_version, '') = ?",
+		envcontext.EnvironmentIDOrDefault(ctx), kit.FromPtr(record.LatestDigest), kit.FromPtr(record.LatestVersion),
 	)
 	if record.ContainerID == "" || strings.HasPrefix(record.ID, "container::") {
 		query = query.Where("container_id = ?", record.ContainerID)
@@ -2521,7 +2525,10 @@ func (s *UpdaterService) planAutoUpdate(ctx context.Context, t flow.Task) (any, 
 
 func (s *UpdaterService) autoUpdateDeferral(ctx context.Context, now time.Time) (func(updater.ImageUpdateRecord, mobyContainer.Summary) bool, error) {
 	var seen []imageupdate.ImageUpdateRecord
-	if err := s.deps.DB.WithContext(ctx).Select("id", "latest_seen_at", "blocked_reason", "blocked_policy").Where("has_update = ?", true).Find(&seen).Error; err != nil {
+	if err := s.deps.DB.WithContext(ctx).
+		Select("id", "latest_seen_at", "blocked_reason", "blocked_policy").
+		Where("environment_id = ? AND has_update = ?", envcontext.EnvironmentIDOrDefault(ctx), true).
+		Find(&seen).Error; err != nil {
 		return nil, err
 	}
 	seenAt := make(map[string]*time.Time, len(seen))

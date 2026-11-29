@@ -113,7 +113,7 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	if _, ok := httpx.EnvironmentScopeFromContext(ctx); ok {
 		return next(c)
 	}
-	// A docker-host request re-dispatches to the local route set; the target is already resolved.
+	// A docker-host request has already been scoped to its target daemon.
 	if envcontext.IsDockerHostTarget(ctx) {
 		return next(c)
 	}

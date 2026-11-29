@@ -1473,6 +1473,9 @@ func snapshotTag(tags []string, prefix string) string {
 }
 
 func (s *Service) StartRestore(ctx context.Context, opts StartRestoreOptions) (string, error) {
+	if s.deps.Engine.Disabled() {
+		return "", rustic.ErrDisabled
+	}
 	entry, err := s.restorable(ctx, opts.ProjectID, opts.BackupID)
 	if err != nil {
 		return "", err

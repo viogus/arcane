@@ -113,8 +113,6 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	applyOptions(cfg)
-	// The switch accepts yes/on as well as true, so the engine's own parser decides.
-	cfg.BackupsDisabled = cfg.BackupsDisabled || rustic.DisabledFromEnv()
 	applyProxyDefaults(cfg)
 	// Enrollment tokens minted by a manager with ARCANE_APP_URL set carry the manager URL.
 	if cfg.AgentEnabled && cfg.AgentToken != "" && types.EnrollmentTokenManagerURL(cfg.AgentToken) == "" {
@@ -197,7 +195,7 @@ func loadFromEnv(cfg *Config) error {
 		}
 
 		if envTag == rustic.EnvDisabled {
-			field.SetBool(rustic.DisabledFromEnv())
+			field.SetBool(rustic.ParseDisabled(envValue))
 			return
 		}
 		if err := setFieldValue(field, envValue); err != nil {
