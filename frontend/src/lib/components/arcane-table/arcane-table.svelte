@@ -2,7 +2,7 @@
 	import { createTable, createTableState, renderComponent, renderSnippet } from '@tanstack/svelte-table';
 	import type { ColumnFiltersState, RowSelectionState, SortingState, ColumnVisibilityState } from '@tanstack/table-core';
 	import { PersistedState } from 'runed';
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import type { Component } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -94,7 +94,8 @@
 		onGroupToggle,
 		imageNameFilterOptions,
 		expandedRowContent,
-		emptyState
+		emptyState,
+		loadingState
 	}: {
 		items: Paginated<TData> & { failedEnvironments?: EnvironmentFailure[]; excludedEnvironments?: EnvironmentRef[] };
 		requestOptions: SearchPaginationSortRequest;
@@ -143,6 +144,7 @@
 		imageNameFilterOptions?: string[];
 		expandedRowContent?: Snippet<[{ row: ArcaneRow<TData>; item: TData }]>;
 		emptyState?: Snippet;
+		loadingState?: Snippet;
 	} = $props();
 
 	const DEFAULT_LIMIT = 20;
@@ -177,7 +179,11 @@
 
 	const enablePersist = $derived(!!persistKey);
 	const getEffectiveLimit = () => requestOptions?.pagination?.limit ?? items?.pagination?.itemsPerPage ?? DEFAULT_LIMIT;
-	let prefs = $state<PersistedState<CompactTablePrefs> | null>(null);
+	const prefs = untrack(() =>
+		persistKey
+			? new PersistedState<CompactTablePrefs>(persistKey, { v: [], f: [], g: '', l: getEffectiveLimit() }, { syncTabs: false })
+			: null
+	);
 
 	const expandedRows = new SvelteSet<string>();
 
@@ -294,58 +300,6 @@
 	const canPrev = $derived(currentPage > 1);
 	const canNext = $derived(totalPages < 0 ? (items.pagination?.hasNextPage ?? false) : currentPage < totalPages);
 	const emptyFirstPage = $derived(items.pagination?.totalItems === 0 && currentPage === 1);
-
-	onMount(() => {
-		if (persistKey && !prefs) {
-			prefs = new PersistedState<CompactTablePrefs>(
-				persistKey,
-				{ v: [], f: [], g: '', l: getEffectiveLimit() },
-				{ syncTabs: false }
-			);
-		}
-
-		if (!enablePersist) {
-			preferencesReady = true;
-			return;
-		}
-		const snapshot = extractPersistedPreferences(prefs?.current, getEffectiveLimit());
-		if (snapshot.viewMode) viewMode = snapshot.viewMode;
-		if (!restoreAllPageSize && snapshot.limit === TABLE_PAGE_SIZE_ALL) {
-			snapshot.limit = DEFAULT_LIMIT;
-		}
-
-		const patchedVisibility = { ...columnVisibility };
-		applyHiddenPatch(patchedVisibility, snapshot.hiddenColumns);
-		columnVisibility = patchedVisibility;
-
-		const effectiveSearch = (requestOptions?.search ?? '').trim() || snapshot.search;
-		if (effectiveSearch !== globalFilter()) setGlobalFilter(effectiveSearch);
-
-		const persistedSort = snapshot.sort;
-		if (
-			persistedSort &&
-			(patchedVisibility[persistedSort.column] ?? defaultColumnVisibility[persistedSort.column]) === false &&
-			hiddenSortFallback
-		) {
-			snapshot.sort = hiddenSortFallback;
-			if (snapshot.sort !== persistedSort && prefs) prefs.current = { ...prefs.current, s: encodeSort(snapshot.sort) };
-		}
-		const restoredOptions = restoreTableRequestOptions(requestOptions, snapshot, getEffectiveLimit());
-		if (restoredOptions !== requestOptions) {
-			requestOptions = restoredOptions;
-		}
-
-		if (mobileFields.length && !Object.keys(mobileFieldVisibility).length) {
-			mobileFieldVisibility = buildMobileVisibility(mobileFields, snapshot.mobileVisibility);
-		}
-
-		if (snapshot.customSettings && Object.keys(snapshot.customSettings).length > 0) {
-			customSettings = { ...snapshot.customSettings };
-		}
-
-		preferencesReady = true;
-		persistCustomSettings(customSettings);
-	});
 
 	function updatePagination(patch: Partial<{ page: number; limit: number }>) {
 		const prev = requestOptions?.pagination ?? {
@@ -743,6 +697,52 @@
 
 	onDestroy(() => clearTimeout(persistTimeout));
 
+	function restorePreferences() {
+		if (!prefs) {
+			preferencesReady = true;
+			return;
+		}
+		const snapshot = extractPersistedPreferences(prefs.current, getEffectiveLimit());
+		if (snapshot.viewMode) viewMode = snapshot.viewMode;
+		if (!restoreAllPageSize && snapshot.limit === TABLE_PAGE_SIZE_ALL) {
+			snapshot.limit = DEFAULT_LIMIT;
+		}
+
+		const patchedVisibility = { ...columnVisibility };
+		applyHiddenPatch(patchedVisibility, snapshot.hiddenColumns);
+		columnVisibility = patchedVisibility;
+
+		const effectiveSearch = (requestOptions?.search ?? '').trim() || snapshot.search;
+		if (effectiveSearch !== globalFilter()) setGlobalFilter(effectiveSearch);
+
+		const persistedSort = snapshot.sort;
+		if (
+			persistedSort &&
+			(patchedVisibility[persistedSort.column] ?? defaultColumnVisibility[persistedSort.column]) === false &&
+			hiddenSortFallback
+		) {
+			snapshot.sort = hiddenSortFallback;
+			if (snapshot.sort !== persistedSort) prefs.current = { ...prefs.current, s: encodeSort(snapshot.sort) };
+		}
+		const restoredOptions = restoreTableRequestOptions(requestOptions, snapshot, getEffectiveLimit());
+		if (restoredOptions !== requestOptions) {
+			requestOptions = restoredOptions;
+		}
+
+		if (mobileFields.length && !Object.keys(mobileFieldVisibility).length) {
+			mobileFieldVisibility = buildMobileVisibility(mobileFields, snapshot.mobileVisibility);
+		}
+
+		if (snapshot.customSettings && Object.keys(snapshot.customSettings).length > 0) {
+			customSettings = { ...snapshot.customSettings };
+		}
+
+		preferencesReady = true;
+		persistCustomSettings(customSettings);
+	}
+
+	untrack(restorePreferences);
+
 	const mobileVirtualized = $derived(table.getRowModel().rows.length > 100);
 	const mobilePageScroll = $derived(isMobile.current && isNarrowViewport.current && !mobileVirtualized);
 
@@ -758,6 +758,7 @@
 	const shellClass = $derived(unstyled ? 'flex h-full min-h-0 flex-col' : 'flex h-full min-h-0 flex-col gap-3');
 	const toolbarWrapClass = $derived(unstyled ? 'w-full shrink-0 border-b' : 'w-full shrink-0');
 
+	const showSkeleton = $derived(loading && !loadingState);
 	const failedEnvironments = $derived(items.failedEnvironments ?? []);
 	const excludedEnvironments = $derived(items.excludedEnvironments ?? []);
 	const hasTableIssues = $derived(failedEnvironments.length > 0 || excludedEnvironments.length > 0 || Boolean(refreshError));
@@ -860,7 +861,9 @@
 {/snippet}
 
 {#snippet EmptySnippet()}
-	{#if !isFiltered && emptyState}
+	{#if loading && loadingState}
+		{@render loadingState()}
+	{:else if !isFiltered && emptyState}
 		{@render emptyState()}
 	{:else}
 		<TableEmpty onClear={isFiltered ? resetFilters : undefined} />
@@ -880,7 +883,7 @@
 		{expandedRowContent}
 		{expandedRows}
 		onToggleRowExpanded={toggleRowExpanded}
-		{loading}
+		loading={showSkeleton}
 		virtualize={mobileVirtualized}
 		{selectedIdSet}
 		{selectionDisabled}
@@ -950,7 +953,7 @@
 					{expandedRowContent}
 					{expandedRows}
 					onToggleRowExpanded={toggleRowExpanded}
-					{loading}
+					loading={showSkeleton}
 					empty={EmptySnippet}
 				/>
 			</div>
@@ -982,7 +985,7 @@
 					{expandedRows}
 					onToggleRowExpanded={toggleRowExpanded}
 					scrollElement={desktopScrollEl}
-					{loading}
+					loading={showSkeleton}
 					{wrapText}
 					empty={EmptySnippet}
 				/>

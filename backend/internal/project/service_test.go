@@ -338,7 +338,7 @@ func TestProjectService_RefreshProjectImageRefs_PersistsBuildMetadata(t *testing
 		KVService:                kv.NewKVService(db),
 		ContainerRegistryService: newProjectTestRegistryService(db, newUnreachableDockerService(t), settingsService),
 	})
-	svc.refreshProjectImageRefs(ctx, proj)
+	svc.refreshProjectImageRefs(ctx, proj, nil)
 
 	var saved Project
 	require.NoError(t, db.First(&saved, "id = ?", proj.ID).Error)
@@ -469,6 +469,72 @@ func TestProjectService_DestroyProject_RemovesFilesWhenRequested(t *testing.T) {
 
 	_, statErr := os.Stat(projectPath)
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestProjectService_DestroyProject_RefusesRemovingSharedProjectsRoot(t *testing.T) {
+	ctx := t.Context()
+	svc, db, projectsDir := setupProjectDestroyTestService(t)
+	t.Setenv("DOCKER_HOST", "tcp://127.0.0.1:1")
+
+	require.NoError(t, os.WriteFile(filepath.Join(projectsDir, "compose.yaml"), []byte("services:\n  app:\n    image: nginx:alpine\n"), 0o644))
+	siblingDir := filepath.Join(projectsDir, "other-project")
+	require.NoError(t, os.MkdirAll(siblingDir, 0o755))
+	siblingFile := filepath.Join(siblingDir, "keep.txt")
+	require.NoError(t, os.WriteFile(siblingFile, []byte("do not wipe\n"), 0o644))
+
+	project := &Project{
+		ID:      "project-destroy-root",
+		Name:    "projects-root",
+		DirName: new("projects-root"),
+		Path:    projectsDir,
+		Status:  ProjectStatusRunning,
+	}
+	require.NoError(t, db.Create(project).Error)
+
+	err := svc.DestroyProject(ctx, project.ID, types.ProjectDestroyOptions{
+		RemoveFiles:   true,
+		RemoveVolumes: true,
+	}, types.Actor{})
+	require.ErrorIs(t, err, common.ErrValidation)
+	assert.Contains(t, err.Error(), "is the projects directory")
+	assert.NotContains(t, err.Error(), "restore")
+
+	assert.DirExists(t, projectsDir)
+	assert.FileExists(t, siblingFile)
+
+	var stored Project
+	require.NoError(t, db.First(&stored, "id = ?", project.ID).Error)
+	assert.Equal(t, ProjectStatusRunning, stored.Status)
+}
+
+func TestProjectService_DestroyProject_DeletesImageUpdates(t *testing.T) {
+	ctx := t.Context()
+	svc, db, projectsDir := setupProjectDestroyTestService(t)
+
+	projectPath := filepath.Join(projectsDir, "demo-image-updates")
+	require.NoError(t, os.MkdirAll(projectPath, 0o755))
+
+	dirName := "demo-image-updates"
+	project := &Project{
+		ID:      "project-destroy-image-updates",
+		Name:    "demo-image-updates",
+		DirName: &dirName,
+		Path:    projectPath,
+		Status:  ProjectStatusStopped,
+	}
+	require.NoError(t, db.Create(project).Error)
+	require.NoError(t, db.Create(&imageupdate.ImageUpdateRecord{
+		ID:         "sha256:project-destroy-image-updates",
+		ProjectID:  project.ID,
+		Repository: "nginx",
+		Tag:        "latest",
+	}).Error)
+
+	require.NoError(t, svc.DestroyProject(ctx, project.ID, types.ProjectDestroyOptions{RemoveFiles: true}, types.Actor{}))
+
+	var count int64
+	require.NoError(t, db.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where("project_id = ?", project.ID).Count(&count).Error)
+	assert.Zero(t, count)
 }
 
 func TestProjectService_DestroyProject_PreservesFilesWhenRequested(t *testing.T) {
@@ -768,6 +834,106 @@ func TestProjectService_GetProjectByComposeName(t *testing.T) {
 	})
 }
 
+func TestProjectService_ComposeMetadataByName(t *testing.T) {
+	ctx := t.Context()
+	db := setupProjectTestDB(t)
+
+	projectsDir := t.TempDir()
+	t.Setenv("ARCANE_PROJECTS_DIRECTORY", projectsDir)
+
+	settingsService, err := newSettingsServiceForTest(t, ctx, db)
+	require.NoError(t, err)
+	require.NoError(t, settingsService.UpdateSetting(ctx, "projectsDirectory", projectsDir))
+
+	svc := NewProjectService(ProjectServiceParams{
+		DB:              db,
+		SettingsService: settingsService,
+		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		ImageService:    image.NewImageService(image.ImageServiceParams{DB: db}),
+		DockerService:   newUnreachableDockerService(t),
+		BuildService:    testBuildBuilder{},
+		Config:          loadTestConfig(t),
+		KVService:       kv.NewKVService(db),
+	})
+
+	writeCompose := func(dir, icon string) string {
+		t.Helper()
+		fullDir := filepath.Join(projectsDir, dir)
+		require.NoError(t, os.MkdirAll(fullDir, 0o755))
+		content := "x-arcane:\n  icon-light: " + icon + "\nservices:\n  web:\n    image: nginx:latest\n"
+		require.NoError(t, os.WriteFile(filepath.Join(fullDir, "compose.yaml"), []byte(content), 0o600))
+		return fullDir
+	}
+
+	exactDir := writeCompose("exact-app", "https://example.com/exact.png")
+	displayDir := writeCompose("display-app", "https://example.com/display.png")
+	unrelatedDir := writeCompose("unrelated", "https://example.com/unrelated.png")
+
+	require.NoError(t, db.Create(&Project{
+		ID:            "p-exact",
+		Name:          "exact-app",
+		Path:          exactDir,
+		ImageRefsJSON: `["nginx:latest"]`,
+	}).Error)
+	require.NoError(t, db.Create(&Project{
+		ID:            "p-display",
+		Name:          "Display App!",
+		Path:          displayDir,
+		ImageRefsJSON: `["nginx:latest"]`,
+	}).Error)
+	require.NoError(t, db.Create(&Project{
+		ID:            "p-unrelated",
+		Name:          "unrelated",
+		Path:          unrelatedDir,
+		ImageRefsJSON: `["busybox:latest"]`,
+	}).Error)
+
+	var projectQueries []string
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:record_project_queries", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "projects" {
+			projectQueries = append(projectQueries, tx.Statement.SQL.String())
+		}
+	}))
+
+	// Exact match uses a batched name lookup without scanning or selecting image_refs_json.
+	meta := svc.ComposeMetadataByName(ctx, []string{"exact-app"})
+	require.Len(t, meta, 1)
+	assert.Equal(t, "https://example.com/exact.png", meta["exact-app"].ProjectIcon.Light)
+	require.Len(t, projectQueries, 1)
+	assert.Contains(t, projectQueries[0], "name IN")
+	assert.NotContains(t, projectQueries[0], "image_refs_json")
+	assert.NotContains(t, projectQueries[0], "*")
+
+	// Mixed exact, normalized display name, and untracked name.
+	projectQueries = nil
+	meta = svc.ComposeMetadataByName(ctx, []string{"exact-app", "displayapp", "untracked"})
+	require.Len(t, meta, 2)
+	assert.Equal(t, "https://example.com/exact.png", meta["exact-app"].ProjectIcon.Light)
+	assert.Equal(t, "https://example.com/display.png", meta["displayapp"].ProjectIcon.Light)
+	_, hasUntracked := meta["untracked"]
+	assert.False(t, hasUntracked)
+	for _, sql := range projectQueries {
+		assert.NotContains(t, sql, "image_refs_json")
+		assert.NotContains(t, sql, "*")
+	}
+
+	// Cached normalized name resolves by id without a full-table id+name scan.
+	projectQueries = nil
+	meta = svc.ComposeMetadataByName(ctx, []string{"displayapp"})
+	require.Len(t, meta, 1)
+	assert.Equal(t, "https://example.com/display.png", meta["displayapp"].ProjectIcon.Light)
+	require.Len(t, projectQueries, 2)
+	assert.Contains(t, projectQueries[0], "name IN")
+	assert.Contains(t, projectQueries[1], "id IN")
+
+	// Stale cached normalized name is invalidated after rename.
+	require.NoError(t, db.Model(&Project{}).Where("id = ?", "p-display").Update("name", "Renamed App").Error)
+	meta = svc.ComposeMetadataByName(ctx, []string{"displayapp"})
+	assert.Empty(t, meta)
+	_, cached := svc.composeNames.projectID("displayapp").Get()
+	assert.False(t, cached)
+}
+
 func TestProjectService_PullProjectImages_UpdatesCurrentImageRecordAfterPull(t *testing.T) {
 	ctx := t.Context()
 	db := setupProjectTestDB(t)
@@ -886,6 +1052,138 @@ func TestProjectService_PullProjectImages_UpdatesCurrentImageRecordAfterPull(t *
 	assert.Equal(t, "1.2.3", currentRecord.Tag)
 	assert.Equal(t, imageDigest, kit.FromPtr(currentRecord.CurrentDigest))
 	assert.Equal(t, imageDigest, kit.FromPtr(currentRecord.LatestDigest))
+}
+
+func TestProjectService_RedeployProject_RespectsPullPolicy(t *testing.T) {
+	imageRef := "registry.example.com/team/app:1.2.3"
+	repository := "registry.example.com/team/app"
+	imageID := "sha256:team-app-redeploy"
+	imageDigest := digest.FromString("team-app-redeploy-digest").String()
+
+	tests := []struct {
+		options           *types.ProjectDeployOptions
+		name              string
+		composePullPolicy string
+		defaultPullPolicy string
+		wantPullCount     int
+	}{
+		{
+			name:              "explicit missing skips pull when image exists locally",
+			defaultPullPolicy: "always",
+			options:           &types.ProjectDeployOptions{PullPolicy: "missing"},
+			wantPullCount:     0,
+		},
+		{
+			name:              "explicit never skips pull when image exists locally",
+			defaultPullPolicy: "missing",
+			options:           &types.ProjectDeployOptions{PullPolicy: "never"},
+			wantPullCount:     0,
+		},
+		{
+			name:              "explicit always pulls once",
+			defaultPullPolicy: "missing",
+			options:           &types.ProjectDeployOptions{PullPolicy: "always"},
+			wantPullCount:     1,
+		},
+		{
+			name:              "compose missing skips pull when request omits pullPolicy",
+			composePullPolicy: "missing",
+			defaultPullPolicy: "missing",
+			options:           nil,
+			wantPullCount:     0,
+		},
+		{
+			name:              "default never skips pull when request omits pullPolicy",
+			defaultPullPolicy: "never",
+			options:           nil,
+			wantPullCount:     0,
+		},
+		{
+			name:              "unset compose and request pullPolicy pulls once by default",
+			defaultPullPolicy: "missing",
+			options:           nil,
+			wantPullCount:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := setupProjectTestDB(t)
+
+			projectsDir := t.TempDir()
+			t.Setenv("ARCANE_PROJECTS_DIRECTORY", projectsDir)
+
+			settingsService, err := newSettingsServiceForTest(t, ctx, db)
+			require.NoError(t, err)
+			require.NoError(t, settingsService.UpdateSetting(ctx, "projectsDirectory", projectsDir))
+			require.NoError(t, settingsService.UpdateSetting(ctx, "defaultDeployPullPolicy", tt.defaultPullPolicy))
+
+			pullCount := 0
+			server := newImagePullServerWithObserver(t, map[string]mobyImage.InspectResponse{
+				imageRef: {
+					ID:          imageID,
+					RepoTags:    []string{imageRef},
+					RepoDigests: []string{repository + "@" + imageDigest},
+				},
+			}, func(_, _ string) {
+				pullCount++
+			})
+
+			dockerService := newSettingsDockerService(t, newTestDockerClient(t, server))
+			eventService := event.NewEventService(db, &config.Config{}, nil)
+			imageUpdateService := imageupdate.NewImageUpdateService(imageupdate.ImageUpdateServiceParams{
+				DB:              db,
+				EventService:    eventService,
+				ActivityService: activity.NewActivityService(db, settingsService),
+				DockerService:   dockerService,
+			})
+			imageService := image.NewImageService(image.ImageServiceParams{
+				DB:                 db,
+				DockerService:      dockerService,
+				RegistryService:    newProjectTestRegistryService(db, dockerService, settingsService),
+				ImageUpdateService: imageUpdateService,
+				EventService:       eventService,
+				SettingsService:    settingsService,
+			})
+			svc := NewProjectService(ProjectServiceParams{
+				DB:                       db,
+				SettingsService:          settingsService,
+				EventService:             eventService,
+				ImageService:             imageService,
+				DockerService:            dockerService,
+				BuildService:             testBuildBuilder{},
+				Config:                   loadTestConfig(t),
+				KVService:                kv.NewKVService(db),
+				ContainerRegistryService: newProjectTestRegistryService(db, dockerService, settingsService),
+			})
+			svc.composeCoordinator = projects.NewCoordinator(types.ComposeCommands{
+				Up: func(_ context.Context, _ types.ComposeUpOptions) error {
+					return nil
+				},
+			})
+
+			projectPath := createComposeProjectDir(t, projectsDir, "compose-redeploy")
+			composeContent := fmt.Sprintf("services:\n  app:\n    image: %s\n", imageRef)
+			if tt.composePullPolicy != "" {
+				composeContent += fmt.Sprintf("    pull_policy: %s\n", tt.composePullPolicy)
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(projectPath, "compose.yaml"), []byte(composeContent), 0o644))
+
+			dirName := "compose-redeploy"
+			projectRecord := &Project{
+				ID:      "project-redeploy",
+				Name:    "compose-redeploy",
+				DirName: &dirName,
+				Path:    projectPath,
+				Status:  ProjectStatusRunning,
+			}
+			require.NoError(t, db.Create(projectRecord).Error)
+
+			require.NoError(t, svc.RedeployProject(ctx, projectRecord.ID, types.SystemUser, tt.options))
+			assert.Equal(t, tt.wantPullCount, pullCount)
+		})
+	}
 }
 
 func TestProjectService_EnsureImagesPresent_UpdatesCurrentImageRecordAfterPull(t *testing.T) {
@@ -6433,7 +6731,10 @@ func TestProjectService_GetProjectDetails_UsesGitOpsCustomComposeFilename(t *tes
 		ContainerRegistryService: newProjectTestRegistryService(db, newUnreachableDockerService(t), settingsService),
 	})
 
-	composeFromContent, envFromContent, _, err := svc.projectContent(ctx, syncProjectID)
+	syncProject, err := svc.GetProjectFromDatabaseByID(ctx, syncProjectID)
+	require.NoError(t, err)
+	syncComposePath, syncComposeErr := svc.identifyProjectComposeFile(ctx, syncProject, svc.newProjectMetadataEnv(ctx, nil))
+	composeFromContent, envFromContent, _, err := projectContent(ctx, syncProject.Path, syncComposePath, syncComposeErr)
 	require.NoError(t, err)
 	assert.Equal(t, composeContent, composeFromContent)
 	assert.Equal(t, "TZ=UTC\n", envFromContent)
@@ -10825,19 +11126,19 @@ func TestProjectService_MultipleProjectsDirectories_SyncKeepsUnavailableRootReco
 
 func TestProjectService_EnsureProjectPathUnderRoot_MultipleRoots(t *testing.T) {
 	extra, disabled, outside := t.TempDir(), t.TempDir(), t.TempDir()
-	svc, db, primary := newMultiRootProjectService(t, []types.ProjectsDirectoryEntry{
+	svc, db, _ := newMultiRootProjectService(t, []types.ProjectsDirectoryEntry{
 		{Path: extra, Enabled: true},
 		{Path: disabled, Enabled: false},
 	})
 
 	tests := []struct {
-		name     string
-		path     string
-		wantPath string
+		wantErr error
+		name    string
+		path    string
 	}{
-		{name: "extra root", path: filepath.Join(extra, "nested", "app"), wantPath: filepath.Join(extra, "nested", "app")},
-		{name: "disabled root", path: filepath.Join(disabled, "app"), wantPath: filepath.Join(disabled, "app")},
-		{name: "outside every root", path: filepath.Join(outside, "app"), wantPath: filepath.Join(primary, "app")},
+		{name: "extra root", path: filepath.Join(extra, "nested", "app")},
+		{name: "disabled root", path: filepath.Join(disabled, "app")},
+		{name: "outside every root", path: filepath.Join(outside, "app"), wantErr: common.ErrValidation},
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10855,12 +11156,18 @@ func TestProjectService_EnsureProjectPathUnderRoot_MultipleRoots(t *testing.T) {
 				Status:    ProjectStatusStopped,
 			}).Error)
 
-			require.NoError(t, svc.EnsureProjectPathUnderRoot(t.Context(), proj, true))
-			assert.Equal(t, tt.wantPath, proj.Path)
+			err := svc.EnsureProjectPathUnderRoot(t.Context(), proj)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.ErrorContains(t, err, "project is outside the configured projects directories")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.path, proj.Path)
 
 			var stored Project
 			require.NoError(t, db.First(&stored, "id = ?", proj.ID).Error)
-			assert.Equal(t, tt.wantPath, stored.Path)
+			assert.Equal(t, tt.path, stored.Path)
 		})
 	}
 }

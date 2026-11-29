@@ -15,7 +15,7 @@
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import TextInputWithLabel from '#lib/components/form/text-input-with-label.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
-	import { EmptyState } from '#lib/components/states/index.js';
+	import { EmptyState, LoadingState } from '#lib/components/states/index.js';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
@@ -37,8 +37,12 @@
 	} from '#lib/icons/index.js';
 	import { SettingsPageLayout } from '#lib/layouts/index.js';
 	import * as m from '#lib/paraglide/messages.js';
-	import { projectBackupConfigQuery, systemBackupHistoryQuery } from '#lib/query/backups.js';
-	import { systemVolumeBackupOptionsQuery } from '#lib/query/backups.js';
+	import {
+		projectBackupConfigQuery,
+		systemBackupHistoryQuery,
+		systemBackupOptionsQuery,
+		systemVolumeBackupOptionsQuery
+	} from '#lib/query/backups.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { projectService } from '#lib/services/project-service.js';
 	import { systemBackupService } from '#lib/services/system-backup-service.js';
@@ -93,7 +97,9 @@
 		...systemBackupHistoryQuery(pageState.scope, pageState.requestOptions),
 		placeholderData: (previous) => previous
 	}));
-	const backups = $derived(backupsQuery.data ?? data.backups);
+	const backups = $derived(
+		backupsQuery.data ?? { data: [], pagination: { currentPage: 1, totalPages: 1, totalItems: 0, itemsPerPage: 20 } }
+	);
 	let policyCollection = $derived(data.policyCollection);
 	// Observed rather than taken from the load: a global run can disable a schedule's S3 destination, and saving sends
 	// the whole list, so a stale copy would turn it back on.
@@ -124,10 +130,15 @@
 	let selected = $state<EnvironmentRow<SystemVolumeBackupHistoryEntry> | null>(null);
 	let backupType = $state<'system' | 'volume'>('system');
 	let backupConfiguration = $state('custom');
+	const systemOptionsQuery = createQuery(() => ({
+		...systemBackupOptionsQuery(),
+		enabled: actionOpen && action === 'create' && backupType === 'system' && backupConfiguration === 'custom'
+	}));
 	let destination = $state<SystemBackupDestination>('local');
 	let s3DestinationId = $state('');
 	let stopContainers = $state(false);
 	let selectionMode = $state<SystemVolumeSelectionMode>('all');
+	let environmentIds = $state<string[]>([]);
 	let volumeNames = $state<string[]>([]);
 	let ignoreAnonymous = $state(true);
 	let recoveryKey = $state('');
@@ -153,12 +164,14 @@
 	const localDockerDisabled = $derived(
 		policyCollection.localDockerEnabled === false || isLocalDockerDisabled(environmentStore.getLocalEnvironment())
 	);
-	const canCreateBackups = $derived(hasPermission('system-backups:create', GLOBAL_SCOPE) && !localDockerDisabled);
+	const hasRemoteEnvironments = $derived(environmentStore.enabled.some((env) => env.id !== LOCAL_DOCKER_ENVIRONMENT_ID));
+	const canManageAnyBackups = $derived(!localDockerDisabled || hasRemoteEnvironments);
+	const canCreateBackups = $derived(hasPermission('system-backups:create', GLOBAL_SCOPE) && canManageAnyBackups);
 	// Saving sends a whole list of schedules, which only loads with system-backups:read.
 	const canUpdateBackupPolicies = $derived(
 		hasPermission('system-backups:update', GLOBAL_SCOPE) &&
 			hasPermission('system-backups:read', GLOBAL_SCOPE) &&
-			!localDockerDisabled
+			canManageAnyBackups
 	);
 	const canManageRecoveryKey = $derived(isGlobalAdmin());
 	// Discovery restores snapshots through the manager's Docker, even for S3 destinations.
@@ -167,8 +180,17 @@
 	const s3Options = $derived(s3DestinationOptions(data.destinations));
 	const backupTypeOptions = $derived([
 		{ label: m.system(), value: 'system', description: m.arcane_only_backup_description() },
-		{ label: m.resource_volume_cap(), value: 'volume', description: m.system_backups_type_volume_description() }
+		...(localDockerDisabled
+			? []
+			: [{ label: m.resource_volume_cap(), value: 'volume', description: m.system_backups_type_volume_description() }])
 	]);
+
+	function selectionIncludesLocal(mode?: SystemVolumeSelectionMode, ids?: string[]): boolean {
+		const list = ids ?? [];
+		if (mode === 'allowlist') return list.includes(LOCAL_DOCKER_ENVIRONMENT_ID);
+		if (mode === 'blocklist') return !list.includes(LOCAL_DOCKER_ENVIRONMENT_ID);
+		return true;
+	}
 	const configurationOptions = $derived([
 		{
 			label: m.system_backups_custom_configuration(),
@@ -210,7 +232,16 @@
 		}
 		return '';
 	});
-	const invalid = $derived(Boolean(actionKeyInvalid || destinationError));
+	const localDockerScopeBlocked = $derived.by(() => {
+		if (action !== 'create' || !localDockerDisabled) return false;
+		if (backupType === 'volume') return true;
+		if (backupConfiguration === 'custom') {
+			return selectionIncludesLocal(selectionMode, environmentIds);
+		}
+		const selectedPolicy = policyCollection.policies.find((item) => item.id === backupConfiguration);
+		return selectedPolicy ? selectionIncludesLocal(selectedPolicy.selectionMode, selectedPolicy.environmentIds) : false;
+	});
+	const invalid = $derived(Boolean(actionKeyInvalid || destinationError || localDockerScopeBlocked));
 
 	function openSchedule(type: ScheduleType = 'system', id?: string) {
 		scheduleSession += 1;
@@ -295,7 +326,8 @@
 		backupConfiguration = 'custom';
 		destination = 'local';
 		stopContainers = false;
-		selectionMode = 'all';
+		selectionMode = localDockerDisabled ? 'blocklist' : 'all';
+		environmentIds = localDockerDisabled ? [LOCAL_DOCKER_ENVIRONMENT_ID] : [];
 		volumeNames = [];
 		ignoreAnonymous = true;
 		s3DestinationId =
@@ -431,6 +463,9 @@
 		backupType = value as 'system' | 'volume';
 		backupConfiguration = 'custom';
 		destination = 'local';
+		selectionMode = 'all';
+		environmentIds = [];
+		volumeNames = [];
 		s3DestinationId = data.destinations[0]?.id ?? '';
 		if (backupType === 'volume') void loadSystemVolumeOptions();
 	}
@@ -568,7 +603,13 @@
 		if (backupType === 'system') {
 			let request: CreateSystemBackupRequest = { policyId: backupConfiguration, recoveryKey };
 			if (backupConfiguration === 'custom') {
-				request = { destination, s3DestinationId: customS3DestinationId, recoveryKey };
+				request = {
+					destination,
+					s3DestinationId: customS3DestinationId,
+					recoveryKey,
+					selectionMode,
+					environmentIds
+				};
 			}
 			const result = await systemBackupService.create(request);
 			backupActivity.accepted(extractActivityId(result));
@@ -716,7 +757,7 @@
 </script>
 
 {#snippet addScheduleAction(type: ScheduleType)}
-	{#if canUpdateBackupPolicies}
+	{#if canUpdateBackupPolicies && (type !== 'volume' || !localDockerDisabled)}
 		<ArcaneButton
 			action="create"
 			customLabel={m.volume_backup_add_schedule()}
@@ -729,13 +770,27 @@
 {/snippet}
 
 {#snippet backupsEmptyState()}
-	<EmptyState
-		icon={BackupIcon}
-		title={m.system_backups_empty_title()}
-		description={m.system_backups_empty_description()}
-		actionLabel={isReadOnly || !canCreateBackups ? undefined : m.common_create()}
-		onAction={() => openAction('create')}
-	/>
+	{#if backupsQuery.error && !backupsQuery.data}
+		<EmptyState
+			icon={AlertIcon}
+			title={m.volumes_backup_load_failed()}
+			description={extractApiErrorMessage(backupsQuery.error)}
+			actionLabel={m.common_retry()}
+			onAction={() => backupsQuery.refetch()}
+		/>
+	{:else}
+		<EmptyState
+			icon={BackupIcon}
+			title={m.system_backups_empty_title()}
+			description={m.system_backups_empty_description()}
+			actionLabel={isReadOnly || !canCreateBackups ? undefined : m.common_create()}
+			onAction={() => openAction('create')}
+		/>
+	{/if}
+{/snippet}
+
+{#snippet backupsLoadingState()}
+	<LoadingState icon={BackupIcon} title={m.loading_backups()} description={m.loading_backups_description()} />
 {/snippet}
 
 {#snippet recoveryKeySummary()}
@@ -874,6 +929,20 @@
 					label={m.volume_backup_s3_destination_label()}
 					error={destinationError || null}
 					options={s3Options}
+				/>
+			{/if}
+			{#if action === 'create' && backupType === 'system' && backupConfiguration === 'custom'}
+				<BackupScopeFields
+					idPrefix="manual-system-backup"
+					kind="system"
+					{selectionMode}
+					selected={environmentIds}
+					options={systemOptionsQuery.data ?? []}
+					loading={systemOptionsQuery.isFetching}
+					onChange={(values) => {
+						selectionMode = values.selectionMode ?? selectionMode;
+						environmentIds = values.selected ?? environmentIds;
+					}}
 				/>
 			{/if}
 			{#if action === 'create' && backupType === 'volume' && backupConfiguration === 'custom'}
@@ -1042,6 +1111,9 @@
 				<Tabs.Content value="backups" class="mt-6">
 					<SystemBackupTable
 						emptyState={backupsEmptyState}
+						loadingState={backupsLoadingState}
+						loading={backupsQuery.isPending}
+						refreshError={backupsQuery.error}
 						{backups}
 						{localDockerDisabled}
 						bind:requestOptions={pageState.requestOptions}
@@ -1072,6 +1144,7 @@
 											onRun={() => runPolicy('system', policy.id)}
 											runDisabled={isReadOnly ||
 												!canCreateBackups ||
+												(localDockerDisabled && selectionIncludesLocal(policy.selectionMode, policy.environmentIds)) ||
 												!policyCollection.recoveryKeyStored ||
 												backupActivity.activeIds.length > 0 ||
 												runningPolicyId !== null}
@@ -1124,10 +1197,11 @@
 											resourceType="volume"
 											showStopContainers
 											onEdit={() => openSchedule('volume', policy.id)}
-											editDisabled={isReadOnly || !canUpdateBackupPolicies}
+											editDisabled={isReadOnly || !canUpdateBackupPolicies || localDockerDisabled}
 											onRun={() => runPolicy('volume', policy.id)}
 											runDisabled={isReadOnly ||
 												!canCreateBackups ||
+												localDockerDisabled ||
 												backupActivity.activeIds.length > 0 ||
 												runningPolicyId !== null}
 											running={runningPolicyId === policy.id}
@@ -1163,6 +1237,7 @@
 					projectPolicies={projectPolicyCollection.policies}
 					volumePolicies={systemVolumePolicyCollection.policies}
 					recoveryKeyStored={policyCollection.recoveryKeyStored}
+					{localDockerDisabled}
 					destinations={data.destinations}
 					volumeOptions={systemVolumeOptions}
 					volumeOptionsLoading={systemVolumeOptionsLoading}

@@ -361,24 +361,6 @@ func (s *AuthService) Login(ctx context.Context, username, password string, meta
 	return localUser, tokenPair, nil
 }
 
-func (s *AuthService) OidcLogin(ctx context.Context, userInfo types.OidcUserInfo, tokenResp *types.OidcTokenResponse, meta types.SessionMeta) (*user.User, *TokenPair, error) {
-	localUser, isNewUser, err := s.PrepareOidcLogin(ctx, userInfo, tokenResp)
-	if err != nil {
-		return nil, nil, err
-	}
-	if localUser.PasskeyMFAEnabled {
-		return nil, nil, ErrMFARequired
-	}
-	tokenPair, err := s.CompleteLogin(ctx, localUser, meta, session.UserSessionSourceOidc, "", database.JSON{
-		"newUser": isNewUser,
-		"subject": userInfo.Subject,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return localUser, tokenPair, nil
-}
-
 func (s *AuthService) LogLogout(ctx context.Context, localUser *user.User) {
 	if localUser == nil {
 		return
@@ -787,6 +769,22 @@ func (s *AuthService) verifyTokenClaims(ctx context.Context, tokenHash string, c
 	})
 
 	return dbUser, userSession.ID, nil
+}
+
+// CheckSessionActive fails once the session is revoked or expired, or its user is disabled or deleted.
+func (s *AuthService) CheckSessionActive(ctx context.Context, userID, sessionID string) error {
+	localUser, err := s.userService.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if localUser.Disabled {
+		return ErrUserDisabled
+	}
+	userSession, err := s.sessionService.GetSessionByID(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	return session.ValidateActive(userSession)
 }
 
 func (s *AuthService) RequirePasswordChanged(localUser *user.User, operationID string) error {

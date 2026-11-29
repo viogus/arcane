@@ -298,11 +298,15 @@ func (s *EnvironmentService) ResolveAgentEnvironmentByToken(ctx context.Context,
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve cached agent environment: %w", err)
 		}
-		if cached.Enabled {
-			return envID, nil
+		if subtle.ConstantTimeCompare([]byte(kit.FromPtr(cached.AccessToken)), []byte(token)) == 1 {
+			if cached.Enabled {
+				return envID, nil
+			}
+			s.agentTokens.sync(envID, "")
+			return "", errors.New("invalid agent token")
 		}
-		s.agentTokens.sync(envID, "")
-		return "", errors.New("invalid agent token")
+		// A resolve racing a rotation can re-cache the old token; drop it and ask the database.
+		s.agentTokens.byToken.Delete(token)
 	}
 	if wasCached {
 		s.agentTokens.mu.Lock()
@@ -780,10 +784,6 @@ func (s *EnvironmentService) DockerHostForEnvironment(ctx context.Context, envir
 	return env.DockerHostURL()
 }
 
-func (s *EnvironmentService) GetDB() *database.DB {
-	return s.db
-}
-
 func (s *EnvironmentService) ResolveEventEnvironmentByAccessToken(ctx context.Context, token string) (string, error) {
 	env, err := s.ResolveEnvironmentByAccessToken(ctx, token)
 	if err != nil {
@@ -972,18 +972,6 @@ func (s *EnvironmentService) ListVisibleEnvironments(ctx context.Context) ([]typ
 	}
 
 	return out, nil
-}
-
-func (s *EnvironmentService) ListRemoteEnvironmentIDs(ctx context.Context) ([]string, error) {
-	envs, err := s.ListActiveRemoteEnvironments(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(envs))
-	for _, env := range envs {
-		ids = append(ids, env.ID)
-	}
-	return ids, nil
 }
 
 func (s *EnvironmentService) ListRemoteEnvironments(ctx context.Context) ([]Environment, error) {
@@ -1651,21 +1639,6 @@ func (s *EnvironmentService) EnsureSwarmNodeAgentEnvironment(ctx context.Context
 	return created, nil
 }
 
-func (s *EnvironmentService) UpdateSwarmNodeIdentity(ctx context.Context, envID, swarmNodeID string) error {
-	updates := map[string]any{
-		"swarm_node_id": swarmNodeID,
-		"updated_at":    new(time.Now()),
-	}
-
-	if err := s.db.WithContext(ctx).Model(&Environment{}).Where("id = ?", envID).Updates(updates).Error; err != nil {
-		return fmt.Errorf("failed to update swarm node identity: %w", err)
-	}
-	s.invalidateEnvironmentCache(envID)
-	s.NotifyRuntimeStateChanged()
-
-	return nil
-}
-
 func (s *EnvironmentService) EnrollAgentEnvironment(ctx context.Context, p EnrollAgentEnvironmentParams) (*types.AgentEnrollResponse, error) {
 	env, err := s.CreateEnvironment(ctx, &Environment{
 		Name:                  cmp.Or(strings.TrimSpace(p.Hostname), "Agent"),
@@ -1719,8 +1692,9 @@ func (s *EnvironmentService) ListEnrollmentTokens(ctx context.Context) ([]types.
 
 func (s *EnvironmentService) CreateEnrollmentToken(ctx context.Context, p CreateEnrollmentTokenParams) (*types.EnrollmentTokenCreated, error) {
 	created, err := s.enrollment.Create(ctx, enrollment.CreateParams{
-		MaxUses: p.Request.MaxUses,
-		Name:    p.Request.Name,
+		MaxUses:    p.Request.MaxUses,
+		Name:       p.Request.Name,
+		ManagerURL: s.config.AppUrl,
 	})
 	if err != nil {
 		return nil, err
@@ -1801,6 +1775,7 @@ func (s *EnvironmentService) MintDeploymentSnippets(ctx context.Context, envID s
 		EnvironmentID: &env.ID,
 		MaxUses:       new(1),
 		Name:          env.Name,
+		ManagerURL:    s.config.AppUrl,
 	})
 	if err != nil {
 		return nil, err
