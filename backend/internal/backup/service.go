@@ -365,6 +365,10 @@ func NewEngine(admission *runs.Admission, imageService *image.ImageService, auth
 	}
 }
 
+func (e *Engine) Disabled() bool {
+	return e.backupsDisabled
+}
+
 func (e *Engine) TryAcquireRun(ctx context.Context, scope, id string) (*runs.Lease, bool, error) {
 	return e.admission.TryAcquire(ctx, types.SchedulerAdmissionKey{Scope: scope, ID: id})
 }
@@ -1454,12 +1458,18 @@ func CheckScheduledRemote(ctx context.Context, db *database.DB, destinations *s3
 	return fmt.Errorf("%w: %s", ErrRemoteRepositoryMissing, result.Reason)
 }
 
+func scopeVolumeBackups(ctx context.Context, query *gorm.DB, table string) *gorm.DB {
+	if table == "volume_backups" {
+		return query.Where("environment_id = ?", envcontext.EnvironmentIDOrDefault(ctx))
+	}
+	return query
+}
+
 func ExpiredRunIDs(ctx context.Context, db *database.DB, table, policyID string, keep int) ([]string, error) {
 	var expired []string
 	for _, status := range []string{"succeeded", "failed"} {
 		var ids []string
-		if err := db.WithContext(ctx).
-			Table(table).
+		if err := scopeVolumeBackups(ctx, db.WithContext(ctx).Table(table), table).
 			Where(
 				"policy_id = ? AND status = ? AND (COALESCE(local_snapshot_id, '') <> '' OR COALESCE(remote_snapshot_id, '') <> '')",
 				policyID,
@@ -1473,8 +1483,7 @@ func ExpiredRunIDs(ctx context.Context, db *database.DB, table, policyID string,
 		expired = append(expired, ids...)
 	}
 	var offsite []string
-	if err := db.WithContext(ctx).
-		Table(table).
+	if err := scopeVolumeBackups(ctx, db.WithContext(ctx).Table(table), table).
 		Where("policy_id = ? AND COALESCE(remote_snapshot_id, '') <> ''", policyID).
 		Order("created_at DESC").
 		Limit(keep).
@@ -1491,7 +1500,7 @@ func ExpiredUnmanagedRunIDs(ctx context.Context, db *database.DB, table string, 
 	var expired []string
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var stamped []string
-		if err := tx.Table(table).Where("orphaned_at IS NOT NULL").Pluck("id", &stamped).Error; err != nil {
+		if err := scopeVolumeBackups(ctx, tx.Table(table), table).Where("orphaned_at IS NOT NULL").Pluck("id", &stamped).Error; err != nil {
 			return fmt.Errorf("load backup orphan marks: %w", err)
 		}
 		orphaned := make(map[string]struct{}, len(orphanedIDs))
@@ -1507,16 +1516,16 @@ func ExpiredUnmanagedRunIDs(ctx context.Context, db *database.DB, table string, 
 			managed = append(managed, id)
 		}
 		for batch := range slices.Chunk(managed, DeletionBatchSize) {
-			if err := tx.Table(table).Where("id IN ?", batch).Update("orphaned_at", nil).Error; err != nil {
+			if err := scopeVolumeBackups(ctx, tx.Table(table), table).Where("id IN ?", batch).Update("orphaned_at", nil).Error; err != nil {
 				return fmt.Errorf("clear backup orphan marks: %w", err)
 			}
 		}
 		for batch := range slices.Chunk(slices.Collect(maps.Keys(orphaned)), DeletionBatchSize) {
-			if err := tx.Table(table).Where("id IN ?", batch).Update("orphaned_at", sweep.Now).Error; err != nil {
+			if err := scopeVolumeBackups(ctx, tx.Table(table), table).Where("id IN ?", batch).Update("orphaned_at", sweep.Now).Error; err != nil {
 				return fmt.Errorf("mark orphaned backups: %w", err)
 			}
 		}
-		query := tx.Table(table).
+		query := scopeVolumeBackups(ctx, tx.Table(table), table).
 			Where("status <> ?", "running").
 			Where(tx.Where("trigger IN ? AND created_at < ?", []string{types.SystemBackupTriggerSafety, types.SystemBackupTriggerManager}, cutoff).Or("orphaned_at < ?", cutoff))
 		if len(sweep.Within) > 0 {

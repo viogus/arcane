@@ -12,6 +12,7 @@ import (
 	"github.com/labstack/echo/v5"
 
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	wshub "getarcane.dev/arcane/v3/pkg/ws"
 	"getarcane.dev/types/v3"
 )
@@ -34,16 +35,17 @@ func (h *WebSocketHandler) ContainerStats(c *echo.Context) error {
 		return nil
 	}
 
+	hubKey := c.Param("id") + "|" + containerID
 	for attempt := range 2 {
-		actual, loaded := h.containerStatsHubs.LoadOrStore(containerID, wshub.NewHub(64))
+		actual, loaded := h.containerStatsHubs.LoadOrStore(hubKey, wshub.NewHub(64))
 		hub, _ := actual.(*wshub.Hub)
 		if !loaded {
-			h.runContainerStatsHub(containerID, hub)
+			h.runContainerStatsHub(c.Request().Context(), hubKey, containerID, hub)
 		}
 		if wshub.ServeClientWithOnRemove(h.ctx, hub, conn, onRemove) {
 			return nil
 		}
-		h.containerStatsHubs.CompareAndDelete(containerID, hub)
+		h.containerStatsHubs.CompareAndDelete(hubKey, hub)
 		slog.DebugContext(c.Request().Context(), "container stats hub stopped before client registration; retrying",
 			"containerId", containerID, "attempt", attempt+1)
 	}
@@ -54,8 +56,12 @@ func (h *WebSocketHandler) ContainerStats(c *echo.Context) error {
 	return nil
 }
 
-func (h *WebSocketHandler) runContainerStatsHub(containerID string, hub *wshub.Hub) {
-	ctx, cancel := context.WithCancel(h.ctx)
+func (h *WebSocketHandler) runContainerStatsHub(reqCtx context.Context, hubKey, containerID string, hub *wshub.Hub) {
+	baseCtx := h.ctx
+	if target, ok := envcontext.TargetFromContext(reqCtx); ok {
+		baseCtx = envcontext.WithTarget(baseCtx, target)
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
 	var cleanupTimer *time.Timer
 	var cleanupTimerMu sync.Mutex
 
@@ -71,7 +77,7 @@ func (h *WebSocketHandler) runContainerStatsHub(containerID string, hub *wshub.H
 			if cleanupTimer != timer || hub.Len() > 0 {
 				return
 			}
-			h.containerStatsHubs.CompareAndDelete(containerID, hub)
+			h.containerStatsHubs.CompareAndDelete(hubKey, hub)
 			slog.DebugContext(ctx, "container stats hub idle, cleaning up upstream stream", "containerId", containerID)
 			cleanupTimer = nil
 			cancel()
@@ -95,7 +101,7 @@ func (h *WebSocketHandler) runContainerStatsHub(containerID string, hub *wshub.H
 		defer close(statsChan)
 
 		err := h.containerService.StreamStats(ctx, containerID, statsChan)
-		h.containerStatsHubs.CompareAndDelete(containerID, hub)
+		h.containerStatsHubs.CompareAndDelete(hubKey, hub)
 		if err == nil || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			cancel()
 			return

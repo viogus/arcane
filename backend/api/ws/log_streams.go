@@ -16,6 +16,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	wshub "getarcane.dev/arcane/v3/pkg/ws"
 	"getarcane.dev/types/v3"
 )
@@ -169,6 +170,7 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 	params := parseLogStreamParams(c)
 	h.serveLogStream(c, types.WSKindProjectLogs, projectID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
+			c.Request().Context(),
 			streamKey,
 			projectID,
 			"project",
@@ -203,6 +205,7 @@ func normalizeContainerLogMessage(line string) wshub.LogMessage {
 }
 
 func (h *WebSocketHandler) startLogHub(
+	reqCtx context.Context,
 	key, resourceID, label string,
 	params logStreamParams,
 	stream func(context.Context, string, chan<- string, types.LogStreamOptions) error,
@@ -210,7 +213,11 @@ func (h *WebSocketHandler) startLogHub(
 	normalizeText func(string) string,
 	onEmptyHook func(*wsLogStream),
 ) *wsLogStream {
-	ctx, cancel := context.WithCancel(h.ctx) //nolint:gosec // Cancel is stored on the stream and runs on idle teardown.
+	baseCtx := h.ctx
+	if target, ok := envcontext.TargetFromContext(reqCtx); ok {
+		baseCtx = envcontext.WithTarget(baseCtx, target)
+	}
+	ctx, cancel := context.WithCancel(baseCtx) //nolint:gosec // Cancel is stored on the stream and runs on idle teardown.
 	ls := &wsLogStream{
 		hub:             wshub.NewHub(1024),
 		firstSubscriber: make(chan struct{}),
@@ -353,6 +360,7 @@ func (h *WebSocketHandler) ContainerLogs(c *echo.Context) error {
 	params := parseLogStreamParams(c)
 	h.serveLogStream(c, types.WSKindContainerLogs, containerID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
+			c.Request().Context(),
 			streamKey,
 			containerID,
 			"container",
@@ -375,6 +383,7 @@ func (h *WebSocketHandler) ServiceLogs(c *echo.Context) error {
 	params := parseLogStreamParams(c)
 	h.serveLogStream(c, types.WSKindServiceLogs, serviceID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
+			c.Request().Context(),
 			streamKey,
 			serviceID,
 			"service",

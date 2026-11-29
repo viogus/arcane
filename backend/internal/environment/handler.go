@@ -380,10 +380,12 @@ func (h *EnvironmentHandler) CreateEnvironment(ctx context.Context, input *Creat
 		return nil, huma.Error400BadRequest("Invalid environment body")
 	}
 
+	isDockerHost := strings.TrimSpace(kit.FromPtr(input.Body.DockerHost)) != ""
 	created, err := h.environmentService.CreateEnvironment(ctx, &Environment{
-		Name:    input.Body.Name,
-		Status:  string(EnvironmentStatusPending),
-		Enabled: !submitted["enabled"] || input.Body.Enabled,
+		Name:       input.Body.Name,
+		DockerHost: input.Body.DockerHost,
+		Status:     string(kit.Ternary(isDockerHost, EnvironmentStatusOffline, EnvironmentStatusPending)),
+		Enabled:    !submitted["enabled"] || input.Body.Enabled,
 	}, &user.ID, &user.Username)
 	if err != nil {
 		apiErr := common.ToAPIError(err)
@@ -448,12 +450,14 @@ func (h *EnvironmentHandler) UpdateEnvironment(ctx context.Context, input *Updat
 	}
 	remote := input.ID != LocalEnvironmentID
 	writable := map[string]bool{
-		"name":    submitted["name"],
-		"enabled": remote && submitted["enabled"],
+		"name":        submitted["name"],
+		"enabled":     remote && submitted["enabled"],
+		"docker_host": remote && submitted["dockerHost"],
 	}
 	updates := map[string]any{
-		"name":    input.Body.Name,
-		"enabled": input.Body.Enabled,
+		"name":        input.Body.Name,
+		"enabled":     input.Body.Enabled,
+		"docker_host": kit.FromPtr(input.Body.DockerHost),
 	}
 	maps.DeleteFunc(updates, func(column string, _ any) bool {
 		return !writable[column]

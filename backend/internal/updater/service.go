@@ -56,6 +56,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/updater/children/execution"
 	"getarcane.dev/arcane/v3/internal/updater/children/recovery"
 	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/imageref"
@@ -411,7 +412,10 @@ func (s *UpdaterService) pendingContainerIDs(ctx context.Context, options types.
 		return s.recordContainerIDs(ctx, frozen)
 	}
 	var records []imageupdate.ImageUpdateRecord
-	if err := s.deps.DB.WithContext(ctx).Select("container_id", "repository", "tag").Where("has_update = ? AND project_id = ?", true, "").Find(&records).Error; err != nil {
+	if err := s.deps.DB.WithContext(ctx).
+		Select("container_id", "repository", "tag").
+		Where("environment_id = ? AND has_update = ? AND project_id = ?", envcontext.EnvironmentIDOrDefault(ctx), true, "").
+		Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("query pending image updates: %w", err)
 	}
 	pending := make([]updater.ImageUpdateRecord, 0, len(records))

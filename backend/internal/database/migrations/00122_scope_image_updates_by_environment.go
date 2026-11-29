@@ -148,6 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_image_updates_environment_id ON image_updates(env
 `
 	v122PostgresDown = `
 DROP INDEX IF EXISTS idx_image_updates_environment_id;
+DELETE FROM image_updates WHERE environment_id <> '0';
 -- Rollback hits the same naming hazard as the upgrade: drop whatever primary key exists.
 DO $$
 DECLARE constraint_name text;

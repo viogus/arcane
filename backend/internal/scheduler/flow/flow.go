@@ -22,6 +22,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/francis"
 	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/types/v3"
@@ -309,7 +310,7 @@ func (e *Engine) Retire(ctx context.Context, wf *Workflow, run types.SchedulerRu
 
 func (e *Engine) startInstance(ctx context.Context, wf *Workflow, run types.SchedulerRun, bound bool, payload any, activity activitylib.StartRequest, evidence []types.TargetOutcome) (string, error) {
 	instanceID := wf.def.Name + "-" + uuid.NewV7().String()
-	binding := Binding{RootID: instanceID}
+	binding := Binding{EnvironmentID: envcontext.EnvironmentIDFromContext(ctx), RootID: instanceID}
 	if bound {
 		instanceID = fmt.Sprintf("%s-%s-%d", wf.def.Name, run.ID, run.AttemptCount)
 		binding = Binding{EnvironmentID: run.EnvironmentID, JobID: run.JobID, RunID: run.ID, RootID: instanceID}
@@ -327,7 +328,7 @@ func (e *Engine) startInstance(ctx context.Context, wf *Workflow, run types.Sche
 		}
 	}
 	if activityID != "" {
-		if activityErr := e.startActivity(ctx, wf, activityID, cmp.Or(run.EnvironmentID, "0"), activity); activityErr != nil {
+		if activityErr := e.startActivity(ctx, wf, activityID, cmp.Or(binding.EnvironmentID, "0"), activity); activityErr != nil {
 			return "", activityErr
 		}
 	}

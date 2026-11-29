@@ -366,18 +366,22 @@ func (s *VolumeService) backupStore() volumebackup.Store {
 		RemoteSnapshotIDs: func(ctx context.Context, destinationID string) ([]string, error) {
 			var knownIDs []string
 			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).
-				Where("s3_destination_id = ? AND remote_snapshot_id <> ''", destinationID).
+				Where("environment_id = ? AND s3_destination_id = ? AND remote_snapshot_id <> ''", envcontext.EnvironmentIDOrDefault(ctx), destinationID).
 				Pluck("remote_snapshot_id", &knownIDs).Error
 			return knownIDs, err
 		},
 		LocalSnapshotIDs: func(ctx context.Context) ([]string, error) {
 			var knownIDs []string
-			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).Where("local_snapshot_id <> ''").Pluck("local_snapshot_id", &knownIDs).Error
+			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).
+				Where("environment_id = ? AND local_snapshot_id <> ''", envcontext.EnvironmentIDOrDefault(ctx)).
+				Pluck("local_snapshot_id", &knownIDs).Error
 			return knownIDs, err
 		},
 		CountLocal: func(ctx context.Context) (int64, error) {
 			var count int64
-			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).Where("local_snapshot_id <> ''").Count(&count).Error
+			err := s.db.WithContext(ctx).Model(&VolumeBackup{}).
+				Where("environment_id = ? AND local_snapshot_id <> ''", envcontext.EnvironmentIDOrDefault(ctx)).
+				Count(&count).Error
 			return count, err
 		},
 	}

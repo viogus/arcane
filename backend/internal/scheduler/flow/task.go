@@ -148,6 +148,9 @@ func (e *Engine) standaloneContext(ctx context.Context, binding Binding) (contex
 		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("load instance %s progress: %w", binding.RootID, err))
 	}
 	ctx = activitylib.WithActivityBatchID(ctx, binding.RootID)
+	if e.coordinator != nil {
+		ctx = e.coordinator.ScopeContext(ctx, run.EnvironmentID)
+	}
 	return jobcontext.WithExecution(ctx, run, func(target types.TargetOutcome) error {
 		defer e.evidence.Lock(binding.RootID)()
 		var targets []types.TargetOutcome

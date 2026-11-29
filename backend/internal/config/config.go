@@ -196,6 +196,10 @@ func loadFromEnv(cfg *Config) error {
 			envValue = cmp.Or(kit.TrimQuotes(envValue), fieldType.Tag.Get("default"))
 		}
 
+		if envTag == rustic.EnvDisabled {
+			field.SetBool(rustic.DisabledFromEnv())
+			return
+		}
 		if err := setFieldValue(field, envValue); err != nil {
 			errs = append(errs, fmt.Errorf("invalid environment variable %s: %w", envTag, err))
 		}

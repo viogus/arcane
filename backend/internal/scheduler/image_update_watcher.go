@@ -66,6 +66,7 @@ type (
 		done                   chan struct{}
 		metadataReady          chan struct{}
 		stopped                chan struct{}
+		scanRunning            sync.Map
 		triggerGeneration      atomic.Uint64
 		acknowledgedGeneration atomic.Uint64
 		triggeredAt            atomic.Int64
@@ -76,7 +77,7 @@ type (
 		runMu                  sync.Mutex
 		eventDegraded          atomic.Bool
 		running                atomic.Bool
-		scanRunning            atomic.Bool
+		localDockerDisabled    bool
 		stopping               atomic.Bool
 	}
 
@@ -101,18 +102,19 @@ const (
 
 func NewImageUpdateWatcher(p ImageUpdateWatcherParams) *ImageUpdateWatcher {
 	return &ImageUpdateWatcher{
-		imageUpdateService: p.ImageUpdateService,
-		settingsService:    p.SettingsService,
-		dockerService:      p.DockerService,
-		projectService:     p.ProjectService,
-		coordinator:        p.Coordinator,
-		environments:       p.Environments,
-		debounce:           imageUpdateWatcherDebounce,
-		backfillRetry:      imageUpdateWatcherBackfillRetry,
-		metadataReady:      make(chan struct{}),
-		stopped:            make(chan struct{}),
-		trigger:            make(chan struct{}, 1),
-		scheduleRefresh:    make(chan struct{}, 1),
+		imageUpdateService:  p.ImageUpdateService,
+		settingsService:     p.SettingsService,
+		dockerService:       p.DockerService,
+		projectService:      p.ProjectService,
+		coordinator:         p.Coordinator,
+		environments:        p.Environments,
+		localDockerDisabled: p.Config != nil && !p.Config.LocalDockerEnabled,
+		debounce:            imageUpdateWatcherDebounce,
+		backfillRetry:       imageUpdateWatcherBackfillRetry,
+		metadataReady:       make(chan struct{}),
+		stopped:             make(chan struct{}),
+		trigger:             make(chan struct{}, 1),
+		scheduleRefresh:     make(chan struct{}, 1),
 	}
 }
 
@@ -242,7 +244,10 @@ func (w *ImageUpdateWatcher) scanAdmissionReady(timer *time.Timer, ready, submit
 // scanEnvironmentIDs lists the daemons a scan must cover: the manager's own environment plus every
 // docker-host environment it serves in-process. A failure to list them must not block the local scan.
 func (w *ImageUpdateWatcher) scanEnvironmentIDs(ctx context.Context) []string {
-	ids := []string{"0"}
+	var ids []string
+	if !w.localDockerDisabled {
+		ids = append(ids, "0")
+	}
 	if w.environments == nil {
 		return ids
 	}
@@ -260,17 +265,23 @@ func (w *ImageUpdateWatcher) scanEnvironmentIDs(ctx context.Context) []string {
 
 func (w *ImageUpdateWatcher) submitTriggeredScan(ctx context.Context, generation uint64, submitted chan<- error) {
 	var err error
+	admitted := 0
+	total := 0
 	func() {
 		defer concurrency.RecoverToError(&err, "image scan admission")
-		for _, environmentID := range w.scanEnvironmentIDs(ctx) {
+		envIDs := w.scanEnvironmentIDs(ctx)
+		total = len(envIDs)
+		for _, environmentID := range envIDs {
 			if _, submitErr := w.coordinator.Submit(ctx, types.SchedulerRequest{JobID: w.Name(), EnvironmentID: environmentID, Trigger: "watcher"}); submitErr != nil {
 				// A busy or unavailable environment must not stop the others from scanning.
 				slog.WarnContext(ctx, "Failed to submit image scan", "environmentId", environmentID, "error", submitErr)
 				err = errors.Join(err, submitErr)
+				continue
 			}
+			admitted++
 		}
 	}()
-	if err == nil {
+	if err == nil || total == 0 || admitted > 0 {
 		w.acknowledgedGeneration.Store(generation)
 	}
 	select {
@@ -324,20 +335,21 @@ func (w *ImageUpdateWatcher) RunNow(ctx context.Context) (err error) {
 	if !w.running.Load() {
 		return errors.New("image update watcher is not running")
 	}
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	if _, executing := jobcontext.Run(ctx); executing {
-		if !w.scanRunning.CompareAndSwap(false, true) {
+		if _, loaded := w.scanRunning.LoadOrStore(envID, struct{}{}); loaded {
 			return common.Classify(common.ErrImageScanInProgress, errors.New("an image update check is already in progress"))
 		}
-		defer w.scanRunning.Store(false)
+		defer w.scanRunning.Delete(envID)
 		defer concurrency.RecoverToError(&err, "image update scan worker")
 		return w.executeScan(ctx)
 	}
-	if w.scanRunning.Load() {
+	if _, running := w.scanRunning.Load(envID); running {
 		return common.Classify(common.ErrImageScanInProgress, errors.New("an image update check is already in progress"))
 	}
 	// A manual check runs against the environment the request was made for, so triggering it from a
 	// docker-host environment's page scans that daemon instead of the manager's own.
-	run, err := w.coordinator.Submit(ctx, types.SchedulerRequest{JobID: w.Name(), EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx), Trigger: "manual"})
+	run, err := w.coordinator.Submit(ctx, types.SchedulerRequest{JobID: w.Name(), EnvironmentID: envID, Trigger: "manual"})
 	if err != nil {
 		return err
 	}

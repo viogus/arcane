@@ -471,13 +471,19 @@ func (q *Coordinator) SetEnvironmentTargetResolver(resolve func(context.Context,
 	q.environmentTarget = resolve
 }
 
-func (q *Coordinator) ExecutionContext(ctx context.Context, run types.SchedulerRun, instanceID string) context.Context {
-	ctx = activity.WithActivityBatchID(ctx, run.ID)
-	if envID := strings.TrimSpace(run.EnvironmentID); envID != "" && q.environmentTarget != nil {
+// ScopeContext attaches the docker-host target for envID to ctx when envID is served in-process.
+func (q *Coordinator) ScopeContext(ctx context.Context, envID string) context.Context {
+	if envID = strings.TrimSpace(envID); envID != "" && q.environmentTarget != nil {
 		if dockerHost := q.environmentTarget(ctx, envID); dockerHost != "" {
-			ctx = envcontext.WithTarget(ctx, envcontext.Target{EnvironmentID: envID, DockerHost: dockerHost})
+			return envcontext.WithTarget(ctx, envcontext.Target{EnvironmentID: envID, DockerHost: dockerHost})
 		}
 	}
+	return ctx
+}
+
+func (q *Coordinator) ExecutionContext(ctx context.Context, run types.SchedulerRun, instanceID string) context.Context {
+	ctx = activity.WithActivityBatchID(ctx, run.ID)
+	ctx = q.ScopeContext(ctx, run.EnvironmentID)
 	return jobcontext.WithExecution(ctx, run, func(target types.TargetOutcome) error {
 		return q.UpdateRun(ctx, run, func(current *types.SchedulerRun) error {
 			if !kit.Ternary(instanceID == "", current.Status == types.RunStatusRunning && current.Owner == run.Owner, ActiveWorkflow(*current, instanceID)) {

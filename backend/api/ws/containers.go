@@ -80,7 +80,7 @@ func (h *WebSocketHandler) ContainersStats(c *echo.Context) error {
 			case <-subCtx.Done():
 			}
 		}()
-		h.containersStatsHub.Subscribe(subCtx, strings.Join(want, ","),
+		h.containersStatsHub.Subscribe(subCtx, c.Param("id")+"|"+strings.Join(want, ","),
 			func(runCtx context.Context, publish func(containersStatsResult)) {
 				for {
 					samples, err := h.containerService.SampleResources(runCtx, want, containersStatsInterval/4)

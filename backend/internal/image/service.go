@@ -981,8 +981,9 @@ func (s *ImageService) GetUpdateInfoByContainers(ctx context.Context, containers
 		if err != nil {
 			return nil, err
 		}
+		envID := envcontext.EnvironmentIDOrDefault(ctx)
 		var tagRecords []imageupdate.ImageUpdateRecord
-		if fetchErr := s.db.WithContext(ctx).Where("container_id = ? AND project_id = ? AND image_id IN ?", "", "", imageIDs).Find(&tagRecords).Error; fetchErr != nil {
+		if fetchErr := s.db.WithContext(ctx).Where("environment_id = ? AND container_id = ? AND project_id = ? AND image_id IN ?", envID, "", "", imageIDs).Find(&tagRecords).Error; fetchErr != nil {
 			return nil, fmt.Errorf("failed to fetch image tag update records: %w", fetchErr)
 		}
 		for containerID, imageID := range digestImageIDs {
@@ -1004,7 +1005,7 @@ func (s *ImageService) GetUpdateInfoByContainers(ctx context.Context, containers
 		return result, nil
 	}
 	var records []imageupdate.ImageUpdateRecord
-	if err := s.db.WithContext(ctx).Where("container_id IN ?", tagContainerIDs).Find(&records).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("environment_id = ? AND container_id IN ?", envcontext.EnvironmentIDOrDefault(ctx), tagContainerIDs).Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("failed to fetch container update records: %w", err)
 	}
 	for i := range records {
@@ -1177,7 +1178,7 @@ func (s *ImageService) ListImagesPaginated(ctx context.Context, params paginatio
 	}
 
 	if len(imageIDs) > 0 {
-		if err := s.db.WithContext(ctx).Where("id IN ? OR image_id IN ?", imageIDs, imageIDs).Find(&updateRecords).Error; err != nil {
+		if err := s.db.WithContext(ctx).Where("environment_id = ? AND (id IN ? OR image_id IN ?)", envID, imageIDs, imageIDs).Find(&updateRecords).Error; err != nil {
 			return nil, pagination.Response{}, fmt.Errorf("failed to fetch image update records: %w", err)
 		}
 	}
