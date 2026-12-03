@@ -269,6 +269,7 @@ func (s *ProjectService) EnsureGitOpsProjectLinked(ctx context.Context, gitOpsSy
 		SyncDirectory:          gitOpsSync.SyncDirectory,
 		PullImageAfterSync:     gitOpsSync.PullImageAfterSync,
 		RedeployAfterSync:      gitOpsSync.RedeployAfterSync,
+		RedeployPolicy:         gitOpsSync.RedeployPolicy,
 		Mode:                   gitOpsSync.Mode,
 		BackupDirectory:        gitOpsSync.BackupDirectory,
 		BackupPaths:            gitOpsSync.BackupPaths,
@@ -621,9 +622,17 @@ func (s *ProjectService) ListProjectsDirectories(ctx context.Context) ([]types.P
 	if err != nil {
 		return nil, err
 	}
+	// A missing primary directory is created on first use, so an unmounted one silently lists nothing and loses its files on recreate.
+	var mounts []projects.HostMount
+	mountsKnown := false
+	if selfcontainer.RunningInContainer() {
+		found, mountsErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, projects.GetCurrentContainerMounts)
+		mounts, mountsKnown = found, mountsErr == nil
+	}
 	statuses := make([]types.ProjectsDirectoryStatus, 0, len(roots))
 	for _, root := range roots {
 		_, listErr := acfs.Host{}.List(ctx, root.ContainerPath)
+		resolved, evalErr := filepath.EvalSymlinks(root.ContainerPath)
 		statuses = append(statuses, types.ProjectsDirectoryStatus{
 			Path:          root.Path,
 			ContainerPath: root.ContainerPath,
@@ -631,6 +640,7 @@ func (s *ProjectService) ListProjectsDirectories(ctx context.Context) ([]types.P
 			Primary:       root.Primary,
 			Enabled:       root.Enabled,
 			Exists:        listErr == nil,
+			NotMounted:    mountsKnown && listErr == nil && projects.ResolveHostPath(mounts, kit.Ternary(evalErr == nil, resolved, root.ContainerPath)).IsAbsent(),
 		})
 	}
 	return statuses, nil
@@ -691,8 +701,8 @@ func (s *ProjectService) startProject(ctx context.Context, projectID string, ser
 	if err != nil {
 		return err
 	}
-	// Callers restart uncancelled while holding the project's locks, so the load gives up with the Docker API.
-	loadCtx, cancel := context.WithTimeout(ctx, timeouts.DefaultDockerAPI)
+	// Callers restart uncancelled while holding the project's locks, so the load is bounded by the project timeout.
+	loadCtx, cancel := context.WithTimeout(ctx, s.dockerService.CallTimeout(dockerInternal.TimeoutProject))
 	model, err := s.loadComposeProjectForProject(loadCtx, proj, nil)
 	cancel()
 	if err != nil {

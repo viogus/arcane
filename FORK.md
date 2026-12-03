@@ -90,8 +90,9 @@ renumber it past the fork's versions instead of moving an applied migration: ups
 `projects:jobs:run` grant became 00119, the 3.1.2 backup rewrite (upstream 00120
 `project_backups`, 00122 `backup_policies`, 00123 schedule move, 00124 `user_groups`) became
 00123–00126 (with `volume_backup_policies.environment_id` folded into 00124), and upstream 3.2.0's
-00125 `resource_role_assignments` and 00126 `group_idp_mappings` became 00127–00128, and upstream
-00127 `image_patches_patched_ref_index` became 00129.
+`00125` `resource_role_assignments` and `00126` `group_idp_mappings` became 00127–00128, upstream
+00127 `image_patches_patched_ref_index` became 00129, and upstream 3.2.1+'s 00128
+`seed_operation_timeouts` and 00129 `gitops_redeploy_policy` became 00130–00131.
 
 ## Upgrading 2.x → 3.x
 

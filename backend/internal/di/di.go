@@ -79,14 +79,17 @@ var (
 			job.NewJobService,
 			fx.Annotate(role.NewRoleService, fx.OnStop((*role.RoleService).Stop)),
 			fx.Annotate(apikey.NewApiKeyService, fx.OnStop((*apikey.ApiKeyService).Stop)),
-			func(db *database.DB, roles *role.RoleService, settingsService *settings.SettingsService) *user.UserService {
-				return user.NewUserService(user.UserServiceParams{
-					DB:                   db,
-					RoleService:          roles,
-					SettingsService:      settingsService,
-					RevokeSessionsExcept: session.RevokeAllUserSessionsExceptInDB,
-				})
-			},
+			fx.Annotate(
+				func(db *database.DB, roles *role.RoleService, settingsService *settings.SettingsService) *user.UserService {
+					return user.NewUserService(user.UserServiceParams{
+						DB:                   db,
+						RoleService:          roles,
+						SettingsService:      settingsService,
+						RevokeSessionsExcept: session.RevokeAllUserSessionsExceptInDB,
+					})
+				},
+				fx.OnStop((*user.UserService).Stop),
+			),
 			kv.NewKVService,
 			session.NewSessionService,
 			environment.NewLister,
@@ -203,7 +206,7 @@ var (
 				return podman.NewService(podman.Config{
 					Engine: localDocker.Engine,
 					ContainerLabels: func(ctx context.Context, containerRef string) (map[string]string, error) {
-						inspect, err := localDocker.Call(ctx, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
+						inspect, err := localDocker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
 							return dockerClient.ContainerInspect(ctx, containerRef, mobyClient.ContainerInspectOptions{})
 						})
 						if err != nil {
