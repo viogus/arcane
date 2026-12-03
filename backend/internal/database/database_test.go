@@ -1842,3 +1842,49 @@ func TestMigration00129_ImagePatchesPatchedRefIndexUpDown(t *testing.T) {
 	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
 	assert.Zero(t, count)
 }
+
+func TestMigration00130_SeedOperationTimeoutsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-operation-timeouts-migration.db")
+	rawDB.SetMaxOpenConns(1)
+	const seeded = `SELECT COUNT(*) FROM settings WHERE key LIKE '%OperationTimeout' AND key <> 'gitOperationTimeout' AND value = '120'`
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('dockerApiTimeout', '120')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 130))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, seeded).Scan(&count))
+	assert.Equal(t, 6, count)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 129))
+	require.NoError(t, rawDB.QueryRowContext(ctx, seeded).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00131_GitOpsRedeployPolicyUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-gitops-redeploy-policy.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 130))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO git_repositories (id, name, url, auth_type) VALUES ('r1', 'repo', 'https://example.com/repo.git', 'none')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO gitops_syncs (id, name, environment_id, repository_id, branch, compose_path, project_name, redeploy_after_sync) VALUES
+		('s1', 'default-sync', '0', 'r1', 'main', 'compose.yaml', 'app1', 0),
+		('s2', 'always-sync', '0', 'r1', 'main', 'compose.yaml', 'app2', 1)`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 131))
+	var policy1, policy2 string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT redeploy_policy FROM gitops_syncs WHERE id = 's1'`).Scan(&policy1))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT redeploy_policy FROM gitops_syncs WHERE id = 's2'`).Scan(&policy2))
+	assert.Equal(t, "running", policy1)
+	assert.Equal(t, "always", policy2)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 130))
+	var hasCol int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy'`).Scan(&hasCol))
+	assert.Zero(t, hasCol)
+}

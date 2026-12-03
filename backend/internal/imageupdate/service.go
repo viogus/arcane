@@ -667,7 +667,7 @@ func (s *ImageUpdateService) getImageRefByID(ctx context.Context, imageID string
 	imageID = strings.TrimPrefix(imageID, "sha256:")
 
 	if imageRef, ok := func() (string, bool) {
-		inspectResponse, inspectErr := s.dockerService.Call(ctx, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		inspectResponse, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 			return dockerClient.ImageInspect(ctx, imageID)
 		})
 		if inspectErr != nil {
@@ -798,7 +798,7 @@ func filterImageSummariesByContainerOptOut(images []mobyImage.Summary, container
 }
 
 func (s *ImageUpdateService) inspectLocalImageSnapshot(ctx context.Context, imageRef string, composeBuildRefs map[string]struct{}) (*localImageSnapshot, error) {
-	inspectResponse, err := s.dockerService.Call(ctx, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+	inspectResponse, err := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return dockerClient.ImageInspect(ctx, imageRef)
 	})
 	if err != nil {
@@ -871,7 +871,7 @@ func (s *ImageUpdateService) CheckImageUpdateByID(ctx context.Context, imageID s
 	}
 	if len(result.ContainerUpdates) == 0 {
 		saveErr := func() error {
-			dockerImage, inspectErr := s.dockerService.Call(ctx, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+			dockerImage, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 				return dockerClient.ImageInspect(ctx, imageID)
 			})
 			if inspectErr != nil {
@@ -908,7 +908,7 @@ func (s *ImageUpdateService) saveUpdateResultWithSnapshot(ctx context.Context, i
 		if kit.FromPtr(snapshot).ImageID != "" {
 			return snapshot, nil
 		}
-		inspectResponse, inspectErr := s.dockerService.Call(ctx, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		inspectResponse, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 			return dockerClient.ImageInspect(ctx, imageRef)
 		})
 		if inspectErr != nil {
