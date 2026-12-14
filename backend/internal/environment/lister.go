@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"go.uber.org/fx"
+
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/mapping"
 
@@ -18,17 +20,27 @@ import (
 	"getarcane.dev/types/v3"
 )
 
-type Lister struct {
-	db      *database.DB
-	tunnels *agent.TunnelRegistry
-	config  *config.Config
-}
+type (
+	Lister struct {
+		db      *database.DB
+		tunnels *agent.TunnelRegistry
+		config  *config.Config
+	}
 
-func NewLister(db *database.DB, tunnels *agent.TunnelRegistry, cfg *config.Config) *Lister {
+	ListerParams struct {
+		fx.In
+
+		DB      *database.DB
+		Tunnels *agent.TunnelRegistry
+		Config  *config.Config
+	}
+)
+
+func NewLister(p ListerParams) *Lister {
 	return &Lister{
-		db:      db,
-		tunnels: tunnels,
-		config:  cfg,
+		db:      p.DB,
+		tunnels: p.Tunnels,
+		config:  p.Config,
 	}
 }
 

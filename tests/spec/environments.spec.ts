@@ -219,6 +219,9 @@ test.describe('Settings', () => {
 			await expect(
 				page.getByRole('switch', { name: 'Vulnerability management', exact: true })
 			).toBeVisible();
+			await expect(
+				page.getByRole('switch', { name: 'Metrics History', exact: true })
+			).toBeEnabled();
 		});
 
 		test('should show job run history on the History tab', async ({ page }) => {
@@ -411,6 +414,16 @@ test.describe('Settings', () => {
 			await renameEnvironmentInHeader(page, `${envName}-discarded`);
 			await expect(saveButton).toBeEnabled();
 			await page.getByRole('link', { name: 'Back', exact: true }).first().click();
+			const leaveDialog = page.getByRole('dialog');
+			await expect(leaveDialog).toBeVisible();
+			await leaveDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+			await expect(leaveDialog).toBeHidden();
+			await expect(page).toHaveURL(new RegExp(`/agents/${environmentId}(?:\\?|$)`));
+			await expect(titleButton).toHaveText(`${envName}-discarded`);
+
+			await page.getByRole('link', { name: 'Back', exact: true }).first().click();
+			await expect(leaveDialog).toBeVisible();
+			await leaveDialog.getByRole('button', { name: 'Leave without saving', exact: true }).click();
 			await expect(page).toHaveURL('/agents?tab=environments');
 			await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
 			await page.getByRole('button', { name: envName, exact: true }).click();

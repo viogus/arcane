@@ -67,6 +67,7 @@ const (
 	UpdateTypeTag       = "tag"
 	UpdateTypeLocal     = "local"
 	UpdateTypeNotPulled = "not_pulled"
+	UpdateTypeSource    = "source"
 )
 
 func (i *ImageUpdateRecord) TableName() string {

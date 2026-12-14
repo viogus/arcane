@@ -14,21 +14,21 @@ import (
 	"uuid"
 
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/docker"
 
-	"getarcane.dev/arcane/v3/internal/activity"
-	"getarcane.dev/arcane/v3/internal/backup"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
+	backupInternal "getarcane.dev/arcane/v3/internal/backup"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
-	volumeDomain "getarcane.dev/arcane/v3/internal/volume"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
@@ -401,8 +401,8 @@ func (f *fakeEnvironment) DeleteVolume(_ context.Context, name string, _ types.A
 func TestProjectTransfer(t *testing.T) {
 	db, openErr := gorm.Open(sqlite.Open("file:project-transfer?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, openErr)
-	require.NoError(t, db.AutoMigrate(&activity.Activity{}, &activity.ActivityMessage{}))
-	activities := activity.NewActivityService(&database.DB{DB: db}, nil)
+	require.NoError(t, db.AutoMigrate(&activityInternal.Activity{}, &activityInternal.ActivityMessage{}))
+	activities := activityInternal.NewActivityService(&database.DB{DB: db}, nil)
 	harness := flowtest.New(t, activities)
 	admission := runs.NewAdmission(harness.Runtime.Service(), t.Name())
 	require.NoError(t, admission.Register(harness.Runtime))
@@ -432,7 +432,7 @@ func TestProjectTransfer(t *testing.T) {
 			defer mu.Unlock()
 			return webhookCount, nil
 		},
-		VolumeSizes: func(context.Context) (map[string]volumeDomain.VolumeSizeData, error) {
+		VolumeSizes: func(context.Context) (map[string]volumeInternal.VolumeSizeData, error) {
 			return nil, nil
 		},
 		BackupStore: func(context.Context) string {
@@ -442,7 +442,7 @@ func TestProjectTransfer(t *testing.T) {
 			return timeouts.DefaultProjectTransfer
 		},
 		Activities: activities,
-		Backups: backup.NewEngine(admission, nil, func(_ context.Context, requester types.BackupRequester) error {
+		Backups: backupInternal.NewEngine(admission, nil, nil, func(_ context.Context, requester types.BackupRequester) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if slices.Contains(denied, requester.Permission) {
@@ -774,7 +774,7 @@ func TestProjectTransfer(t *testing.T) {
 					SourceEnvironmentID: opts.SourceEnvironmentID,
 					ProjectID:           opts.ProjectID,
 					Request:             request,
-				}, activitylib.StartRequest{EnvironmentID: opts.SourceEnvironmentID}, types.TargetOutcome{
+				}, activity.StartRequest{EnvironmentID: opts.SourceEnvironmentID}, types.TargetOutcome{
 					ResourceType: "project_transfer",
 					ID:           checkpointID,
 					Status:       types.RunStatusRunning,
@@ -832,6 +832,16 @@ func TestProjectTransfer(t *testing.T) {
 			recorded := slices.Clone(webhooks)
 			mu.Unlock()
 			tc.verify(t, source, target, recorded)
+			// Wait for Start's background release and any canceled-step rollback to free the
+			// admission lease before the next subtest reuses the same project ID.
+			require.Eventually(t, func() bool {
+				lease, admitted, acquireErr := service.deps.Backups.TryAcquireRun(t.Context(), admissionScope, opts.SourceEnvironmentID+":"+opts.ProjectID)
+				if acquireErr != nil || !admitted {
+					return false
+				}
+				lease.Release(t.Context())
+				return true
+			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
 }
@@ -945,7 +955,7 @@ func TestCreateTransferResource(t *testing.T) {
 				Environment: func(environmentID string) Environment {
 					return kit.Ternary(environmentID == "remote", target, source)
 				},
-				Backups: backup.NewEngine(nil, nil, func(_ context.Context, requester types.BackupRequester) error {
+				Backups: backupInternal.NewEngine(nil, nil, nil, func(_ context.Context, requester types.BackupRequester) error {
 					if slices.Contains(tc.denied, requester.Permission) {
 						return errors.New("permission denied")
 					}

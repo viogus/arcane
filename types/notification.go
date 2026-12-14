@@ -57,6 +57,41 @@ type (
 		ContainerID   string `json:"containerId"`
 	}
 
+	// NotificationDispatchMetricsAlert reports a host metric crossing its threshold, or recovering below it.
+	NotificationDispatchMetricsAlert struct {
+		Metric          MetricsAlertMetric `json:"metric" enum:"cpu,memory,disk,cpu_temperature"`
+		Target          string             `json:"target,omitempty" doc:"Mountpoint of the disk that crossed the threshold"`
+		Value           float64            `json:"value"`
+		Threshold       float64            `json:"threshold"`
+		DurationMinutes int                `json:"durationMinutes"`
+		Resolved        bool               `json:"resolved"`
+	}
+
+	DeploymentRevision struct {
+		Repository     string `json:"repository"`
+		Branch         string `json:"branch"`
+		PreviousCommit string `json:"previousCommit,omitempty"`
+		Commit         string `json:"commit"`
+		Message        string `json:"message,omitempty"`
+		Link           string `json:"link,omitempty"`
+	}
+
+	NotificationDispatchDeployment struct {
+		Revision        *DeploymentRevision `json:"revision,omitempty"`
+		Project         string              `json:"project"`
+		Source          string              `json:"source"`
+		Elapsed         string              `json:"elapsed"`
+		Failure         string              `json:"failure,omitempty"`
+		ChangedServices []string            `json:"changedServices,omitempty"`
+	}
+
+	NotificationDispatchContainerEvent struct {
+		EventType     string `json:"eventType"`
+		ContainerName string `json:"containerName"`
+		ContainerID   string `json:"containerId"`
+		ExitCode      string `json:"exitCode,omitempty"`
+	}
+
 	NotificationDispatchRequest struct {
 		ImageUpdate          *NotificationDispatchImageUpdate          `json:"imageUpdate,omitempty"`
 		BatchImageUpdate     *NotificationDispatchBatchImageUpdate     `json:"batchImageUpdate,omitempty"`
@@ -65,6 +100,9 @@ type (
 		VulnerabilityFound   *NotificationDispatchVulnerabilityFound   `json:"vulnerabilityFound,omitempty"`
 		PruneReport          *NotificationDispatchPruneReport          `json:"pruneReport,omitempty"`
 		AutoHeal             *NotificationDispatchAutoHeal             `json:"autoHeal,omitempty"`
+		MetricsAlert         *NotificationDispatchMetricsAlert         `json:"metricsAlert,omitempty"`
+		ContainerEvent       *NotificationDispatchContainerEvent       `json:"containerEvent,omitempty"`
+		Deployment           *NotificationDispatchDeployment           `json:"deployment,omitempty"`
 		Kind                 NotificationDispatchKind                  `json:"kind"`
 	}
 
@@ -93,4 +131,7 @@ const (
 	NotificationDispatchKindVulnerabilityFound   NotificationDispatchKind = "vulnerability_found"
 	NotificationDispatchKindPruneReport          NotificationDispatchKind = "prune_report"
 	NotificationDispatchKindAutoHeal             NotificationDispatchKind = "auto_heal"
+	NotificationDispatchKindMetricsAlert         NotificationDispatchKind = "metrics_alert"
+	NotificationDispatchKindContainerEvent       NotificationDispatchKind = "container_event"
+	NotificationDispatchKindDeployment           NotificationDispatchKind = "deployment"
 )

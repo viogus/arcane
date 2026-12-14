@@ -38,16 +38,17 @@ import (
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/labels"
 	"kit.getarcane.app/updater/pkg/utils/tagpolicy"
+	"kit.getarcane.app/updater/refs"
 	updatertypes "kit.getarcane.app/updater/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/event"
-	"getarcane.dev/arcane/v3/internal/image"
-	"getarcane.dev/arcane/v3/internal/imageupdate"
-	"getarcane.dev/arcane/v3/internal/kv"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
+	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/internal/project/children/deployment"
 	projectdetails "getarcane.dev/arcane/v3/internal/project/children/details"
@@ -59,8 +60,8 @@ import (
 	"getarcane.dev/arcane/v3/internal/project/children/update"
 	"getarcane.dev/arcane/v3/internal/project/children/workspace"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/settings"
-	"getarcane.dev/arcane/v3/internal/upload"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	uploadInternal "getarcane.dev/arcane/v3/internal/upload"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
@@ -68,6 +69,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/iconcatalog"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/sqlite"
@@ -78,6 +80,13 @@ import (
 )
 
 type (
+	RedeployRequest struct {
+		Options   *types.ProjectDeployOptions
+		Sync      *GitOpsSync
+		Actor     types.Actor
+		ProjectID string
+	}
+
 	ProjectService struct {
 		composeCoordinator types.ComposeCoordinator
 
@@ -88,9 +97,9 @@ type (
 		composeIdentities types.ComposeCache[types.ComposeIdentity]
 
 		db                       *database.DB
-		settingsService          *settings.SettingsService
-		eventService             *event.EventService
-		imageService             *image.ImageService
+		settingsService          *settingsInternal.SettingsService
+		eventService             *eventInternal.EventService
+		imageService             *imageInternal.ImageService
 		dockerService            *dockerInternal.DockerClientService
 		lifecycleService         *LifecycleService
 		workspace                *workspace.Service
@@ -100,8 +109,9 @@ type (
 		deployment               *deployment.Service
 		updates                  *update.Service
 		containerRegistryService *registryInternal.ContainerRegistryService
-		uploads                  *upload.UploadService
+		uploads                  *uploadInternal.UploadService
 		config                   *config.Config
+		Deployments              *concurrency.Signal[types.NotificationDispatchDeployment]
 		FilesChanged             *concurrency.Signal[string]
 		Deleted                  *concurrency.Signal[string]
 
@@ -149,23 +159,23 @@ type (
 
 	ProjectServiceParams struct {
 		DB                       *database.DB
-		SettingsService          *settings.SettingsService
-		EventService             *event.EventService
-		ImageService             *image.ImageService
+		SettingsService          *settingsInternal.SettingsService
+		EventService             *eventInternal.EventService
+		ImageService             *imageInternal.ImageService
 		DockerService            *dockerInternal.DockerClientService
 		BuildService             builder
 		LifecycleService         *LifecycleService
 		ContainerRegistryService *registryInternal.ContainerRegistryService
-		Uploads                  *upload.UploadService
+		Uploads                  *uploadInternal.UploadService
 		Config                   *config.Config
-		KVService                *kv.KVService
+		KVService                *kvInternal.KVService
 	}
 
 	// The pre-deploy script is trusted like the repo's compose.yaml; configuring its path is the trust event.
 	LifecycleService struct {
 		db              *database.DB
-		settingsService *settings.SettingsService
-		eventService    *event.EventService
+		settingsService *settingsInternal.SettingsService
+		eventService    *eventInternal.EventService
 		hooks           *lifecycle.Service
 	}
 
@@ -173,17 +183,20 @@ type (
 		fx.In
 
 		DB              *database.DB
-		SettingsService *settings.SettingsService
-		EventService    *event.EventService
+		SettingsService *settingsInternal.SettingsService
+		EventService    *eventInternal.EventService
 		DockerService   *dockerInternal.DockerClientService
-		ImageService    *image.ImageService
+		ImageService    *imageInternal.ImageService
 	}
 
 	ServiceUpdateOptions struct {
+		PatchTargets map[string]string // Approved container ID to project/service; nil for normal updates.
 		PinnedImages map[string]string
 		User         types.Actor
 		Services     []string
 		DiscoverTags bool
+		// KeepLocalImages continues with the local image when a pull fails.
+		KeepLocalImages bool
 	}
 
 	ProjectTagUpdate struct {
@@ -232,6 +245,11 @@ func (s *ProjectService) EnsureGitOpsProjectLinked(ctx context.Context, gitOpsSy
 	}
 
 	*gitOpsSync = GitOpsSync{ //exhaustruct:enforce
+		ManagedHashes:          gitOpsSync.ManagedHashes,
+		DeployedServices:       gitOpsSync.DeployedServices,
+		Drift:                  gitOpsSync.Drift,
+		Deployment:             gitOpsSync.Deployment,
+		ChangedFilesOnly:       gitOpsSync.ChangedFilesOnly,
 		BaseModel:              gitOpsSync.BaseModel,
 		Environment:            gitOpsSync.Environment,
 		Repository:             gitOpsSync.Repository,
@@ -347,7 +365,7 @@ func (s *ProjectService) CreateGitOpsManagedProject(ctx context.Context, req Git
 	}
 	if !req.SkipEvent {
 		s.logProjectEvent(
-			ctx, event.EventTypeProjectCreate, req.Project.ID, req.Project.Name, req.Actor,
+			ctx, eventInternal.EventTypeProjectCreate, req.Project.ID, req.Project.Name, req.Actor,
 			database.JSON{"action": "create", "projectID": req.Project.ID, "projectName": req.Project.Name, "path": req.Project.Path},
 			"could not log project creation",
 		)
@@ -457,6 +475,7 @@ func NewProjectService(p ProjectServiceParams) *ProjectService {
 		metaCache:                projects.NewComposeCache[projects.ArcaneComposeMetadata](1024, nil),
 		composeIdentities:        projects.NewComposeCache[types.ComposeIdentity](2048, nil),
 		composeNames:             composeNameCache{byName: make(map[string]string)},
+		Deployments:              concurrency.NewSignal[types.NotificationDispatchDeployment](),
 		FilesChanged:             concurrency.NewSignal[string](),
 		Deleted:                  concurrency.NewSignal[string](),
 	}
@@ -531,7 +550,7 @@ func (s *ProjectService) RecoverStuckProjectStatuses(ctx context.Context) error 
 }
 
 func (s *ProjectService) GetProjectsDirectory(ctx context.Context) (string, error) {
-	projectsDir, err := projects.GetProjectsDirectory(ctx, s.settingsService.GetStringSetting(ctx, "projectsDirectory"))
+	projectsDir, err := paths.GetProjectsDirectory(ctx, s.settingsService.GetStringSetting(ctx, "projectsDirectory"))
 	if err != nil {
 		return "", err
 	}
@@ -558,7 +577,7 @@ func (s *ProjectService) projectsRoots(ctx context.Context) ([]types.ProjectsDir
 	for _, entry := range entries {
 		roots = append(roots, types.ProjectsDirectoryStatus{
 			Path:          entry.Path,
-			ContainerPath: filepath.Clean(projects.ResolveConfiguredContainerDirectory(ctx, entry.Path, "")),
+			ContainerPath: filepath.Clean(paths.ResolveConfiguredContainerDirectory(ctx, entry.Path, "")),
 			Enabled:       entry.Enabled,
 		})
 	}
@@ -623,10 +642,10 @@ func (s *ProjectService) ListProjectsDirectories(ctx context.Context) ([]types.P
 		return nil, err
 	}
 	// A missing primary directory is created on first use, so an unmounted one silently lists nothing and loses its files on recreate.
-	var mounts []projects.HostMount
+	var mounts []selfcontainer.HostMount
 	mountsKnown := false
 	if selfcontainer.RunningInContainer() {
-		found, mountsErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, projects.GetCurrentContainerMounts)
+		found, mountsErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, selfcontainer.GetCurrentContainerMounts)
 		mounts, mountsKnown = found, mountsErr == nil
 	}
 	statuses := make([]types.ProjectsDirectoryStatus, 0, len(roots))
@@ -640,7 +659,7 @@ func (s *ProjectService) ListProjectsDirectories(ctx context.Context) ([]types.P
 			Primary:       root.Primary,
 			Enabled:       root.Enabled,
 			Exists:        listErr == nil,
-			NotMounted:    mountsKnown && listErr == nil && projects.ResolveHostPath(mounts, kit.Ternary(evalErr == nil, resolved, root.ContainerPath)).IsAbsent(),
+			NotMounted:    mountsKnown && listErr == nil && selfcontainer.ResolveHostPath(mounts, kit.Ternary(evalErr == nil, resolved, root.ContainerPath)).IsAbsent(),
 		})
 	}
 	return statuses, nil
@@ -683,7 +702,7 @@ func (s *ProjectService) stopProject(ctx context.Context, projectID string, serv
 	}); stopErr != nil {
 		return stopErr
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectStop, projectID, proj.Name, user, database.JSON{
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectStop, projectID, proj.Name, user, database.JSON{
 		"action":      "stop",
 		"projectID":   projectID,
 		"projectName": proj.Name,
@@ -720,7 +739,7 @@ func (s *ProjectService) startProject(ctx context.Context, projectID string, ser
 	}); startErr != nil {
 		return startErr
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectStart, projectID, proj.Name, user, database.JSON{
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectStart, projectID, proj.Name, user, database.JSON{
 		"action":      "start",
 		"projectID":   projectID,
 		"projectName": proj.Name,
@@ -743,8 +762,8 @@ func (s *ProjectService) LockProject(ctx context.Context, op, projectID string) 
 	return unlock, nil
 }
 
-func (s *ProjectService) logProjectEvent(ctx context.Context, eventType event.EventType, projectID, projectName string, user types.Actor, metadata database.JSON, action string) {
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
+func (s *ProjectService) logProjectEvent(ctx context.Context, eventType eventInternal.EventType, projectID, projectName string, user types.Actor, metadata database.JSON, action string) {
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 		Type:          eventType,
 		ResourceType:  "project",
 		ResourceID:    projectID,
@@ -870,7 +889,7 @@ func (s *ProjectService) EnsureProjectPathUnderRoot(ctx context.Context, proj *P
 	projPathAbs, absErr := filepath.Abs(proj.Path)
 	for _, root := range roots {
 		rootAbs, _ := filepath.Abs(root.ContainerPath)
-		if projects.IsSafeSubdirectory(rootAbs, kit.Ternary(absErr == nil, projPathAbs, proj.Path)) {
+		if paths.IsSafeSubdirectory(rootAbs, kit.Ternary(absErr == nil, projPathAbs, proj.Path)) {
 			return nil
 		}
 	}
@@ -891,17 +910,17 @@ func (s *ProjectService) projectPathMapper(ctx context.Context) *projects.PathMa
 	for _, entry := range entries {
 		configuredDirs = append(configuredDirs, entry.Path)
 	}
-	var mounts []projects.HostMount
+	var mounts []selfcontainer.HostMount
 	for _, configured := range configuredDirs {
 		containerDir, hostDir, mapped := strings.Cut(strings.TrimSpace(configured), ":")
-		if mapped && !projects.IsWindowsDrivePath(configured) && strings.HasPrefix(containerDir, "/") && strings.TrimSpace(hostDir) != "" {
-			mounts = append(mounts, projects.HostMount{
+		if mapped && !paths.IsWindowsDrivePath(configured) && strings.HasPrefix(containerDir, "/") && strings.TrimSpace(hostDir) != "" {
+			mounts = append(mounts, selfcontainer.HostMount{
 				Destination: filepath.Clean(containerDir),
 				Source:      filepath.Clean(strings.TrimSpace(hostDir)),
 			})
 		}
 	}
-	containerMounts, mountsErr := projects.GetCurrentContainerMounts(ctx, dockerClient)
+	containerMounts, mountsErr := selfcontainer.GetCurrentContainerMounts(ctx, dockerClient)
 	if mountsErr != nil {
 		slog.DebugContext(ctx, "failed to read container mounts for path mapping", "error", mountsErr)
 	}
@@ -1179,9 +1198,9 @@ func (s *LifecycleService) runPreDeploy(ctx context.Context, project *Project, a
 		slog.WarnContext(ctx, "failed to persist lifecycle last-run state", "syncId", syncRecord.ID, "error", persistErr)
 	}
 
-	if _, eventErr := s.eventService.CreateEvent(ctx, event.CreateEventRequest{
-		Type:     event.EventTypeLifecycleExecute,
-		Severity: kit.Ternary(status == lifecycle.LifecycleStatusSuccess, event.EventSeveritySuccess, event.EventSeverityWarning),
+	if _, eventErr := s.eventService.CreateEvent(ctx, eventInternal.CreateEventRequest{
+		Type:     eventInternal.EventTypeLifecycleExecute,
+		Severity: kit.Ternary(status == lifecycle.LifecycleStatusSuccess, eventInternal.EventSeveritySuccess, eventInternal.EventSeverityWarning),
 		Title: kit.Ternary(
 			status == lifecycle.LifecycleStatusSuccess,
 			"Pre-deploy lifecycle hook succeeded: "+project.Name,
@@ -1280,33 +1299,50 @@ func (s *ProjectService) UpdateProjectServices(ctx context.Context, projectID st
 	if err != nil {
 		return err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
-	return s.updateProjectServices(ctx, projectID, options)
+	tagsSaved, err = s.updateProjectServices(ctx, projectID, options)
+	return err
 }
 
-func (s *ProjectService) updateProjectServices(ctx context.Context, projectID string, options ServiceUpdateOptions) error {
+// publishTagSave is deferred to run after the project unlock: the on-save Git sync takes that lock and gives up after leaseWaitTimeout.
+func (s *ProjectService) publishTagSave(projectID string, saved *bool) {
+	if *saved {
+		s.FilesChanged.Publish(projectID)
+	}
+}
+
+// updateProjectServices reports whether it wrote discovered tags to the project files.
+func (s *ProjectService) updateProjectServices(ctx context.Context, projectID string, options ServiceUpdateOptions) (bool, error) {
+	tagsSaved := false
 	dockerHost, err := s.dockerService.ResolveHostForContext(ctx)
 	if err != nil {
-		return err
+		return tagsSaved, err
 	}
 	proj, err := s.getMutableProject(ctx, projectID)
 	if err != nil {
-		return err
+		return tagsSaved, err
 	}
 	if options.DiscoverTags {
 		effective, loadErr := s.loadComposeProjectForProject(ctx, proj, nil, options.Services...)
 		if loadErr != nil {
-			return fmt.Errorf("load project for service image checks: %w", loadErr)
+			return tagsSaved, fmt.Errorf("load project for service image checks: %w", loadErr)
 		}
-		changes, changesErr := s.updates.ImageChanges(ctx, effective, options.Services, strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) != "")
+		gitOwnedSync, ownedErr := s.gitOwnedProjectSync(ctx, proj)
+		if ownedErr != nil {
+			return tagsSaved, ownedErr
+		}
+		changes, changesErr := s.updates.ImageChanges(ctx, effective, options.Services, gitOwnedSync != nil)
 		if changesErr != nil {
-			return changesErr
+			return tagsSaved, changesErr
 		}
 		if len(changes) > 0 {
-			saved, saveErr := s.saveProjectServiceImages(ctx, projectID, changes)
+			saved, saveErr := s.saveProjectServiceImages(ctx, projectID, changes, options)
 			if saveErr != nil {
-				return saveErr
+				return tagsSaved, saveErr
 			}
+			tagsSaved = true
 			if len(options.Services) > 0 {
 				options.Services = slices.Compact(slices.Sorted(slices.Values(slices.Concat(options.Services, saved))))
 			}
@@ -1317,45 +1353,74 @@ func (s *ProjectService) updateProjectServices(ctx context.Context, projectID st
 	prepare := deployment.PrepareProjectBindDirectories(proj.Path)
 	compProj, err := s.loadComposeProjectForProject(ctx, proj, prepare, options.Services...)
 	if err != nil {
-		return fmt.Errorf("failed to load compose project: %w", err)
+		return tagsSaved, fmt.Errorf("failed to load compose project: %w", err)
 	}
 	dependents, stoppedDependents := s.deployment.NamespaceDependents(ctx, compProj, options.Services)
 	if len(dependents)+len(stoppedDependents) > 0 {
 		slog.InfoContext(ctx, "recreating namespace dependents with updated services", "projectId", projectID, "services", options.Services, "dependents", dependents, "stoppedDependents", stoppedDependents)
 		if compProj, err = s.loadComposeProjectForProject(ctx, proj, prepare, slices.Concat(options.Services, dependents, stoppedDependents)...); err != nil {
-			return fmt.Errorf("failed to load compose project with dependents: %w", err)
+			return tagsSaved, fmt.Errorf("failed to load compose project with dependents: %w", err)
+		}
+	}
+	if options.PatchTargets != nil {
+		if scopeErr := s.checkPatchScope(ctx, projectID, compProj, options, slices.Concat(dependents, stoppedDependents)); scopeErr != nil {
+			return tagsSaved, scopeErr
+		}
+	}
+	for name, svc := range compProj.Services {
+		if options.PatchTargets != nil && !slices.Contains(options.Services, name) {
+			// Compose must not pull a different image when recreating a dependent.
+			svc.PullPolicy = composeTypes.PullPolicyNever
+			compProj.Services[name] = svc
+		}
+		prepared, imageName, generated := projects.PrepareDeployServiceConfig(projectID, compProj.Name, name, svc)
+		if !generated {
+			continue
+		}
+		built, existsErr := s.imageService.ImageExistsLocally(ctx, imageName)
+		if existsErr != nil {
+			return tagsSaved, existsErr
+		}
+		if built {
+			compProj.Services[name] = prepared
 		}
 	}
 
 	defer s.eventService.BeginComposeSuppressionWindow(compProj.Name)()
 
 	if updateProjectStatusErr := s.updateProjectStatus(ctx, projectID, ProjectStatusDeploying); updateProjectStatusErr != nil {
-		return updateProjectStatusErr
+		return tagsSaved, updateProjectStatusErr
+	}
+	restoreStatus := func(ctx context.Context) {
+		if statusErr := s.updateProjectStatus(ctx, projectID, previousStatus); statusErr != nil {
+			slog.ErrorContext(ctx, "failed to restore project status before service update", "projectId", projectID, "error", statusErr)
+		}
 	}
 
+	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
+	// Build services are skipped by the image pull, so Git-built ones are rebuilt here.
+	if rebuildErr := s.deployment.RebuildSourceServices(ctx, compProj, options.Services, progressWriter, &options.User); rebuildErr != nil {
+		restoreStatus(context.WithoutCancel(ctx))
+		return tagsSaved, rebuildErr
+	}
 	authConfigs, authErr := s.containerRegistryService.GetAllRegistryAuthConfigs(ctx)
 	if authErr != nil {
 		slog.WarnContext(ctx, "failed to load registry auth for compose pulls", "error", authErr)
 	}
-	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
 	if updateServicesErr := s.composeCoordinator.UpdateServices(ctx, types.ComposeServiceUpdate{
 		Project: compProj, DockerHost: dockerHost, Services: options.Services, Dependents: dependents, StoppedDependents: stoppedDependents,
 		Images: s.deployment.ImageOperations(&options.User, nil, options.PinnedImages), Progress: progressWriter,
 		AuthConfigs: authConfigs, WaitTimeout: timeouts.GetDuration(s.settingsService.GetSettingsConfig().DeployWaitTimeout.AsInt(), timeouts.DefaultDeployWait),
-		RestoreBeforeMutation: func(ctx context.Context) {
-			if statusErr := s.updateProjectStatus(ctx, projectID, previousStatus); statusErr != nil {
-				slog.ErrorContext(ctx, "failed to restore project status before service update", "projectId", projectID, "error", statusErr)
-			}
-		},
+		RestoreBeforeMutation: restoreStatus, KeepLocalImages: options.KeepLocalImages,
 		Recover: func(ctx context.Context) {
 			s.restoreRuntimeProjectStatus(ctx, projectID)
 		},
 	}); updateServicesErr != nil {
-		return updateServicesErr
+		return tagsSaved, updateServicesErr
 	}
 
 	if updateProjectStatusandCountsErr := s.updateProjectStatusAndCounts(context.WithoutCancel(ctx), projectID, mo.Some(ProjectStatusRunning)); updateProjectStatusandCountsErr != nil {
-		return updateProjectStatusandCountsErr
+		return tagsSaved, updateProjectStatusandCountsErr
 	}
 
 	metadata := database.JSON{
@@ -1370,9 +1435,9 @@ func (s *ProjectService) updateProjectServices(ctx context.Context, projectID st
 	if len(stoppedDependents) > 0 {
 		metadata["stoppedDependents"] = stoppedDependents
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectUpdate, projectID, proj.Name, options.User, metadata, "could not log project service update action")
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectUpdate, projectID, proj.Name, options.User, metadata, "could not log project service update action")
 
-	return nil
+	return tagsSaved, nil
 }
 
 func (s *ProjectService) ArchiveProject(ctx context.Context, projectID string, user types.Actor) error {
@@ -1409,7 +1474,7 @@ func (s *ProjectService) ArchiveProject(ctx context.Context, projectID string, u
 	}
 
 	s.logProjectEvent(
-		ctx, event.EventTypeProjectUpdate, projectID, proj.Name, user,
+		ctx, eventInternal.EventTypeProjectUpdate, projectID, proj.Name, user,
 		database.JSON{"action": "archived", "projectID": projectID, "projectName": proj.Name},
 		"could not log project archive action",
 	)
@@ -1440,7 +1505,7 @@ func (s *ProjectService) UnarchiveProject(ctx context.Context, projectID string,
 	}
 
 	s.logProjectEvent(
-		ctx, event.EventTypeProjectUpdate, projectID, proj.Name, user,
+		ctx, eventInternal.EventTypeProjectUpdate, projectID, proj.Name, user,
 		database.JSON{"action": "unarchived", "projectID": projectID, "projectName": proj.Name},
 		"could not log project unarchive action",
 	)
@@ -1524,8 +1589,9 @@ func (s *ProjectService) deployProject(ctx context.Context, projectID string, us
 		return err
 	}
 
+	s.recordGitOpsDeployment(context.WithoutCancel(ctx), projectFromDb, projectModel)
 	s.logProjectEvent(
-		ctx, event.EventTypeProjectDeploy, projectID, projectModel.Name, user,
+		ctx, eventInternal.EventTypeProjectDeploy, projectID, projectModel.Name, user,
 		database.JSON{"action": "deploy", "projectID": projectID, "projectName": projectModel.Name},
 		"could not log project deployment action",
 	)
@@ -1575,7 +1641,8 @@ func (s *ProjectService) downProject(ctx context.Context, projectFromDb *Project
 		return fmt.Errorf("failed to bring down project: %w", composeDownErr)
 	}
 
-	s.logProjectEvent(ctx, event.EventTypeProjectStop, projectID, projectFromDb.Name, user, database.JSON{
+	s.recordGitOpsDeployment(context.WithoutCancel(ctx), projectFromDb, nil)
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectStop, projectID, projectFromDb.Name, user, database.JSON{
 		"action":      "down",
 		"projectID":   projectID,
 		"projectName": projectFromDb.Name,
@@ -1774,7 +1841,7 @@ func (s *ProjectService) CreateProject(ctx context.Context, opts CreateProjectOp
 	}
 
 	s.logProjectEvent(
-		ctx, event.EventTypeProjectCreate, proj.ID, proj.Name, opts.Actor,
+		ctx, eventInternal.EventTypeProjectCreate, proj.ID, proj.Name, opts.Actor,
 		database.JSON{"action": "create", "projectID": proj.ID, "projectName": proj.Name, "path": projectPath, "reusedDirectory": reused},
 		"could not log project creation",
 	)
@@ -1918,7 +1985,7 @@ func (s *ProjectService) ExportProjectArchive(ctx context.Context, projectID str
 	pack := func(w io.Writer) error {
 		return projects.PackProjectDirectory(ctx, proj.Path, w)
 	}
-	session, err := s.uploads.WriteSession(ctx, upload.WriteSessionOptions{
+	session, err := s.uploads.WriteSession(ctx, uploadInternal.WriteSessionOptions{
 		Write:    pack,
 		Kind:     types.UploadKindProjectArchive,
 		Filename: projects.SanitizeProjectName(proj.Name) + ".tar.gz",
@@ -2003,6 +2070,11 @@ func (s *ProjectService) destroyProject(ctx context.Context, projectID string, o
 			if hostErr != nil {
 				return hostErr
 			}
+			release, prepareErr := opts.PrepareVolumeRemoval(ctx, removableVolumeNames(compProj))
+			if prepareErr != nil {
+				return fmt.Errorf("failed to prepare project volumes for removal: %w", prepareErr)
+			}
+			defer release()
 			defer s.eventService.BeginComposeSuppressionWindow(compProj.Name)()
 			if derr := projects.ComposeDown(ctx, types.ComposeDownOptions{
 				Project:       compProj,
@@ -2042,7 +2114,7 @@ func (s *ProjectService) destroyProject(ctx context.Context, projectID string, o
 	if !opts.RemoveFiles {
 		if projectsDir, dirErr := s.ProjectRootDirectory(ctx, proj.Path); dirErr != nil {
 			slog.WarnContext(ctx, "Failed to resolve projects directory for quarantine", "error", dirErr)
-		} else if projects.IsSafeSubdirectory(projectsDir, proj.Path) && filepath.Clean(projectsDir) != filepath.Clean(proj.Path) {
+		} else if paths.IsSafeSubdirectory(projectsDir, proj.Path) && filepath.Clean(projectsDir) != filepath.Clean(proj.Path) {
 			trashName := fmt.Sprintf("%s%s-%d", projects.ArcaneTrashPrefix, filepath.Base(proj.Path), time.Now().Unix())
 			trashPath := filepath.Join(filepath.Dir(proj.Path), trashName)
 			if renameErr := (acfs.Root{Path: filepath.Dir(proj.Path)}).Rename(ctx, "/"+filepath.Base(proj.Path), "/"+trashName); renameErr != nil {
@@ -2054,7 +2126,7 @@ func (s *ProjectService) destroyProject(ctx context.Context, projectID string, o
 	}
 	s.invalidateProjectCaches(projectID)
 
-	s.logProjectEvent(ctx, event.EventTypeProjectDelete, projectID, proj.Name, user, database.JSON{
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectDelete, projectID, proj.Name, user, database.JSON{
 		"action":        "destroy",
 		"projectID":     projectID,
 		"projectName":   proj.Name,
@@ -2065,14 +2137,27 @@ func (s *ProjectService) destroyProject(ctx context.Context, projectID string, o
 	return nil
 }
 
-func (s *ProjectService) runsArcane(ctx context.Context, proj *Project) bool {
-	containers, err := s.details.ComposeContainers(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "could not list compose containers to check self-redeploy guard; skipping guard", "error", err)
-		return false
+func removableVolumeNames(compProj *composeTypes.Project) []string {
+	names := make([]string, 0, len(compProj.Volumes))
+	for _, vol := range compProj.Volumes {
+		if !vol.External {
+			names = append(names, vol.Name)
+		}
 	}
+	return names
+}
+
+func (s *ProjectService) projectContainers(ctx context.Context, project types.ProjectRecord) ([]mobyContainer.Summary, error) {
+	containers, err := s.dockerService.ListContainers(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	return listing.IndexComposeContainers(containers).ProjectContainers(project), nil
+}
+
+func runsArcane(containers []mobyContainer.Summary) bool {
 	currentContainerID, currentContainerErr := cgroup.CurrentContainerID()
-	return slices.ContainsFunc(listing.IndexComposeContainers(containers).ProjectContainers(projectRecord(*proj)), func(c mobyContainer.Summary) bool {
+	return slices.ContainsFunc(containers, func(c mobyContainer.Summary) bool {
 		return labels.ShouldDisableArcaneServerRedeploy(labels.RedeployCheck{
 			CurrentErr:         currentContainerErr,
 			Labels:             c.Labels,
@@ -2093,7 +2178,7 @@ func (s *ProjectService) soleDirectory(ctx context.Context, project types.Projec
 	}
 	dir := resolve(project.Path)
 	holds := func(path string) bool {
-		return projects.IsSafeSubdirectory(project.Path, path) || projects.IsSafeSubdirectory(dir, resolve(path))
+		return paths.IsSafeSubdirectory(project.Path, path) || paths.IsSafeSubdirectory(dir, resolve(path))
 	}
 	for _, root := range roots {
 		if holds(root.ContainerPath) {
@@ -2116,43 +2201,97 @@ func (s *ProjectService) soleDirectory(ctx context.Context, project types.Projec
 	return nil
 }
 
-func (s *ProjectService) RedeployProject(ctx context.Context, projectID string, user types.Actor, options *types.ProjectDeployOptions) error {
-	unlock, err := s.LockProject(ctx, "redeploy project", projectID)
+func changedServices(before, after []mobyContainer.Summary) []string {
+	previous := make(map[string]mobyContainer.Summary)
+	for _, c := range before {
+		if name := docker.ComposeServiceLabel(c.Labels); name != "" {
+			previous[name] = c
+		}
+	}
+	var changes []string
+	seen := make(map[string]bool)
+	for _, c := range after {
+		name := docker.ComposeServiceLabel(c.Labels)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		old, exists := previous[name]
+		delete(previous, name)
+		switch {
+		case !exists || old.Image != c.Image:
+			changes = append(changes, fmt.Sprintf("%s: %s → %s", name, cmp.Or(old.Image, "—"), c.Image))
+		case old.ImageID != "" && c.ImageID != "" && old.ImageID != c.ImageID:
+			changes = append(changes, fmt.Sprintf("%s: %s (%.12s → %.12s)", name, c.Image, strings.TrimPrefix(old.ImageID, "sha256:"), strings.TrimPrefix(c.ImageID, "sha256:")))
+		}
+	}
+	for name, old := range previous {
+		changes = append(changes, fmt.Sprintf("%s: %s → removed", name, old.Image))
+	}
+	slices.Sort(changes)
+	return changes
+}
+
+func (s *ProjectService) RedeployProject(ctx context.Context, req RedeployRequest) error {
+	unlock, err := s.LockProject(ctx, "redeploy project", req.ProjectID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	proj, err := s.getMutableProject(ctx, projectID)
+	proj, err := s.getMutableProject(ctx, req.ProjectID)
 	if err != nil {
 		return err
 	}
 
-	if _, resolveProjectComposeFileErr := s.ResolveProjectComposeFile(ctx, proj); resolveProjectComposeFileErr != nil {
-		return resolveProjectComposeFileErr
+	if _, resolveErr := s.ResolveProjectComposeFile(ctx, proj); resolveErr != nil {
+		return resolveErr
 	}
-
-	if s.runsArcane(ctx, proj) {
+	started := time.Now()
+	record := projectRecord(*proj)
+	before, listErr := s.projectContainers(ctx, record)
+	if listErr != nil {
+		slog.WarnContext(ctx, "could not list compose containers to check self-redeploy guard; skipping guard", "error", listErr)
+	}
+	if runsArcane(before) {
 		return common.ErrSelfRedeployBlocked
 	}
-
-	explicitPullPolicy := ""
-	if options != nil {
-		explicitPullPolicy = projects.NormalizeDeployPullPolicy(options.PullPolicy)
+	defaultPullPolicy := s.settingsService.GetStringSetting(ctx, "defaultDeployPullPolicy")
+	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
+	if pullErr := s.pullProjectImages(ctx, proj, cmp.Or(progressWriter, io.Discard), req.Actor, nil, func(model *composeTypes.Project) []string {
+		return projects.RedeployPullImageRefs(model, kit.FromPtr(req.Options).PullPolicy, defaultPullPolicy)
+	}); pullErr != nil {
+		slog.WarnContext(ctx, "failed to pull project images", "error", pullErr)
+		logWriter := docker.NewLogLineWriter(progressWriter)
+		_, _ = io.WriteString(logWriter, "WARNING: failed to pull project images; deploying with local images:\n"+pullErr.Error()+"\n")
+		_ = logWriter.Close()
 	}
-	defaultPullPolicy := projects.NormalizeDeployPullPolicy(s.settingsService.GetStringSetting(ctx, "defaultDeployPullPolicy"))
-	if explicitPullPolicy == "" && defaultPullPolicy != composeTypes.PullPolicyNever && defaultPullPolicy != composeTypes.PullPolicyAlways {
-		progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
-		writer := kit.Ternary(progressWriter == nil, io.Discard, progressWriter)
-		if pullProjectImagesErr := s.pullProjectImages(ctx, proj, writer, user, nil, projects.DefaultRedeployPullImageRefs); pullProjectImagesErr != nil {
-			slog.WarnContext(ctx, "failed to pull project images", "error", pullProjectImagesErr)
-			logWriter := docker.NewLogLineWriter(progressWriter)
-			_, _ = io.WriteString(logWriter, "WARNING: failed to pull project images; deploying with local images:\n"+pullProjectImagesErr.Error()+"\n")
-			_ = logWriter.Close()
+	deployErr := s.deployProject(ctx, proj.ID, req.Actor, req.Options)
+	elapsed := time.Since(started).Round(time.Millisecond)
+	var changes []string
+	if listErr == nil {
+		if after, afterErr := s.projectContainers(ctx, record); afterErr == nil {
+			changes = changedServices(before, after)
 		}
 	}
-
-	return s.deployProject(ctx, projectID, user, options)
+	var failure string
+	if deployErr != nil {
+		failure = deployErr.Error()
+	}
+	report := types.NotificationDispatchDeployment{ //exhaustruct:enforce
+		Project:         proj.Name,
+		Source:          kit.Ternary(req.Actor.ID == types.SystemUser.ID, "Webhook", "Manual"),
+		Revision:        nil,
+		ChangedServices: changes,
+		Elapsed:         elapsed.String(),
+		Failure:         failure,
+	}
+	if req.Sync != nil {
+		req.Sync.Deployment = &report
+	} else if ctx.Err() == nil {
+		s.Deployments.Publish(report)
+	}
+	return deployErr
 }
 
 func (s *ProjectService) PullProjectImages(ctx context.Context, projectID string, progressWriter io.Writer, user types.Actor, credentials []types.ContainerRegistryCredential) error {
@@ -2185,7 +2324,7 @@ func (s *ProjectService) pullProjectImages(
 
 	var pullErrs []error
 	for _, imageRef := range imageRefs {
-		if pullErr := s.imageService.Pull(ctx, image.PullRequest{
+		if pullErr := s.imageService.Pull(ctx, imageInternal.PullRequest{
 			Ref:         imageRef,
 			Progress:    progressWriter,
 			User:        user,
@@ -2251,9 +2390,9 @@ func (s *ProjectService) RunProjectJob(ctx context.Context, projectID, jobName s
 		"exitCode":    exitCode,
 	}
 	if runErr != nil {
-		s.eventService.LogErrorEvent(ctx, event.ResourceEvent{
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
 			Metadata:      metadata,
-			Type:          event.EventTypeProjectJobRun,
+			Type:          eventInternal.EventTypeProjectJobRun,
 			ResourceType:  "project",
 			ResourceID:    projectID,
 			ResourceName:  proj.Name,
@@ -2263,7 +2402,7 @@ func (s *ProjectService) RunProjectJob(ctx context.Context, projectID, jobName s
 		}, runErr)
 		return runErr
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectJobRun, projectID, proj.Name, user, metadata, "could not log project job run")
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectJobRun, projectID, proj.Name, user, metadata, "could not log project job run")
 	return nil
 }
 
@@ -2330,7 +2469,7 @@ func (s *ProjectService) RestartProject(ctx context.Context, projectID string, s
 	if len(services) > 0 {
 		metadata["services"] = append([]string(nil), services...)
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectStart, projectID, proj.Name, user, metadata, "could not log project restart action")
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectStart, projectID, proj.Name, user, metadata, "could not log project restart action")
 
 	return s.updateProjectStatusAndCounts(context.WithoutCancel(ctx), projectID, mo.Some(ProjectStatusRunning))
 }
@@ -2463,12 +2602,19 @@ func (s *ProjectService) GetProjectDetails(ctx context.Context, projectID string
 	if err != nil {
 		return types.Project{}, fmt.Errorf("failed to read project compose content: %w", err)
 	}
-	overrideFileName, overrideContent := func() (string, string) {
-		if !opts.IncludeComposeContent {
-			return "", ""
+	var hash, overrideFileName string
+	if opts.IncludeComposeContent {
+		files := snapshotFiles{
+			file:         composeFile,
+			overridePath: projectdetails.SelectedOverridePath(ctx, proj.Path, composeSelection),
+			multiFile:    len(composeSelection) > 1,
 		}
-		return projectdetails.ResolveDetailsOverride(ctx, proj.Path, overrideContent, kit.Ternary(selErr == nil, composeSelection, nil))
-	}()
+		snapshot := files.snapshot(composeContent, overrideContent)
+		overrideFileName, overrideContent = kit.FromPtr(snapshot.OverrideFileName), kit.FromPtr(snapshot.OverrideContent)
+		if composeFile != "" {
+			hash = composeHash(snapshot)
+		}
+	}
 	envContent, envFileExists, err := kit.Ternary(opts.IncludeEnvState, projectEnvDetails, func(context.Context, string) (string, bool, error) {
 		return "", false, nil
 	})(ctx, proj.Path)
@@ -2535,6 +2681,8 @@ func (s *ProjectService) GetProjectDetails(ctx context.Context, projectID string
 		DirName:               kit.FromPtr(proj.DirName),
 		ComposeContent:        composeContent,
 		ComposeFileName:       kit.Ternary(composeFile != "", filepath.Base(composeFile), ""),
+		ComposeHash:           hash,
+		ComposeHistoryLimit:   s.settingsService.GetIntSetting(ctx, "composeHistoryLimit"),
 		ComposeFiles:          projectdetails.ComposeSelectionRelativePaths(proj.Path, kit.Ternary(selErr == nil, composeSelection, nil)),
 		EnvContent:            envContent,
 		OverrideContent:       overrideContent,
@@ -2572,7 +2720,7 @@ func (s *ProjectService) GetProjectDetails(ctx context.Context, projectID string
 		RunningCount: kit.Ternary(serr == nil && services != nil, runningCount, proj.RunningCount),
 		ServiceCount: kit.Ternary(serr == nil && services != nil, len(services), proj.ServiceCount),
 		IsArchived:   proj.IsArchived,
-		HasBuildDirective: len(projects.ParseImageRefsJSON(kit.FromPtr(proj.BuildImageRefsJSON))) > 0 ||
+		HasBuildDirective: len(imageref.ParseImageRefsJSON(kit.FromPtr(proj.BuildImageRefsJSON))) > 0 ||
 			slices.ContainsFunc(composeServices, func(svc composeTypes.ServiceConfig) bool { return svc.Build != nil }),
 		RedeployDisabled:   slices.ContainsFunc(runtimeServices, func(svc types.ProjectRuntimeService) bool { return svc.RedeployDisabled }),
 		ConfigurationError: projects.CheckProjectEnvAccess(ctx, projectsDir, proj.Path),
@@ -2617,7 +2765,7 @@ func (s *ProjectService) enrichProjectsWithUpdateInfo(
 			composeProject, err := s.getCachedComposeProject(ctx, &proj, env)
 			if err != nil {
 				slog.WarnContext(ctx, "failed to resolve project services for update summary", "projectId", proj.ID, "projectName", proj.Name, "error", err)
-				refsByIndex[i] = slices.DeleteFunc(projects.ParseImageRefsJSON(proj.ImageRefsJSON), func(ref string) bool { return hiddenRefsByProjectID[proj.ID][ref] })
+				refsByIndex[i] = slices.DeleteFunc(imageref.ParseImageRefsJSON(proj.ImageRefsJSON), func(ref string) bool { return hiddenRefsByProjectID[proj.ID][ref] })
 				return nil
 			}
 			services := make([]composeTypes.ServiceConfig, 0, len(composeProject.Services))
@@ -2646,7 +2794,7 @@ func (s *ProjectService) enrichProjectsWithUpdateInfo(
 		slog.WarnContext(ctx, "failed to fetch project list update info", "error", err)
 	}
 
-	recordsByProjectID := make(map[string][]imageupdate.ImageUpdateRecord)
+	recordsByProjectID := make(map[string][]imageupdateInternal.ImageUpdateRecord)
 	for _, record := range s.details.ServiceUpdateRecords(ctx, projectIDs) {
 		recordsByProjectID[record.ProjectID] = append(recordsByProjectID[record.ProjectID], record)
 	}
@@ -2685,6 +2833,8 @@ func (s *ProjectService) enrichProjectsWithUpdateInfo(
 			DirName:               d.DirName,
 			ComposeContent:        d.ComposeContent,
 			ComposeFileName:       d.ComposeFileName,
+			ComposeHash:           d.ComposeHash,
+			ComposeHistoryLimit:   d.ComposeHistoryLimit,
 			ComposeFiles:          d.ComposeFiles,
 			EnvContent:            d.EnvContent,
 			OverrideContent:       d.OverrideContent,
@@ -2726,10 +2876,10 @@ func BuildConfiguredUpdateInfo(
 	projectID string,
 	services []composeTypes.ServiceConfig,
 	byRef map[string]*types.ImageUpdateInfo,
-	records []imageupdate.ImageUpdateRecord,
+	records []imageupdateInternal.ImageUpdateRecord,
 	runtimeUpdates ...map[string]*types.ImageUpdateInfo,
 ) *types.ProjectUpdateInfo {
-	checks := make(map[string]*imageupdate.ImageUpdateRecord)
+	checks := make(map[string]*imageupdateInternal.ImageUpdateRecord)
 	for i := range records {
 		if records[i].ProjectID == projectID {
 			checks[records[i].ServiceName] = &records[i]
@@ -2815,7 +2965,7 @@ func buildUpdateInfoSummary(
 		if info.HasUpdate {
 			updatedRefs = append(updatedRefs, imageRef)
 		}
-		if info.UpdateType == imageupdate.UpdateTypeNotPulled {
+		if info.UpdateType == imageupdateInternal.UpdateTypeNotPulled {
 			notPulledRefs = append(notPulledRefs, imageRef)
 		}
 		if strings.TrimSpace(info.Error) != "" {
@@ -3330,8 +3480,8 @@ func (s *ProjectService) refreshProjectImageRefs(ctx context.Context, proj *Proj
 		slog.WarnContext(ctx, "failed to refresh project image refs", "projectId", proj.ID, "projectName", proj.Name, "error", fmt.Errorf("load compose project: %w", err))
 		return
 	}
-	imageRefsJSON := projects.MarshalImageRefsJSON(projects.ImageRefsFromComposeServices(composeProject.Services))
-	buildImageRefsJSON := cmp.Or(projects.MarshalImageRefsJSON(projects.BuildImageRefsFromComposeProject(composeProject)), "[]")
+	imageRefsJSON := imageref.MarshalImageRefsJSON(projects.ImageRefsFromComposeServices(composeProject.Services))
+	buildImageRefsJSON := cmp.Or(imageref.MarshalImageRefsJSON(projects.BuildImageRefsFromComposeProject(composeProject)), "[]")
 	if persistImageRefsErr := s.db.WithContext(ctx).Model(&Project{}).Where("id = ?", proj.ID).Updates(map[string]any{
 		"image_refs_json":       imageRefsJSON,
 		"build_image_refs_json": buildImageRefsJSON,
@@ -3357,8 +3507,8 @@ func (s *ProjectService) refreshProjectImageRefs(ctx context.Context, proj *Proj
 	}
 }
 
-func (s *ProjectService) HandleProjectFilesChanged(ctx context.Context, paths []string) {
-	if len(paths) == 0 {
+func (s *ProjectService) HandleProjectFilesChanged(ctx context.Context, changedPaths []string) {
+	if len(changedPaths) == 0 {
 		return
 	}
 
@@ -3370,7 +3520,7 @@ func (s *ProjectService) HandleProjectFilesChanged(ctx context.Context, paths []
 	}
 	var changedIDs []string
 	for _, candidate := range candidates {
-		if slices.ContainsFunc(paths, func(changedPath string) bool { return projects.IsSafeSubdirectory(candidate.Path, changedPath) }) {
+		if slices.ContainsFunc(changedPaths, func(changedPath string) bool { return paths.IsSafeSubdirectory(candidate.Path, changedPath) }) {
 			changedIDs = append(changedIDs, candidate.ID)
 		}
 	}
@@ -3693,7 +3843,9 @@ func (s *ProjectService) reconcileComposeTagsForProject(ctx context.Context, pro
 	return s.reconcileComposeProjectTags(ctx, projectModel.ID, meta.ProjectTags)
 }
 
-func (s *ProjectService) UpdateProject(ctx context.Context, projectID string, name, composeContent, envContent, overrideContent *string, user types.Actor) (*Project, error) {
+func (s *ProjectService) UpdateProject(ctx context.Context, projectID string, edit types.ProjectEdit, user types.Actor) (*Project, error) {
+	name, composeContent, envContent := edit.Name, edit.ComposeContent, edit.EnvContent
+	overrideContent := kit.Ternary(edit.RemoveOverride, new(""), edit.OverrideContent)
 	unlock, err := s.LockProject(ctx, "update project", projectID)
 	if err != nil {
 		return nil, err
@@ -3715,6 +3867,11 @@ func (s *ProjectService) UpdateProject(ctx context.Context, projectID string, na
 	projectRoot, err := s.ProjectRootDirectory(ctx, proj.Path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get projects directory: %w", err)
+	}
+
+	restoreOverrideName, err := s.checkComposeEdit(ctx, proj, projectsDirectory, edit)
+	if err != nil {
+		return nil, err
 	}
 
 	// A top-level `name:` in the compose file is authoritative; name-only renames check the on-disk compose so the API cannot bypass it.
@@ -3810,11 +3967,62 @@ func (s *ProjectService) UpdateProject(ctx context.Context, projectID string, na
 	}
 
 	original := *proj
-	if updateErr := s.applyProjectUpdate(ctx, proj, newName, projectsDirectory, projectRoot, composeContent, envContent, overrideContent, volumeMigration, renameJournal); updateErr != nil {
-		return nil, s.updates.RollbackFailedUpdate(ctx, projectID, projectRoot, original.Path, proj.Path, backup, renameJournal != nil, updateErr)
+	var pending *pendingRevision
+	// Only roll back files once their write stage has started.
+	var rollbackFiles *projects.ProjectUpdateBackup
+	revision := revisionRequest{
+		project:   proj,
+		directory: projectsDirectory,
+		edit: types.ProjectEdit{
+			ComposeContent:  composeContent,
+			OverrideContent: overrideContent,
+			// A new .env may deliberately select a different base; check the old selection before writing it.
+			ExpectedComposeHash: kit.Ternary(envContent == nil || edit.RestoreRevisionID != "", edit.ExpectedComposeHash, ""),
+		},
+		actor:               user.Username,
+		source:              kit.Ternary(edit.RestoreRevisionID != "", "restore", "manual"),
+		restoreOverrideName: restoreOverrideName,
 	}
+	files := projectsync.ProjectFilesUpdate{
+		ProjectsDirectory:   projectsDirectory,
+		ProjectRoot:         projectRoot,
+		ComposeContent:      composeContent,
+		OverrideContent:     overrideContent,
+		EnvContent:          envContent,
+		RestoreOverrideName: restoreOverrideName,
+		BeforeEnvWrite: func(paths ...string) error {
+			if edit.ExpectedComposeHash != "" {
+				if _, checkErr := s.currentSnapshot(ctx, revisionRequest{project: proj, directory: projectsDirectory, edit: edit}); checkErr != nil {
+					return checkErr
+				}
+			}
+			rollbackFiles = backup.OnlyTopLevelFiles(paths...)
+			return nil
+		},
+		BeforeComposeWrite: func() error {
+			var captureErr error
+			pending, captureErr = s.captureRevision(ctx, revision)
+			if captureErr == nil {
+				rollbackFiles = backup
+			}
+			return captureErr
+		},
+	}
+	if updateErr := s.applyProjectUpdate(ctx, proj, newName, files, volumeMigration, renameJournal); updateErr != nil {
+		if errors.Is(updateErr, projects.ErrValidationEnvRestore) {
+			rollbackFiles = backup.OnlyTopLevelFiles(projects.EffectiveEnvFileName)
+		}
+		rollbackErr := s.updates.RollbackFailedUpdate(ctx, projectID, projectRoot, original.Path, proj.Path, rollbackFiles, renameJournal != nil, updateErr)
+		s.finishRevision(ctx, pending, original.Path)
+		return nil, rollbackErr
+	}
+	s.finishRevision(ctx, pending, "")
+	s.recordProjectUpdate(ctx, proj, files, user)
+	return proj, nil
+}
 
-	if composeContent != nil || overrideContent != nil {
+func (s *ProjectService) recordProjectUpdate(ctx context.Context, proj *Project, files projectsync.ProjectFilesUpdate, user types.Actor) {
+	if files.ComposeContent != nil || files.OverrideContent != nil {
 		env := s.newProjectMetadataEnv(ctx, []Project{*proj})
 		s.refreshComposeProjectName(ctx, proj, env)
 		s.refreshProjectImageRefs(ctx, proj, env)
@@ -3826,40 +4034,47 @@ func (s *ProjectService) UpdateProject(ctx context.Context, projectID string, na
 		}
 	}
 	metadata := database.JSON{"action": "update", "projectID": proj.ID, "projectName": proj.Name}
-	if composeContent != nil {
+	if files.ComposeContent != nil {
 		metadata["composeUpdated"] = true
 	}
-	if envContent != nil {
+	if files.EnvContent != nil {
 		metadata["envUpdated"] = true
 	}
-	if overrideContent != nil {
+	if files.OverrideContent != nil {
 		metadata["overrideUpdated"] = true
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectUpdate, proj.ID, proj.Name, user, metadata, "could not log project update action")
-	if composeContent != nil || envContent != nil || overrideContent != nil {
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectUpdate, proj.ID, proj.Name, user, metadata, "could not log project update action")
+	if files.ComposeContent != nil || files.EnvContent != nil || files.OverrideContent != nil {
 		s.FilesChanged.Publish(proj.ID)
 	}
 
 	slog.InfoContext(ctx, "project updated", "projectId", proj.ID, "name", proj.Name)
-	return proj, nil
 }
 
 func (s *ProjectService) applyProjectUpdate(
 	ctx context.Context,
 	proj *Project,
-	newName, projectsDirectory, projectRoot string,
-	composeContent, envContent, overrideContent *string,
+	newName string,
+	files projectsync.ProjectFilesUpdate,
 	volumeMigration types.VolumeMigration,
 	renameJournal *types.ProjectRenameJournal,
 ) (err error) {
+	projectRoot := files.ProjectRoot
 	volumeMigrationApplied := false
 	defer func() {
 		if err != nil && volumeMigrationApplied {
-			if rollbackErr := volumeMigration.Rollback(ctx); rollbackErr != nil {
+			rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultDockerAPI)
+			defer cancelRollback()
+			if rollbackErr := volumeMigration.Rollback(rollbackCtx); rollbackErr != nil {
 				err = errors.Join(err, fmt.Errorf("failed to rollback project volume rename: %w", rollbackErr))
 			}
 		}
 	}()
+
+	// Copy volumes before moving the project directory so the on-disk path and DB row stay consistent while large copies run.
+	if migrationErr := projects.ApplyRenameVolumeMigration(ctx, s.updates.Operations(), volumeMigration, renameJournal, &volumeMigrationApplied); migrationErr != nil {
+		return migrationErr
+	}
 
 	// A rename moves a stopped project's directory to its sanitized new name under the projects directory.
 	renamed := newName != "" && proj.Name != newName
@@ -3899,7 +4114,7 @@ func (s *ProjectService) applyProjectUpdate(
 		}
 	}
 	var gitSync GitOpsSync
-	if composeContent != nil && kit.FromPtr(proj.GitOpsManagedBy) != "" {
+	if files.ComposeContent != nil && kit.FromPtr(proj.GitOpsManagedBy) != "" {
 		if lookupErr := s.db.WithContext(ctx).
 			Select("compose_path").
 			Where("id = ?", kit.FromPtr(proj.GitOpsManagedBy)).
@@ -3908,19 +4123,19 @@ func (s *ProjectService) applyProjectUpdate(
 		}
 	}
 	if persistFilesErr := projectsync.PersistUpdatedProjectFiles(ctx, projectsync.ProjectFilesUpdate{
-		ComposeContent:    composeContent,
-		EnvContent:        envContent,
-		OverrideContent:   overrideContent,
-		ProjectPath:       proj.Path,
-		ProjectName:       proj.Name,
-		ProjectsDirectory: projectsDirectory,
-		ProjectRoot:       projectRoot,
-		ComposeFileName:   kit.Ternary(gitSync.ComposePath == "", "", filepath.Base(gitSync.ComposePath)),
+		ComposeContent:      files.ComposeContent,
+		EnvContent:          files.EnvContent,
+		OverrideContent:     files.OverrideContent,
+		ProjectPath:         proj.Path,
+		ProjectName:         proj.Name,
+		ProjectsDirectory:   files.ProjectsDirectory,
+		ProjectRoot:         projectRoot,
+		ComposeFileName:     kit.Ternary(gitSync.ComposePath == "", "", filepath.Base(gitSync.ComposePath)),
+		RestoreOverrideName: files.RestoreOverrideName,
+		BeforeEnvWrite:      files.BeforeEnvWrite,
+		BeforeComposeWrite:  files.BeforeComposeWrite,
 	}); persistFilesErr != nil {
 		return persistFilesErr
-	}
-	if migrationErr := projects.ApplyRenameVolumeMigration(ctx, s.updates.Operations(), volumeMigration, renameJournal, &volumeMigrationApplied); migrationErr != nil {
-		return migrationErr
 	}
 	if saveErr := s.db.WithContext(ctx).Model(&Project{}).Where("id = ?", proj.ID).Updates(func() map[string]any {
 		columns := map[string]any{
@@ -4074,7 +4289,7 @@ func (s *ProjectService) ApplyGitSyncProjectFiles(
 		if gitEnvContent == nil && envUpdate.State.HasGitSource {
 			metadata["envSourceRemoved"] = true
 		}
-		s.logProjectEvent(ctx, event.EventTypeProjectUpdate, proj.ID, proj.Name, user, metadata, "could not log git sync project update action")
+		s.logProjectEvent(ctx, eventInternal.EventTypeProjectUpdate, proj.ID, proj.Name, user, metadata, "could not log git sync project update action")
 	}
 
 	return proj, contentChanged, nil
@@ -4198,18 +4413,23 @@ func (s *ProjectService) UpdateProjectServiceImages(ctx context.Context, project
 	if err != nil {
 		return err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
 
-	services, err := s.saveProjectServiceImages(ctx, projectID, changes)
+	services, err := s.saveProjectServiceImages(ctx, projectID, changes, options)
 	if err != nil {
 		return err
 	}
+	tagsSaved = true
 	// The desired source stays on failure so a partially recreated update remains retryable.
-	return s.updateProjectServices(ctx, projectID, ServiceUpdateOptions{
+	_, err = s.updateProjectServices(ctx, projectID, ServiceUpdateOptions{
+		PatchTargets: options.PatchTargets,
 		PinnedImages: options.PinnedImages,
 		User:         options.User,
 		Services:     services,
 	})
+	return err
 }
 
 func (s *ProjectService) SaveProjectServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange) ([]string, error) {
@@ -4217,11 +4437,15 @@ func (s *ProjectService) SaveProjectServiceImages(ctx context.Context, projectID
 	if err != nil {
 		return nil, err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
-	return s.saveProjectServiceImages(ctx, projectID, changes)
+	services, err := s.saveProjectServiceImages(ctx, projectID, changes, ServiceUpdateOptions{})
+	tagsSaved = err == nil
+	return services, err
 }
 
-func (s *ProjectService) saveProjectServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange) ([]string, error) {
+func (s *ProjectService) saveProjectServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange, options ServiceUpdateOptions) ([]string, error) {
 	if len(changes) == 0 {
 		return nil, errors.New("service image changes are required")
 	}
@@ -4229,20 +4453,100 @@ func (s *ProjectService) saveProjectServiceImages(ctx context.Context, projectID
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) != "" {
+	gitOwnedSync, err := s.gitOwnedProjectSync(ctx, proj)
+	if err != nil {
+		return nil, err
+	}
+	if gitOwnedSync != nil {
 		return nil, errors.New("tag updates cannot edit a GitOps-managed project; update image tags in the source repository")
 	}
 	// Selecting the changed services keeps profile-gated ones active.
-	effective, err := s.loadComposeProjectForProject(ctx, proj, nil, slices.Collect(maps.Keys(changes))...)
+	selected := slices.Collect(maps.Keys(changes))
+	effective, err := s.loadComposeProjectForProject(ctx, proj, nil, selected...)
 	if err != nil {
 		return nil, fmt.Errorf("load project for tag update: %w", err)
 	}
-	services, err := s.updates.ApplyImageChanges(ctx, proj.Path, effective, changes)
+	if options.PatchTargets != nil {
+		// Check before writing tags as well as after reloading the edited project.
+		running, stopped := s.deployment.NamespaceDependents(ctx, effective, selected)
+		if scopeErr := s.checkPatchScope(ctx, projectID, effective, ServiceUpdateOptions{
+			Services:     selected,
+			PatchTargets: options.PatchTargets,
+		}, slices.Concat(running, stopped)); scopeErr != nil {
+			return nil, scopeErr
+		}
+	}
+	var pending *pendingRevision
+	services, err := s.updates.ApplyImageChanges(ctx, update.ImageChangeRequest{
+		ProjectPath:  proj.Path,
+		Effective:    effective,
+		Changes:      changes,
+		PinnedImages: options.PinnedImages,
+		BeforeComposeWrite: func(content []byte) error {
+			dir, dirErr := s.GetProjectsDirectory(ctx)
+			if dirErr != nil {
+				return dirErr
+			}
+			actor, _ := handlerutil.CurrentUserFromContext(ctx)
+			var captureErr error
+			pending, captureErr = s.captureRevision(ctx, revisionRequest{
+				project:   proj,
+				directory: dir,
+				edit:      types.ProjectEdit{ComposeContent: new(string(content))},
+				actor:     cmp.Or(kit.FromPtr(actor).Username, options.User.Username),
+				source:    "image_update",
+			})
+			return captureErr
+		},
+	})
+	s.finishRevision(ctx, pending, kit.Ternary(err != nil, proj.Path, ""))
 	if err != nil {
 		return nil, err
 	}
 	s.invalidateProjectCaches(projectID)
 	return services, nil
+}
+
+// Compose expands a restart to include namespace dependents and their dependencies.
+func (s *ProjectService) checkPatchScope(ctx context.Context, projectID string, model *composeTypes.Project, options ServiceUpdateOptions, dependents []string) error {
+	scope, err := projects.SelectServices(model, slices.Concat(options.Services, dependents))
+	if err != nil {
+		return err
+	}
+	containers, err := s.dockerService.ListContainers(ctx, true)
+	if err != nil {
+		return fmt.Errorf("check patch deployment scope: %w", err)
+	}
+	seen := make(map[string]bool)
+	selected := projects.NormalizeBuildSelections(options.Services)
+	for _, container := range listing.IndexComposeContainers(containers).ProjectContainers(types.ProjectRecord{Name: model.Name}) {
+		name := docker.ComposeServiceLabel(container.Labels)
+		service, included := scope.Services[name]
+		if !included {
+			continue
+		}
+		seen[name] = true
+		workload := model.Name + "/" + name
+		if projects.ServiceSelected(selected, name) {
+			if options.PatchTargets[container.ID] != workload {
+				return fmt.Errorf("container %s was not approved for patching %s", container.ID, workload)
+			}
+			if options.PinnedImages != nil && !refs.IsImageIDLikeReference(options.PinnedImages[refs.NormalizeImageUpdateRef(service.Image)]) {
+				return fmt.Errorf("image for %s no longer matches the approved patch", workload)
+			}
+			continue
+		}
+		_, imageName, _ := projects.PrepareDeployServiceConfig(projectID, model.Name, name, service)
+		if imageErr := s.imageService.RequireLocalImage(ctx, imageName, container.ImageID); imageErr != nil {
+			return fmt.Errorf("cannot recreate %s without an unapproved image change: %w", workload, imageErr)
+		}
+	}
+	for name := range scope.Services {
+		if !seen[name] {
+			return fmt.Errorf("cannot verify the current image of %s/%s for patch deployment", model.Name, name)
+		}
+	}
+	return nil
 }
 
 func (s *ProjectService) resolveServiceImageEnv(ctx context.Context, projectPath string, effective *composeTypes.Project, values map[string]string) (*composeTypes.Project, string, error) {
@@ -4313,7 +4617,11 @@ func (s *ProjectService) persistServiceImageEnv(ctx context.Context, projectPath
 	if content == current {
 		return nil
 	}
-	return projectsync.PersistEffectiveEnvContent(ctx, projectPath, projectsDirectory, content)
+	return projectsync.PersistUpdatedProjectFiles(ctx, projectsync.ProjectFilesUpdate{
+		ProjectPath: projectPath,
+		ProjectRoot: projectsDirectory,
+		EnvContent:  &content,
+	})
 }
 
 func (s *ProjectService) GetProjectWorkspace(ctx context.Context, projectID, folderPath string) (*types.Workspace, error) {
@@ -4396,7 +4704,7 @@ func (s *ProjectService) UpdateProjectWorkspace(
 	if updateProjectStatusandCountsErr := s.updateProjectStatusAndCounts(ctx, proj.ID, mo.None[ProjectStatus]()); updateProjectStatusandCountsErr != nil {
 		return fmt.Errorf("refresh project after workspace update: %w", updateProjectStatusandCountsErr)
 	}
-	s.logProjectEvent(ctx, event.EventTypeProjectUpdate, proj.ID, proj.Name, user, database.JSON{
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectUpdate, proj.ID, proj.Name, user, database.JSON{
 		"action":          "update_project_workspace",
 		"fileChangeCount": len(manifest.FileChanges),
 	}, "could not log project workspace update")
@@ -4411,8 +4719,9 @@ func (s *ProjectService) workspaceComposeFileName(ctx context.Context, proj *Pro
 	return projects.DefaultComposeFileName
 }
 
-// gitOpsOwnedWorkspacePaths returns nil without a live sync, including a stale gitops_managed_by marker.
-func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Project) (map[string]struct{}, error) {
+// gitOwnedProjectSync returns the live GitOps sync when Git owns the project files,
+// or nil without one (including a stale gitops_managed_by marker or a bidirectional sync).
+func (s *ProjectService) gitOwnedProjectSync(ctx context.Context, proj *Project) (*GitOpsSync, error) {
 	if strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) == "" {
 		return nil, nil
 	}
@@ -4421,9 +4730,18 @@ func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Pr
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		return nil, nil
 	case err != nil:
-		return nil, fmt.Errorf("load gitops sync for workspace: %w", err)
+		return nil, fmt.Errorf("load gitops sync for project: %w", err)
 	case syncRecord.Mode == types.GitOpsSyncModeBidirectional:
 		return nil, nil
+	}
+	return &syncRecord, nil
+}
+
+// gitOpsOwnedWorkspacePaths returns nil without a live sync, including a stale gitops_managed_by marker.
+func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Project) (map[string]struct{}, error) {
+	syncRecord, err := s.gitOwnedProjectSync(ctx, proj)
+	if err != nil || syncRecord == nil {
+		return nil, err
 	}
 	return workspace.OwnedPaths(syncRecord.SyncedFiles, syncRecord.ComposePath)
 }
@@ -4637,7 +4955,7 @@ func (s *ProjectService) UpdateProjectTag(ctx context.Context, projectID string,
 	}
 
 	metadata := database.JSON{"action": "update_tags", "projectID": projectID, "projectName": projectModel.Name, "tag": normalized, "attached": tagUpdate.Attached}
-	s.logProjectEvent(ctx, event.EventTypeProjectUpdate, projectID, projectModel.Name, user, metadata, "could not log project tag update")
+	s.logProjectEvent(ctx, eventInternal.EventTypeProjectUpdate, projectID, projectModel.Name, user, metadata, "could not log project tag update")
 	return s.GetProjectTags(ctx, projectID)
 }
 

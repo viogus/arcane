@@ -10,8 +10,9 @@ import (
 
 type (
 	SwarmRuntimeStatus struct {
-		ClusterID string `json:"clusterId,omitempty" doc:"Swarm cluster ID when the environment is a swarm manager"`
-		Enabled   bool   `json:"enabled"`
+		ManagerNodeID string `json:"managerNodeId,omitempty" doc:"Local node ID when the environment is a Swarm manager"`
+		ClusterID     string `json:"clusterId,omitempty" doc:"Swarm cluster ID when the environment is a swarm manager"`
+		Enabled       bool   `json:"enabled"`
 	}
 
 	SwarmInfo struct {
@@ -301,9 +302,9 @@ type (
 	}
 
 	SwarmServiceUpdateRequest struct {
-		Spec    mobySwarm.ServiceSpec      `json:"spec" doc:"Full service spec replacing the current one"`
 		Options *SwarmServiceUpdateOptions `json:"options,omitzero" doc:"Registry auth, registry query and rollback options"`
-		Version uint64                     `json:"version" doc:"Service version index to update; 0 uses the current one"`
+		Spec    jsontext.Value             `json:"spec" doc:"Full service spec replacing the current one"`
+		Version uint64                     `json:"version,omitempty" doc:"Service version index to update; 0 uses the current one"`
 	}
 
 	SwarmServiceCreateResponse struct {

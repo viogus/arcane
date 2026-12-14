@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import ActionButtonGroup from '#lib/components/action-button-group/action-button-group.svelte';
 	import type { ActionButton } from '#lib/components/action-button-group/types.js';
+	import { confirmProjectRedeploy } from '#lib/components/deploy-split-button/confirm-redeploy.js';
 	import DeployOptionsMenuItems from '#lib/components/deploy-split-button/deploy-options-menu-items.svelte';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
@@ -61,7 +63,8 @@
 		onRefresh,
 		extraActions = [],
 		hasUnsavedChanges = false,
-		onSaveChanges
+		onSaveChanges,
+		onBeforeRemoveNavigate
 	}: {
 		id: string;
 		environmentId: string;
@@ -83,6 +86,7 @@
 		extraActions?: ActionButton[];
 		hasUnsavedChanges?: boolean;
 		onSaveChanges?: () => Promise<boolean>;
+		onBeforeRemoveNavigate?: () => boolean;
 	} = $props();
 
 	const environmentSettings = useEnvironmentSettings(() => environmentId);
@@ -164,9 +168,24 @@
 
 	const redeployMutation = createMutation(() => ({
 		mutationKey: ['action', 'redeploy', type, id],
-		mutationFn: ({ watch = false, target }: { watch?: boolean; target: ActionTarget }) => {
+		mutationFn: ({
+			watch = false,
+			target,
+			pullPolicy
+		}: {
+			watch?: boolean;
+			target: ActionTarget;
+			pullPolicy?: ProjectDeployOptions['pullPolicy'];
+		}) => {
 			if (type === 'container') {
 				return tryCatch<ContainerDetails | Project>(containerService.redeployContainer(target.id, target.environmentId));
+			}
+			// Taken inside mutationFn so cancelling the confirm dialog doesn't
+			// spend the single-shot recreateVolumes opt-in.
+			const options: ProjectDeployOptions = deployOptionsStore.takeRequestOptions();
+			// The confirm dialog's policy wins: the stored one can change while the dialog is open.
+			if (pullPolicy) {
+				options.pullPolicy = pullPolicy;
 			}
 			return tryCatch<ContainerDetails | Project>(
 				projectService.deployProject(
@@ -178,9 +197,7 @@
 							operationWatchStore.onLine(frame);
 						}
 					},
-					// Taken inside mutationFn so cancelling the confirm dialog doesn't
-					// spend the single-shot recreateVolumes opt-in.
-					deployOptionsStore.takeRequestOptions(),
+					options,
 					target.environmentId
 				)
 			);
@@ -249,6 +266,8 @@
 	function confirmAction(action: string) {
 		if (action === 'remove') {
 			const target = actionTarget();
+			const originPathname = page.url.pathname;
+			const originEnv = page.url.searchParams.get('env');
 			let message = m.common_confirm_removal_message({ type: m.container() });
 			if (type === 'project') {
 				message = m.common_confirm_destroy_message({ type: m.project() });
@@ -277,6 +296,8 @@
 										activityToastOptions(activityId)
 									);
 								}
+								if (page.url.pathname !== originPathname || page.url.searchParams.get('env') !== originEnv) return;
+								if (onBeforeRemoveNavigate && !onBeforeRemoveNavigate()) return;
 								goto(type === 'project' ? resolve('/(app)/projects') : resolve('/(app)/containers'));
 							}
 						});
@@ -322,22 +343,26 @@
 			confirmSaveBeforeDeploy(m.projects_save_and_redeploy(), () => handleRedeploy(watch, target));
 			return;
 		}
-		openConfirmDialog({
-			title: type === 'container' ? m.container_confirm_redeploy_title() : m.common_confirm_redeploy_title(),
-			message: type === 'container' ? m.container_confirm_redeploy_message() : m.common_confirm_redeploy_message(),
-			confirm: {
-				label: m.common_redeploy(),
-				action: () => handleRedeploy(watch, target)
-			}
-		});
+		if (type === 'container') {
+			openConfirmDialog({
+				title: m.container_confirm_redeploy_title(),
+				message: m.container_confirm_redeploy_message(),
+				confirm: {
+					label: m.common_redeploy(),
+					action: () => handleRedeploy(watch, target)
+				}
+			});
+			return;
+		}
+		confirmProjectRedeploy((policy) => handleRedeploy(watch, target, policy));
 	}
 
-	async function handleRedeploy(watch: boolean, target: ActionTarget) {
+	async function handleRedeploy(watch: boolean, target: ActionTarget, pullPolicy?: ProjectDeployOptions['pullPolicy']) {
 		const operationStartedAt = Math.floor(Temporal.Now.instant().epochMilliseconds / 1000);
 		if (watch) {
 			operationWatchStore.start(`${m.common_redeploy()} — ${name ?? id}`);
 		}
-		const result = await redeployMutation.mutateAsync({ watch, target });
+		const result = await redeployMutation.mutateAsync({ watch, target, pullPolicy });
 		if (watch && result.error) {
 			operationWatchStore.fail(result.error.message || m.common_action_failed_with_type({ action: m.common_redeploy(), type }));
 			return;
@@ -399,7 +424,7 @@
 					target.id,
 					'up',
 					watch ? (frame: unknown) => operationWatchStore.onLine(frame) : () => {},
-					options ?? deployOptionsStore.takeRequestOptions(),
+					options ?? { ...deployOptionsStore.takeRequestOptions(), build: projectHasBuildDirective },
 					target.environmentId
 				)
 			);

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/labstack/echo/v5"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
@@ -38,10 +38,10 @@ func newTestEnvironmentMiddleware() *EnvironmentMiddleware {
 			_ = ctx
 			return ResolvedEnvironment{Enabled: true}, nil
 		},
-		authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, bool) {
+		authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
 			_ = ctx
 			_ = c
-			return authz.SudoPermissionSet(), nil, true
+			return authz.SudoPermissionSet(), nil, nil, true
 		},
 		registry: agent.NewTunnelRegistry(),
 	}
@@ -304,10 +304,10 @@ func TestEnvironmentMiddleware_LocalEnvironmentSkipsProxyPermissionCheck(t *test
 		localID:   "0",
 		paramName: "id",
 		matcher:   matcher,
-		authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, bool) {
+		authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
 			_ = ctx
 			_ = c
-			return authz.NewPermissionSet(), nil, true
+			return authz.NewPermissionSet(), nil, nil, true
 		},
 		registry: agent.NewTunnelRegistry(),
 	}
@@ -437,13 +437,13 @@ func TestEnvironmentMiddleware_ForwardsResolvedHeadersOnly(t *testing.T) {
 					_, _ = ctx, id
 					return ResolvedEnvironment{Enabled: true}, nil
 				},
-				authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, bool) {
+				authValidator: func(ctx context.Context, c *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
 					_, _ = ctx, c
 					u := &types.Actor{}
 					u.ID = tt.userID
 					u.Username = tt.userName
 					u.Preferences.IconCatalog = tt.catalog
-					return cmp.Or(tt.perms, authz.SudoPermissionSet()), u, true
+					return cmp.Or(tt.perms, authz.SudoPermissionSet()), u, nil, true
 				},
 				registry: registry,
 				matcher:  updateMatcher,
@@ -565,8 +565,8 @@ func TestEnvironmentMiddleware_RequiresForwardedPermissionsCapability(t *testing
 				resolver: func(context.Context, string) (ResolvedEnvironment, error) {
 					return ResolvedEnvironment{Enabled: true}, nil
 				},
-				authValidator: func(context.Context, *echo.Context) (*authz.PermissionSet, *types.Actor, bool) {
-					return tt.perms, &types.Actor{}, true
+				authValidator: func(context.Context, *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
+					return tt.perms, &types.Actor{}, nil, true
 				},
 				registry: registry,
 				matcher:  updateMatcher,
@@ -590,6 +590,9 @@ func TestEnvironmentMiddleware_RequiresForwardedPermissionsCapability(t *testing
 }
 
 func TestIsManagementPath_SwarmIsMethodAware(t *testing.T) {
+	assert.True(t, IsManagerLocalPath(http.MethodPost, "/swarm/init"))
+	assert.True(t, IsManagerLocalPath(http.MethodPost, "/swarm/join"))
+	assert.True(t, IsManagerLocalPath(http.MethodPost, "/swarm/leave"))
 	assert.True(t, IsManagerLocalPath(http.MethodGet, "/swarm/nodes"))
 	assert.True(t, IsManagerLocalPath(http.MethodGet, "/swarm/nodes/node-1"))
 	assert.False(t, IsManagerLocalPath(http.MethodPatch, "/swarm/nodes/node-1"))
@@ -706,8 +709,8 @@ func TestEnvironmentMiddleware_AnswersInvalidActionWithOneError(t *testing.T) {
 		resolver: func(context.Context, string) (ResolvedEnvironment, error) {
 			return ResolvedEnvironment{Enabled: true}, nil
 		},
-		authValidator: func(context.Context, *echo.Context) (*authz.PermissionSet, *types.Actor, bool) {
-			return ps, nil, true
+		authValidator: func(context.Context, *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
+			return ps, nil, nil, true
 		},
 		registry: agent.NewTunnelRegistry(),
 		matcher:  matcher,
@@ -737,6 +740,36 @@ func TestEnvironmentMiddleware_AnswersInvalidActionWithOneError(t *testing.T) {
 			assert.Contains(t, recorder.Body.String(), tc.want)
 			assert.NotContains(t, recorder.Body.String(), "don't have permission")
 		})
+	}
+}
+
+func TestEnvironmentMiddleware_BindsEnvironmentKeyBeforeResolution(t *testing.T) {
+	mw := &EnvironmentMiddleware{
+		localID:   "0",
+		paramName: "id",
+		matcher:   containerMatcher(),
+		authValidator: func(context.Context, *echo.Context) (*authz.PermissionSet, *types.Actor, *string, bool) {
+			return authz.EnvironmentPermissionSet(proxyTestEnvID), nil, new(proxyTestEnvID), true
+		},
+		resolver: func(_ context.Context, id string) (ResolvedEnvironment, error) {
+			require.Equal(t, proxyTestEnvID, id)
+			return ResolvedEnvironment{}, nil
+		},
+	}
+	router := echo.New()
+	attachMiddleware(router, mw).GET("/agents/:id/settings/public", func(c *echo.Context) error {
+		return c.NoContent(http.StatusTeapot)
+	})
+	for _, tc := range []struct {
+		id     string
+		status int
+	}{
+		{id: "remote-2", status: http.StatusForbidden},
+		{id: proxyTestEnvID, status: http.StatusBadRequest}, // Own environment reaches the disabled resolver.
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agents/"+tc.id+"/settings/public", http.NoBody))
+		require.Equal(t, tc.status, rec.Code, tc.id)
 	}
 }
 

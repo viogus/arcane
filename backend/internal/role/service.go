@@ -25,7 +25,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/kv"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/sqlite"
@@ -118,7 +118,7 @@ func (s *RoleService) BackfillLegacyRoleAssignments(ctx context.Context) error {
 
 	var inserted int64
 	err := s.db.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		claimed, err := kv.NewKVService(&database.DB{DB: tx}).CreateIfAbsent(ctx, legacyRoleBackfillCompletedKey, time.Now().UTC().Format(time.RFC3339))
+		claimed, err := kvInternal.NewKVService(&database.DB{DB: tx}).CreateIfAbsent(ctx, legacyRoleBackfillCompletedKey, time.Now().UTC().Format(time.RFC3339))
 		if err != nil {
 			return fmt.Errorf("failed to claim legacy role backfill marker: %w", err)
 		}
@@ -429,6 +429,7 @@ func (s *RoleService) CountUsersAssignedToRole(ctx context.Context, roleID strin
 func (s *RoleService) ListUserAssignments(ctx context.Context, userID string) ([]UserRoleAssignment, error) {
 	var out []UserRoleAssignment
 	if err := s.db.WithContext(ctx).
+		Preload("Role").
 		Where("user_id = ?", userID).
 		Order("source ASC, role_id ASC").
 		Find(&out).Error; err != nil {

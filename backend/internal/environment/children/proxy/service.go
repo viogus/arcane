@@ -18,12 +18,12 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/gitrepo"
+	gitrepoInternal "getarcane.dev/arcane/v3/internal/gitrepo"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/s3"
-	"getarcane.dev/arcane/v3/internal/settings"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	s3Internal "getarcane.dev/arcane/v3/internal/s3"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
@@ -33,7 +33,7 @@ type (
 	Service struct {
 		db              *database.DB
 		tunnels         *agent.TunnelRegistry
-		settingsService *settings.SettingsService
+		settingsService *settingsInternal.SettingsService
 		syncGate        *concurrency.SyncGate
 		syncLocks       concurrency.KeyedMutex
 	}
@@ -41,7 +41,7 @@ type (
 	Config struct {
 		DB              *database.DB
 		Tunnels         *agent.TunnelRegistry
-		SettingsService *settings.SettingsService
+		SettingsService *settingsInternal.SettingsService
 		SyncGate        *concurrency.SyncGate
 	}
 
@@ -157,7 +157,7 @@ func (s *Service) execute(
 	// Forward the activity batch ID so bulk actions proxied to a remote
 	// environment group the same way they do locally.
 	requestHeaders := make(http.Header, 4)
-	if batchID := activitylib.ActivityBatchIDFromContext(ctx); batchID != "" {
+	if batchID := activity.ActivityBatchIDFromContext(ctx); batchID != "" {
 		requestHeaders.Set(middleware.HeaderActivityBatchID, batchID)
 	}
 	if len(body) > 0 && method != http.MethodGet {
@@ -297,7 +297,7 @@ func (s *Service) SyncS3DestinationsToEnvironment(ctx context.Context, envID str
 		return targetErr
 	}
 	return s.fanOutSyncToEnvironment(ctx, target, "S3 destinations", "/api/backups/s3/sync",
-		func(destination s3.S3Destination) (types.S3Destination, bool, error) {
+		func(destination s3Internal.S3Destination) (types.S3Destination, bool, error) {
 			secret, err := crypto.Decrypt(destination.SecretAccessKey)
 			if err != nil {
 				return types.S3Destination{}, false, fmt.Errorf("failed to decrypt S3 destination %s for sync: %w", destination.ID, err)
@@ -315,8 +315,9 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 	if targetErr != nil {
 		return targetErr
 	}
+	credentials := make(map[string]types.GitCredentialInput)
 	return s.fanOutSyncToEnvironment(ctx, target, "git repositories", "/api/git/repositories/sync",
-		func(repo gitrepo.GitRepository) (types.GitRepositorySync, bool, error) {
+		func(repo gitrepoInternal.GitRepository) (types.GitRepositorySync, bool, error) {
 			decrypt := func(value, what string) (string, error) {
 				if value == "" {
 					return "", nil
@@ -326,6 +327,20 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 					return "", fmt.Errorf("failed to decrypt %s for repository %s for sync: %w", what, repo.ID, err)
 				}
 				return plain, nil
+			}
+			if repo.CredentialID != nil {
+				id := *repo.CredentialID
+				if _, ok := credentials[id]; !ok {
+					var credential gitrepoInternal.GitCredential
+					if err := s.db.WithContext(ctx).First(&credential, "id = ?", id).Error; err != nil {
+						return types.GitRepositorySync{}, false, fmt.Errorf("failed to load git credential for sync: %w", err)
+					}
+					input, err := credential.Decrypt()
+					if err != nil {
+						return types.GitRepositorySync{}, false, err
+					}
+					credentials[id] = input
+				}
 			}
 			token, err := decrypt(repo.Token, "token")
 			if err != nil {
@@ -345,6 +360,7 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 			}
 
 			return types.GitRepositorySync{
+				CredentialID:           repo.CredentialID,
 				ID:                     repo.ID,
 				Name:                   repo.Name,
 				URL:                    repo.URL,
@@ -365,7 +381,10 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 			}, true, nil
 		},
 		func(items []types.GitRepositorySync) types.GitRepositorySyncRequest {
-			return types.GitRepositorySyncRequest{Repositories: items}
+			return types.GitRepositorySyncRequest{
+				Repositories: items,
+				Credentials:  credentials,
+			}
 		},
 	)
 }

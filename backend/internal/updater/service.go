@@ -37,25 +37,29 @@ import (
 	"kit.getarcane.app/updater/refs"
 	updatertypes "kit.getarcane.app/updater/types"
 
-	"getarcane.dev/arcane/v3/internal/activity"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
+	buildInternal "getarcane.dev/arcane/v3/internal/build"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/event"
-	"getarcane.dev/arcane/v3/internal/image"
-	"getarcane.dev/arcane/v3/internal/imageupdate"
-	"getarcane.dev/arcane/v3/internal/notification"
-	projectpkg "getarcane.dev/arcane/v3/internal/project"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
+	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
+	notificationInternal "getarcane.dev/arcane/v3/internal/notification"
+	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/role"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/internal/updater/children/execution"
+	"getarcane.dev/arcane/v3/internal/updater/children/patch"
 	"getarcane.dev/arcane/v3/internal/updater/children/recovery"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	vulnerabilityInternal "getarcane.dev/arcane/v3/internal/vulnerability"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -71,6 +75,7 @@ type (
 	UpdaterService struct {
 		admission       *runs.Admission
 		engine          *updater.Service
+		patches         *patch.Service
 		execution       *execution.Service
 		recovery        *recovery.Service
 		autoUpdate      *flow.Workflow
@@ -81,16 +86,17 @@ type (
 	updaterDependencies struct {
 		DB                     *database.DB
 		Docker                 *dockerInternal.DockerClientService
-		Settings               *settings.SettingsService
-		Projects               *projectpkg.ProjectService
-		ImagePuller            *image.ImageService
-		ImageUpdates           *imageupdate.ImageUpdateService
+		Settings               *settingsInternal.SettingsService
+		Projects               *projectInternal.ProjectService
+		ImagePuller            *imageInternal.ImageService
+		ImageUpdates           *imageupdateInternal.ImageUpdateService
 		RegistryDigestResolver *registryInternal.ContainerRegistryService
-		Events                 *event.EventService
-		Notifications          *notification.NotificationService
+		Events                 *eventInternal.EventService
+		Notifications          *notificationInternal.NotificationService
 		SelfUpgrade            SelfUpgrader
-		Activity               *activity.ActivityService
-		Vulnerabilities        VulnerabilityScanner
+		Activity               *activityInternal.ActivityService
+		Vulnerabilities        vulnerabilityInternal.ImageScanner
+		Builds                 *buildInternal.BuildService
 		SystemUser             types.Actor
 	}
 
@@ -98,10 +104,6 @@ type (
 		// TriggerUpgradeViaCLI returns the spawned upgrader container's ID, which this
 		// service does not need — only update-all's manager step uses it.
 		TriggerUpgradeViaCLI(ctx context.Context, user types.Actor, target updater.SelfUpdateTarget) (string, error)
-	}
-
-	VulnerabilityScanner interface {
-		ScanImageAndWait(ctx context.Context, envID, imageID string, user types.Actor) (*types.VulnerabilityScanResult, error)
 	}
 
 	approvedImages struct {
@@ -118,6 +120,7 @@ type (
 	updateAdmissionKey             struct{}
 	updateProgressKey              struct{}
 	approvedImagesKey              struct{}
+	patchTargetsKey                struct{}
 	scopedPendingKey               struct{}
 	ignoreSettingsExclusionsKey    struct{}
 	updateProgress                 struct {
@@ -130,6 +133,7 @@ type (
 		Error          string              `json:"error,omitempty"`
 		RecordingError string              `json:"recordingError,omitempty"`
 		SelfID         string              `json:"selfId,omitempty"`
+		SourceIDs      []string            `json:"sourceIds,omitempty"`
 		Result         types.UpdaterResult `json:"result"`
 		SelfTriggered  bool                `json:"selfTriggered,omitempty"`
 		Unresolved     bool                `json:"unresolved,omitempty"`
@@ -142,35 +146,38 @@ type (
 		fx.In
 
 		DB                   *database.DB
-		SettingsService      *settings.SettingsService
+		KV                   *kvInternal.KVService
+		SettingsService      *settingsInternal.SettingsService
 		DockerService        *dockerInternal.DockerClientService
-		ProjectService       *projectpkg.ProjectService
-		ImageUpdateService   *imageupdate.ImageUpdateService
+		ProjectService       *projectInternal.ProjectService
+		ImageUpdateService   *imageupdateInternal.ImageUpdateService
 		RegistryService      *registryInternal.ContainerRegistryService
-		EventService         *event.EventService
-		ImageService         *image.ImageService
-		NotificationService  *notification.NotificationService
+		EventService         *eventInternal.EventService
+		ImageService         *imageInternal.ImageService
+		NotificationService  *notificationInternal.NotificationService
 		SelfUpgrader         SelfUpgrader
-		ActivityService      *activity.ActivityService
+		ActivityService      *activityInternal.ActivityService
 		Config               *config.Config
 		Admission            *runs.Admission
-		RoleService          *role.RoleService
-		VulnerabilityService VulnerabilityScanner
+		RoleService          *roleInternal.RoleService
+		VulnerabilityService vulnerabilityInternal.ImageScanner
+		BuildService         *buildInternal.BuildService
 	}
 )
 
 const (
 	projectCheckConcurrency = 24
+	overviewListLimit       = 10
 )
 
 var (
 	errUpdateBusy       = common.Classify(common.ErrConflict, errors.New("another container update is running"))
-	containerEventTypes = map[string]event.EventType{
-		"container_stop":   event.EventTypeContainerStop,
-		"container_delete": event.EventTypeContainerDelete,
-		"container_create": event.EventTypeContainerCreate,
-		"container_start":  event.EventTypeContainerStart,
-		"container_update": event.EventTypeContainerUpdate,
+	containerEventTypes = map[string]eventInternal.EventType{
+		"container_stop":   eventInternal.EventTypeContainerStop,
+		"container_delete": eventInternal.EventTypeContainerDelete,
+		"container_create": eventInternal.EventTypeContainerCreate,
+		"container_start":  eventInternal.EventTypeContainerStart,
+		"container_update": eventInternal.EventTypeContainerUpdate,
 	}
 	updateLabelPolicy = updater.LabelPolicy{
 		UnmanagedReasonFunc: func(l map[string]string) string {
@@ -189,7 +196,13 @@ var (
 
 func NewUpdaterService(p UpdaterServiceParams) (*UpdaterService, error) {
 	service := &UpdaterService{
-		admission:       p.Admission,
+		admission: p.Admission,
+		patches: patch.New(patch.ServiceParams{
+			KV:              p.KV,
+			SettingsService: p.SettingsService,
+			DockerService:   p.DockerService,
+			ImageService:    p.ImageService,
+		}),
 		registryLimiter: registry.NewRegistryRateLimiter(),
 		deps: updaterDependencies{
 			DB:                     p.DB,
@@ -204,6 +217,7 @@ func NewUpdaterService(p UpdaterServiceParams) (*UpdaterService, error) {
 			SelfUpgrade:            p.SelfUpgrader,
 			Activity:               p.ActivityService,
 			Vulnerabilities:        p.VulnerabilityService,
+			Builds:                 p.BuildService,
 			SystemUser:             types.SystemUser,
 		},
 	}
@@ -276,7 +290,7 @@ func (s *UpdaterService) ApplyPending(ctx context.Context, options types.Updater
 	defer release()
 	start := time.Now()
 	batchCompleted := false
-	started, startErr := s.deps.Activity.StartActivity(ctx, activitylib.StartRequest{
+	started, startErr := s.deps.Activity.StartActivity(ctx, activity.StartRequest{
 		EnvironmentID: "0",
 		Type:          types.ActivityTypeAutoUpdate,
 		Queue:         true,
@@ -353,7 +367,7 @@ func (s *UpdaterService) applyBatch(ctx context.Context, options types.UpdaterOp
 	}
 	activityID := activityIDFromContext(ctx)
 
-	s.recordAutoUpdateEvent(ctx, event.EventSeverityInfo, database.JSON{
+	s.recordAutoUpdateEvent(ctx, eventInternal.EventSeverityInfo, database.JSON{
 		"phase":       "start",
 		"dryRun":      options.DryRun,
 		"forceUpdate": options.ForceUpdate,
@@ -390,7 +404,7 @@ func (s *UpdaterService) applyBatch(ctx context.Context, options types.UpdaterOp
 		}
 	}
 
-	s.recordAutoUpdateEvent(ctx, event.EventSeverityInfo, database.JSON{
+	s.recordAutoUpdateEvent(ctx, eventInternal.EventSeverityInfo, database.JSON{
 		"phase":     "complete",
 		"checked":   out.Checked,
 		"updated":   out.Updated,
@@ -411,7 +425,7 @@ func (s *UpdaterService) pendingContainerIDs(ctx context.Context, options types.
 	if frozen, ok := s.recovery.FrozenRecords(ctx); ok {
 		return s.recordContainerIDs(ctx, frozen)
 	}
-	var records []imageupdate.ImageUpdateRecord
+	var records []imageupdateInternal.ImageUpdateRecord
 	if err := s.deps.DB.WithContext(ctx).
 		Select("container_id", "repository", "tag").
 		Where("environment_id = ? AND has_update = ? AND project_id = ?", envcontext.EnvironmentIDOrDefault(ctx), true, "").
@@ -488,6 +502,16 @@ func (s *UpdaterService) scopedContainerIDs(ctx context.Context, options types.U
 		}
 	}
 	delete(wanted, "")
+	var sourceRecords []imageupdateInternal.ImageUpdateRecord
+	if sourceErr := s.deps.DB.WithContext(ctx).Select("id", "image_id").
+		Where("has_update = ? AND update_type = ?", true, imageupdateInternal.UpdateTypeSource).Find(&sourceRecords).Error; sourceErr != nil {
+		return nil, nil, nil, nil, fmt.Errorf("query pending source updates: %w", sourceErr)
+	}
+	rebuildable := map[string]bool{}
+	for _, record := range sourceRecords {
+		rebuildable[record.ID], rebuildable[record.ImageID] = true, true
+	}
+	delete(rebuildable, "")
 	containers, _, _, _, listErr := s.deps.Docker.GetAllContainers(ctx)
 	if listErr != nil {
 		return nil, nil, nil, nil, fmt.Errorf("list containers: %w", listErr)
@@ -511,8 +535,12 @@ func (s *UpdaterService) scopedContainerIDs(ctx context.Context, options types.U
 		}
 		projectKey := strings.ToLower(strings.TrimSpace(docker.ComposeProjectLabel(summary.Labels)))
 		matched = append(matched, summary.ID)
-		skips[summary.ID] = localServices[projectKey+"/"+docker.ComposeServiceLabel(summary.Labels)]
 		checkRecords[summary.ID] = kit.Ternary(projectIDs[projectKey] != "", "project::"+projectIDs[projectKey]+"::"+docker.ComposeServiceLabel(summary.Labels), "")
+		skips[summary.ID] = kit.Ternary(
+			rebuildable[summary.ImageID] || rebuildable[checkRecords[summary.ID]],
+			"",
+			localServices[projectKey+"/"+docker.ComposeServiceLabel(summary.Labels)],
+		)
 		running[summary.ID] = summary.State == mobyContainer.StateRunning
 	}
 	return matched, skips, checkRecords, running, nil
@@ -846,6 +874,160 @@ func (s *UpdaterService) AggregateHistory(ctx context.Context, limit int) (types
 	}, nil
 }
 
+// GetOverview summarizes the container updates recorded over the last days days.
+func (s *UpdaterService) GetOverview(ctx context.Context, days int) (*types.UpdaterOverview, error) {
+	var records []AutoUpdateRecord
+	since := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1-days)
+	if err := s.deps.DB.WithContext(ctx).
+		Where("resource_type = ? AND start_time >= ?", string(updater.ResourceTypeContainer), since).
+		Order("start_time DESC").
+		Find(&records).Error; err != nil {
+		return nil, fmt.Errorf("get update overview: %w", err)
+	}
+
+	// Records carry no project, so it is read from the containers that still exist.
+	projectByContainer := map[string]string{}
+	listed, listErr := s.deps.Docker.ListContainers(ctx, false)
+	if listErr != nil {
+		// The history stays readable without Docker; the response flags the missing project data.
+		slog.WarnContext(ctx, "failed to list containers for update overview", "error", listErr)
+	}
+	for _, summary := range listed {
+		for _, name := range summary.Names {
+			projectByContainer[strings.TrimPrefix(name, "/")] = docker.ComposeProjectLabel(summary.Labels)
+		}
+	}
+
+	var updated, failed, blocked int
+	var untagged types.EnvironmentTag // rows are tagged when environments are merged
+	trend := map[string]types.UpdaterTrendPoint{}
+	containers := map[string]types.UpdatedResource{}
+	projectTotals := map[string]types.UpdatedResource{}
+	recent := []types.RecentUpdate{}
+	for _, record := range records {
+		day := record.StartTime.UTC().Format(time.DateOnly)
+		switch {
+		case record.UpdateApplied:
+			name := strings.TrimPrefix(record.ResourceName, "/")
+			project := projectByContainer[name]
+			updated++
+			trend[day] = types.UpdaterTrendPoint{Date: day, Updated: trend[day].Updated + 1, Failed: trend[day].Failed} //exhaustruct:enforce
+			// Records are newest first, so the first one seen holds the last update time.
+			containers[name] = types.UpdatedResource{ //exhaustruct:enforce
+				LastUpdatedAt:  cmp.Or(containers[name].LastUpdatedAt, record.StartTime),
+				EnvironmentTag: untagged,
+				Name:           name,
+				Project:        project,
+				Updates:        containers[name].Updates + 1,
+			}
+			if project != "" {
+				projectTotals[project] = types.UpdatedResource{ //exhaustruct:enforce
+					LastUpdatedAt:  cmp.Or(projectTotals[project].LastUpdatedAt, record.StartTime),
+					EnvironmentTag: untagged,
+					Name:           project,
+					Project:        "",
+					Updates:        projectTotals[project].Updates + 1,
+				}
+			}
+			if len(recent) < overviewListLimit {
+				newImage, _ := record.NewImageVersions["main"].(string)
+				recent = append(recent, types.RecentUpdate{ //exhaustruct:enforce
+					UpdatedAt:      record.StartTime,
+					EnvironmentTag: untagged,
+					Name:           name,
+					Project:        project,
+					Image:          newImage,
+				})
+			}
+		case record.Status == AutoUpdateStatusFailed:
+			failed++
+			trend[day] = types.UpdaterTrendPoint{Date: day, Updated: trend[day].Updated, Failed: trend[day].Failed + 1} //exhaustruct:enforce
+		case record.Status == AutoUpdateStatusBlocked:
+			blocked++
+		}
+	}
+
+	return &types.UpdaterOverview{ //exhaustruct:enforce
+		Trend:               sortedTrend(trend),
+		TopContainers:       topUpdatedResources(slices.Collect(maps.Values(containers))),
+		TopProjects:         topUpdatedResources(slices.Collect(maps.Values(projectTotals))),
+		Recent:              recent,
+		ProjectsUnavailable: listErr != nil,
+		Totals: types.UpdaterOverviewTotals{ //exhaustruct:enforce
+			Updated:    updated,
+			Failed:     failed,
+			Blocked:    blocked,
+			Containers: len(containers),
+			Projects:   len(projectTotals),
+		},
+	}, nil
+}
+
+func (s *UpdaterService) AggregateOverview(ctx context.Context) (types.ApiResponse[types.UpdaterOverview], error) {
+	return httpx.CollectEnvironmentData(ctx, nil, func(environments []types.EnvironmentData[types.UpdaterOverview]) types.UpdaterOverview {
+		var totals types.UpdaterOverviewTotals
+		var containers, projectTotals []types.UpdatedResource
+		projectsUnavailable := false
+		trend := map[string]types.UpdaterTrendPoint{}
+		recent := []types.RecentUpdate{}
+		for _, environment := range environments {
+			overview := environment.Data
+			projectsUnavailable = projectsUnavailable || overview.ProjectsUnavailable
+			totals = types.UpdaterOverviewTotals{ //exhaustruct:enforce
+				Updated:    totals.Updated + overview.Totals.Updated,
+				Failed:     totals.Failed + overview.Totals.Failed,
+				Blocked:    totals.Blocked + overview.Totals.Blocked,
+				Containers: totals.Containers + overview.Totals.Containers,
+				Projects:   totals.Projects + overview.Totals.Projects,
+			}
+			for _, point := range overview.Trend {
+				trend[point.Date] = types.UpdaterTrendPoint{ //exhaustruct:enforce
+					Date:    point.Date,
+					Updated: trend[point.Date].Updated + point.Updated,
+					Failed:  trend[point.Date].Failed + point.Failed,
+				}
+			}
+			for _, resource := range overview.TopContainers {
+				resource.SetEnvironment(environment.Environment)
+				containers = append(containers, resource)
+			}
+			for _, resource := range overview.TopProjects {
+				resource.SetEnvironment(environment.Environment)
+				projectTotals = append(projectTotals, resource)
+			}
+			for _, update := range overview.Recent {
+				update.SetEnvironment(environment.Environment)
+				recent = append(recent, update)
+			}
+		}
+		slices.SortStableFunc(recent, func(a, b types.RecentUpdate) int {
+			return b.UpdatedAt.Compare(a.UpdatedAt)
+		})
+		return types.UpdaterOverview{ //exhaustruct:enforce
+			Trend:               sortedTrend(trend),
+			TopContainers:       topUpdatedResources(containers),
+			TopProjects:         topUpdatedResources(projectTotals),
+			Recent:              recent[:min(len(recent), overviewListLimit)],
+			ProjectsUnavailable: projectsUnavailable,
+			Totals:              totals,
+		}
+	})
+}
+
+func sortedTrend(trend map[string]types.UpdaterTrendPoint) []types.UpdaterTrendPoint {
+	return slices.SortedFunc(maps.Values(trend), func(a, b types.UpdaterTrendPoint) int {
+		return cmp.Compare(a.Date, b.Date)
+	})
+}
+
+// topUpdatedResources ranks resources by update count, most recent first on ties.
+func topUpdatedResources(resources []types.UpdatedResource) []types.UpdatedResource {
+	slices.SortFunc(resources, func(a, b types.UpdatedResource) int {
+		return cmp.Or(cmp.Compare(b.Updates, a.Updates), b.LastUpdatedAt.Compare(a.LastUpdatedAt), cmp.Compare(a.Name, b.Name))
+	})
+	return resources[:min(len(resources), overviewListLimit)]
+}
+
 func (s *UpdaterService) AggregateApplyPending(ctx context.Context) (types.ApiResponse[*types.UpdaterResult], error) {
 	if scope, ok := httpx.EnvironmentScopeFromContext(ctx); ok && scope.Timeout == 0 {
 		ctx = httpx.WithEnvironmentScope(ctx, &httpx.EnvironmentScope{ //exhaustruct:enforce
@@ -876,8 +1058,27 @@ func (s *UpdaterService) AggregateApplyPending(ctx context.Context) (types.ApiRe
 	})
 }
 
-func (s *UpdaterService) RestartContainersUsingOldIDs(ctx context.Context, oldIDToNewRef, oldRefToNewRef map[string]string) ([]types.UpdaterResourceResult, error) {
-	results, err := s.engine.RestartContainersUsingOldImages(ctx, updater.RestartTargets{ByOldID: oldIDToNewRef, ByOldRef: oldRefToNewRef})
+// DeployPatches hands verified local tags to the same restart planner as registry updates.
+func (s *UpdaterService) DeployPatches(ctx context.Context, patches []types.PatchRecord) ([]types.UpdaterResourceResult, error) {
+	return s.patches.Run(ctx, patch.Request{Patches: patches}, s.restartPatches)
+}
+
+func (s *UpdaterService) restartPatches(ctx context.Context, plan patch.Plan) ([]types.UpdaterResourceResult, error) {
+	runCtx, release, err := s.acquireUpdate(ctx, slices.Collect(maps.Keys(plan.Containers)), true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	approved := runCtx.Value(approvedImagesKey{}).(*approvedImages)
+	for ref, id := range plan.Pins {
+		if checkErr := s.deps.ImagePuller.RequireLocalImage(runCtx, ref, id); checkErr != nil {
+			return nil, checkErr
+		}
+		approved.refs[refs.NormalizeImageUpdateRef(ref)] = id
+	}
+	runCtx = context.WithValue(runCtx, patchTargetsKey{}, plan.Containers)
+	// Only selected IDs are eligible. A clean patch can change the tag without changing the image ID.
+	results, err := s.engine.RestartContainersUsingOldImages(runCtx, updater.RestartTargets{ByOldRef: plan.Targets, Force: true})
 	return resultFromModule(&updater.Result{Items: results}).Items, err
 }
 
@@ -893,7 +1094,7 @@ func (s *UpdaterService) TriggerSelfUpdateViaCLI(ctx context.Context, source, co
 	})
 }
 
-func (s *UpdaterService) recordAutoUpdateEvent(ctx context.Context, severity event.EventSeverity, metadata database.JSON) {
+func (s *UpdaterService) recordAutoUpdateEvent(ctx context.Context, severity eventInternal.EventSeverity, metadata database.JSON) {
 	title, subject := func() (string, string) {
 		phase := kit.As(metadata["phase"], "")
 		switch phase {
@@ -912,8 +1113,8 @@ func (s *UpdaterService) recordAutoUpdateEvent(ctx context.Context, severity eve
 		}
 		return kit.Ternary(phase != "", "Auto-update: "+phase, "Auto-update"), ""
 	}()
-	_, err := s.deps.Events.CreateEvent(ctx, event.CreateEventRequest{
-		Type:          event.EventTypeSystemAutoUpdate,
+	_, err := s.deps.Events.CreateEvent(ctx, eventInternal.CreateEventRequest{
+		Type:          eventInternal.EventTypeSystemAutoUpdate,
 		Severity:      severity,
 		Title:         title + kit.Ternary(subject != "", " "+subject, ""),
 		ResourceType:  new("system"),
@@ -931,34 +1132,35 @@ func (s *UpdaterService) DockerClient(ctx context.Context) (*mobyClient.Client, 
 }
 
 func (s *UpdaterService) PullImage(ctx context.Context, imageRef string, progress io.Writer) error {
-	pulledRef, err := s.recovery.PreparePull(ctx, imageRef)
-	if err != nil {
-		return err
-	}
-	writer := activitylib.NewWriter(ctx, activitylib.WriterOptions{
+	writer := activity.NewWriter(ctx, activity.WriterOptions{
 		Service:     s.deps.Activity,
 		ActivityID:  activityIDFromContext(ctx),
 		Output:      progress,
 		DefaultStep: "Pulling updated images",
 	})
-	defer activitylib.FlushWriter(writer)
-
-	gate := s.vulnerabilityGate(ctx)
-	gatedRef, err := s.scanBeforeUpdate(ctx, pulledRef, writer, gate)
-	if err != nil {
-		if reason, blocked := strings.CutPrefix(err.Error(), vulnerabilityGateBlockedPrefix); blocked {
-			_, digest, _ := strings.Cut(gatedRef, "@")
-			if markErr := s.deps.ImageUpdates.MarkImageRefBlocked(ctx, imageRef, imageupdate.UpdateBlock{
-				Reason: reason,
-				Policy: gate.policy,
-				Digest: digest,
-			}); markErr != nil {
-				slog.WarnContext(ctx, "failed to record update blocked by vulnerability gate", "imageRef", imageRef, "error", markErr)
-			}
-		}
+	defer activity.FlushWriter(writer)
+	gate := vulnerabilityInternal.NewUpdateGate(ctx, s.deps.Settings)
+	// A pending update moves containers onto the tag, so even an already-current image is scanned.
+	if handled, err := s.deps.Builds.RebuildFromSource(ctx, imageRef, buildInternal.SourceRebuildOptions{
+		Progress:    writer,
+		User:        &s.deps.SystemUser,
+		ScanCurrent: true,
+	}); handled || err != nil {
+		s.recordGateBlock(ctx, imageRef, "", gate, err)
 		return err
 	}
-	if pullErr := s.deps.ImagePuller.Pull(ctx, image.PullRequest{
+	pulledRef, err := s.recovery.PreparePull(ctx, imageRef)
+	if err != nil {
+		return err
+	}
+
+	gatedRef, err := s.scanBeforeUpdate(ctx, pulledRef, writer, gate)
+	if err != nil {
+		_, digest, _ := strings.Cut(gatedRef, "@")
+		s.recordGateBlock(ctx, imageRef, digest, gate, err)
+		return err
+	}
+	if pullErr := s.deps.ImagePuller.Pull(ctx, imageInternal.PullRequest{
 		Ref:      gatedRef,
 		Tag:      imageRef,
 		Progress: writer,
@@ -966,12 +1168,29 @@ func (s *UpdaterService) PullImage(ctx context.Context, imageRef string, progres
 	}); pullErr != nil {
 		return pullErr
 	}
-	if approved, ok := ctx.Value(approvedImagesKey{}).(*approvedImages); ok && gate.enabled {
+	if approved, ok := ctx.Value(approvedImagesKey{}).(*approvedImages); ok && gate.Enabled {
 		approved.mu.Lock()
 		approved.refs[refs.NormalizeImageUpdateRef(imageRef)] = gatedRef
 		approved.mu.Unlock()
 	}
 	return nil
+}
+
+func (s *UpdaterService) recordGateBlock(ctx context.Context, imageRef, digest string, gate vulnerabilityInternal.UpdateGate, err error) {
+	if err == nil {
+		return
+	}
+	reason, blocked := strings.CutPrefix(err.Error(), vulnerabilityInternal.UpdateGateBlockedPrefix)
+	if !blocked {
+		return
+	}
+	if markErr := s.deps.ImageUpdates.MarkImageRefBlocked(ctx, imageRef, imageupdateInternal.UpdateBlock{
+		Reason: reason,
+		Policy: gate.Policy,
+		Digest: digest,
+	}); markErr != nil {
+		slog.WarnContext(ctx, "failed to record update blocked by vulnerability gate", "imageRef", imageRef, "error", markErr)
+	}
 }
 
 func approvedImageRefs(ctx context.Context) map[string]string {
@@ -984,27 +1203,13 @@ func approvedImageRefs(ctx context.Context) map[string]string {
 	return maps.Clone(approved.refs)
 }
 
-func (s *UpdaterService) vulnerabilityGate(ctx context.Context) vulnerabilityGate {
-	limits := types.VulnerabilitySeveritySummary{
-		Critical: s.deps.Settings.GetIntSetting(ctx, "vulnerabilityUpdateGateMaxCritical"),
-		High:     s.deps.Settings.GetIntSetting(ctx, "vulnerabilityUpdateGateMaxHigh"),
-		Medium:   s.deps.Settings.GetIntSetting(ctx, "vulnerabilityUpdateGateMaxMedium"),
-		Low:      s.deps.Settings.GetIntSetting(ctx, "vulnerabilityUpdateGateMaxLow"),
-	}
-	return vulnerabilityGate{
-		policy:  fmt.Sprintf("critical=%d;high=%d;medium=%d;low=%d", limits.Critical, limits.High, limits.Medium, limits.Low),
-		limits:  limits,
-		enabled: s.deps.Settings.IsFeatureEnabled(ctx, types.FeatureVulnerabilityManagement) && s.deps.Settings.GetBoolSetting(ctx, "vulnerabilityUpdateGateEnabled"),
-	}
-}
-
-func (s *UpdaterService) scanBeforeUpdate(ctx context.Context, pulledRef string, progress io.Writer, gate vulnerabilityGate) (string, error) {
-	if !gate.enabled {
+func (s *UpdaterService) scanBeforeUpdate(ctx context.Context, pulledRef string, progress io.Writer, gate vulnerabilityInternal.UpdateGate) (string, error) {
+	if !gate.Enabled {
 		return pulledRef, nil
 	}
 	digestRef, err := s.resolveGateDigestRef(ctx, pulledRef)
 	if err != nil {
-		return "", fmt.Errorf("%s%w", vulnerabilityGateScanFailedPrefix, err)
+		return "", fmt.Errorf("%s%w", vulnerabilityInternal.UpdateGateScanFailedPrefix, err)
 	}
 	_, absentErr := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, cli *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return cli.ImageInspect(ctx, digestRef)
@@ -1018,13 +1223,9 @@ func (s *UpdaterService) scanBeforeUpdate(ctx context.Context, pulledRef string,
 			return cli.ImageInspect(ctx, digestRef)
 		})
 		if inspectErr != nil {
-			return fmt.Errorf("%sinspect %s: %w", vulnerabilityGateScanFailedPrefix, digestRef, inspectErr)
+			return fmt.Errorf("%sinspect %s: %w", vulnerabilityInternal.UpdateGateScanFailedPrefix, digestRef, inspectErr)
 		}
-		scanned, scanErr := s.deps.Vulnerabilities.ScanImageAndWait(ctx, types.LocalDockerEnvironmentID, inspected.ID, s.deps.SystemUser)
-		if scanErr != nil {
-			return fmt.Errorf("%s%w", vulnerabilityGateScanFailedPrefix, scanErr)
-		}
-		return evaluateVulnerabilityGate(kit.FromPtr(scanned.Summary), gate.limits)
+		return gate.Check(ctx, s.deps.Vulnerabilities, inspected.ID, s.deps.SystemUser)
 	}()
 	if gateErr == nil {
 		return digestRef, nil
@@ -1063,29 +1264,6 @@ func (s *UpdaterService) pullForScan(ctx context.Context, digestRef string, prog
 		return fmt.Errorf("image pull timed out for %s (increase DOCKER_IMAGE_PULL_TIMEOUT or setting): %w", digestRef, context.DeadlineExceeded)
 	}
 	return err
-}
-
-func evaluateVulnerabilityGate(found, limits types.VulnerabilitySeveritySummary) error {
-	checks := []struct {
-		severity string
-		found    int
-		limit    int
-	}{
-		{severity: "critical", found: found.Critical, limit: limits.Critical},
-		{severity: "high", found: found.High, limit: limits.High},
-		{severity: "medium", found: found.Medium, limit: limits.Medium},
-		{severity: "low", found: found.Low, limit: limits.Low},
-	}
-	exceeded := make([]string, 0, len(checks))
-	for _, check := range checks {
-		if check.limit >= 0 && check.found > check.limit {
-			exceeded = append(exceeded, fmt.Sprintf("%d %s (limit %d)", check.found, check.severity, check.limit))
-		}
-	}
-	if len(exceeded) == 0 {
-		return nil
-	}
-	return common.Classify(common.ErrForbidden, errors.New(vulnerabilityGateBlockedPrefix+strings.Join(exceeded, ", ")))
 }
 
 func (s *UpdaterService) PendingImageUpdates(ctx context.Context) ([]updater.ImageUpdateRecord, error) {
@@ -1160,7 +1338,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 		return slices.DeleteFunc(records, outOfScope), nil
 	}
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
-	var records []imageupdate.ImageUpdateRecord
+	var records []imageupdateInternal.ImageUpdateRecord
 	if err := s.deps.DB.WithContext(ctx).Where("environment_id = ? AND has_update = ? AND project_id = ?", envID, true, "").Find(&records).Error; err != nil {
 		return nil, fmt.Errorf("query pending image updates: %w", err)
 	}
@@ -1174,7 +1352,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 
 	// Image-ID records, and any unscoped record once container-scoped records exist, apply per running non-tag-policy container of that image.
 	var scopedCount int64
-	if err := s.deps.DB.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where("environment_id = ? AND container_id <> ?", envID, "").Limit(1).Count(&scopedCount).Error; err != nil {
+	if err := s.deps.DB.WithContext(ctx).Model(&imageupdateInternal.ImageUpdateRecord{}).Where("environment_id = ? AND container_id <> ?", envID, "").Limit(1).Count(&scopedCount).Error; err != nil {
 		return nil, err
 	}
 	type eligibleContainer struct {
@@ -1182,7 +1360,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 		ref     string
 		imageID string
 	}
-	imageLevel := func(record imageupdate.ImageUpdateRecord) bool {
+	imageLevel := func(record imageupdateInternal.ImageUpdateRecord) bool {
 		return record.ContainerID == "" && (record.ImageID != "" || refs.IsImageIDLikeReference(record.ID))
 	}
 	eligible, err := func() ([]eligibleContainer, error) {
@@ -1200,7 +1378,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 			configured, _ := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (string, error) {
 				return imageref.ConfiguredImage(ctx, dockerClient, cnt), nil
 			})
-			resolved, policyErr := tagpolicy.Resolve(configured, updater.DefaultLabelPolicy().TagPolicy(cnt.Labels))
+			resolved, policyErr := tagpolicy.Resolve(configured, s.deps.Builds.TagPolicy(ctx, configured, cnt.Labels))
 			if policyErr != nil || resolved.Strategy == "tag" {
 				continue
 			}
@@ -1215,7 +1393,7 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 	if err != nil {
 		return nil, err
 	}
-	converted := func(record imageupdate.ImageUpdateRecord, containerID string) updater.ImageUpdateRecord {
+	converted := func(record imageupdateInternal.ImageUpdateRecord, containerID string) updater.ImageUpdateRecord {
 		return updater.ImageUpdateRecord{
 			ContainerID:    containerID,
 			ID:             record.ID,
@@ -1231,11 +1409,11 @@ func (s *UpdaterService) loadPendingImageUpdates(ctx context.Context) ([]updater
 			LastError:      record.LastError,
 		}
 	}
-	projectChecks, err := func() ([]imageupdate.ImageUpdateRecord, error) {
+	projectChecks, err := func() ([]imageupdateInternal.ImageUpdateRecord, error) {
 		if !isScoped {
 			return nil, nil
 		}
-		var found []imageupdate.ImageUpdateRecord
+		var found []imageupdateInternal.ImageUpdateRecord
 		ids := kit.Unique(kit.TrimNonEmpty(slices.Collect(maps.Values(scoped))))
 		if findErr := s.deps.DB.WithContext(ctx).
 			Where("environment_id = ? AND has_update = ? AND id IN ?", envID, true, ids).
@@ -1282,7 +1460,7 @@ func (s *UpdaterService) ClearImageUpdateRecord(ctx context.Context, record upda
 		"blocked_policy": nil,
 	}
 	// Leave records from a newer check targeting a different digest or version untouched.
-	query := s.deps.DB.WithContext(ctx).Model(&imageupdate.ImageUpdateRecord{}).Where(
+	query := s.deps.DB.WithContext(ctx).Model(&imageupdateInternal.ImageUpdateRecord{}).Where(
 		"environment_id = ? AND COALESCE(latest_digest, '') = ? AND COALESCE(latest_version, '') = ?",
 		envcontext.EnvironmentIDOrDefault(ctx), kit.FromPtr(record.LatestDigest), kit.FromPtr(record.LatestVersion),
 	)
@@ -1333,7 +1511,7 @@ func (s *UpdaterService) ClearImageUpdateRecord(ctx context.Context, record upda
 		configured, _ := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (string, error) {
 			return imageref.ConfiguredImage(ctx, dockerClient, cnt), nil
 		})
-		resolved, policyErr := tagpolicy.Resolve(configured, updater.DefaultLabelPolicy().TagPolicy(cnt.Labels))
+		resolved, policyErr := tagpolicy.Resolve(configured, s.deps.Builds.TagPolicy(ctx, configured, cnt.Labels))
 		if !isProject && (policyErr != nil || resolved.Strategy == "tag") {
 			continue
 		}
@@ -1349,7 +1527,8 @@ func (s *UpdaterService) ClearImageUpdateRecord(ctx context.Context, record upda
 // container excluded when it is recreated with a new ID while the engine runs.
 func (s *UpdaterService) ExcludedContainers(ctx context.Context) ([]string, error) {
 	policy := s.deps.Settings.AutoUpdatePolicy(ctx)
-	if !policy.Include {
+	selected, scoped := ctx.Value(patchTargetsKey{}).(map[string]string)
+	if !policy.Include && !scoped {
 		return slices.Sorted(maps.Keys(policy.Listed)), nil
 	}
 	listResult, err := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerListResult, error) {
@@ -1360,7 +1539,7 @@ func (s *UpdaterService) ExcludedContainers(ctx context.Context) ([]string, erro
 	}
 	var excluded []string
 	for _, summary := range listResult.Items {
-		if !policy.Allows(summary.Labels, summary.Names) {
+		if (scoped && selected[summary.ID] == "") || !policy.Allows(summary.Labels, summary.Names) {
 			excluded = append(excluded, summary.ID)
 			for _, name := range summary.Names {
 				excluded = append(excluded, strings.TrimPrefix(name, "/"))
@@ -1391,7 +1570,9 @@ func (s *UpdaterService) ProjectByComposeName(ctx context.Context, composeName s
 }
 
 func (s *UpdaterService) UpdateServices(ctx context.Context, projectID string, services []string) error {
-	return s.deps.Projects.UpdateProjectServices(ctx, projectID, projectpkg.ServiceUpdateOptions{
+	patchTargets, _ := ctx.Value(patchTargetsKey{}).(map[string]string)
+	return s.deps.Projects.UpdateProjectServices(ctx, projectID, projectInternal.ServiceUpdateOptions{
+		PatchTargets: patchTargets,
 		PinnedImages: approvedImageRefs(ctx),
 		User:         s.deps.SystemUser,
 		Services:     services,
@@ -1399,6 +1580,9 @@ func (s *UpdaterService) UpdateServices(ctx context.Context, projectID string, s
 }
 
 func (s *UpdaterService) TriggerSelfUpdate(ctx context.Context, target updater.SelfUpdateTarget) error {
+	if refs.IsImageIDLikeReference(approvedImageRefs(ctx)[refs.NormalizeImageUpdateRef(target.NewImageRef)]) {
+		return errors.New("cannot redeploy Arcane from a local patch; use the system upgrade flow")
+	}
 	// The frozen digest is only what gets pulled; the recreated container keeps
 	// the selected tag so later runs do not treat it as an immutable reference.
 	pullImageRef, pullErr := func() (string, error) {
@@ -1513,7 +1697,7 @@ func (s *UpdaterService) Notify(ctx context.Context, localNotification updater.N
 		buffer.Unlock()
 		return nil
 	}
-	return s.deps.Notifications.SendContainerUpdateNotification(ctx, notification.ContainerUpdateEvent{
+	return s.deps.Notifications.SendContainerUpdateNotification(ctx, notificationInternal.ContainerUpdateEvent{
 		ContainerName: localNotification.ContainerName,
 		ImageRef:      localNotification.ImageRef,
 		OldDigest:     localNotification.OldImage,
@@ -1523,7 +1707,7 @@ func (s *UpdaterService) Notify(ctx context.Context, localNotification updater.N
 
 func (s *UpdaterService) RecordEvent(ctx context.Context, evt updater.Event) error {
 	if eventType, ok := containerEventTypes[evt.Phase]; ok {
-		return s.deps.Events.LogResourceEvent(ctx, event.ResourceEvent{
+		return s.deps.Events.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 			Type:          eventType,
 			ResourceType:  "container",
 			ResourceID:    evt.ResourceID,
@@ -1535,7 +1719,7 @@ func (s *UpdaterService) RecordEvent(ctx context.Context, evt updater.Event) err
 		})
 	}
 
-	severity := kit.Ternary(strings.EqualFold(evt.Severity, "error"), event.EventSeverityError, event.EventSeverityInfo)
+	severity := kit.Ternary(strings.EqualFold(evt.Severity, "error"), eventInternal.EventSeverityError, eventInternal.EventSeverityInfo)
 	s.recordAutoUpdateEvent(ctx, severity, database.JSON{
 		"phase":        evt.Phase,
 		"resourceId":   evt.ResourceID,
@@ -1557,7 +1741,7 @@ func activityIDFromContext(ctx context.Context) string {
 	return kit.As(ctx.Value(activityIDContextKey{}), "")
 }
 
-func (s *UpdaterService) singleContainerActivityRequest(ctx context.Context, containerID string) activitylib.StartRequest {
+func (s *UpdaterService) singleContainerActivityRequest(ctx context.Context, containerID string) activity.StartRequest {
 	name := func() string {
 		lookupCtx, cancelLookup := context.WithTimeout(ctx, 2*time.Second)
 		defer cancelLookup()
@@ -1569,7 +1753,7 @@ func (s *UpdaterService) singleContainerActivityRequest(ctx context.Context, con
 		}
 		return cmp.Or(strings.TrimPrefix(inspected.Container.Name, "/"), containerID)
 	}()
-	return activitylib.StartRequest{
+	return activity.StartRequest{
 		EnvironmentID: "0",
 		Type:          types.ActivityTypeAutoUpdate,
 		Queue:         true,
@@ -1578,7 +1762,7 @@ func (s *UpdaterService) singleContainerActivityRequest(ctx context.Context, con
 		ResourceID:    &containerID,
 		ResourceName:  &name,
 		StartedBy: func() *types.Actor {
-			initiator, ok := activitylib.UpdateInitiatorFromContext(ctx)
+			initiator, ok := activity.UpdateInitiatorFromContext(ctx)
 			if !ok {
 				user, _ := handlerutil.CurrentUserFromContext(ctx)
 				return user
@@ -1634,7 +1818,7 @@ func (s *UpdaterService) recordSingleContainerUpdate(ctx context.Context, activi
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if item.ResourceName != "" {
-			if _, err := s.deps.Activity.UpdateActivity(writeCtx, activityID, activitylib.UpdateRequest{ResourceName: &item.ResourceName}); err != nil {
+			if _, err := s.deps.Activity.UpdateActivity(writeCtx, activityID, activity.UpdateRequest{ResourceName: &item.ResourceName}); err != nil {
 				slog.WarnContext(writeCtx, "failed to update container activity name", "activityId", activityID, "error", err)
 			}
 		}
@@ -1680,7 +1864,7 @@ func (s *UpdaterService) appendAutoUpdateActivityMessage(ctx context.Context, ac
 	if activityID == "" {
 		return
 	}
-	if _, err := s.deps.Activity.AppendMessage(ctx, activityID, activitylib.AppendMessageRequest{
+	if _, err := s.deps.Activity.AppendMessage(ctx, activityID, activity.AppendMessageRequest{
 		Level:    types.ActivityMessageLevelInfo,
 		Message:  message,
 		Progress: &progress,
@@ -1698,7 +1882,7 @@ func (s *UpdaterService) completeAutoUpdateActivity(ctx context.Context, activit
 		switch {
 		case failure == "":
 			return types.ActivityStatusSuccess, message, nil
-		case errors.Is(context.Cause(ctx), activitylib.ErrCanceled):
+		case errors.Is(context.Cause(ctx), activity.ErrCanceled):
 			return types.ActivityStatusCancelled, "Auto-update cancelled", nil
 		}
 		return types.ActivityStatusFailed, failure, &failure
@@ -1721,7 +1905,7 @@ func resultFromModule(result *updater.Result) *types.UpdaterResult {
 	}
 	items := make([]types.UpdaterResourceResult, 0, len(result.Items))
 	for _, item := range result.Items {
-		_, blockedReason, blocked := strings.Cut(kit.Ternary(item.Status == updater.StatusFailed, item.Error, ""), vulnerabilityGateBlockedPrefix)
+		_, blockedReason, blocked := strings.Cut(kit.Ternary(item.Status == updater.StatusFailed, item.Error, ""), vulnerabilityInternal.UpdateGateBlockedPrefix)
 		items = append(items, types.UpdaterResourceResult{
 			ResourceID:      item.ResourceID,
 			ResourceName:    item.ResourceName,
@@ -1751,11 +1935,11 @@ func resultFromModule(result *updater.Result) *types.UpdaterResult {
 
 func (s *UpdaterService) logResultItems(ctx context.Context, result *types.UpdaterResult) {
 	for _, item := range result.Items {
-		s.recordAutoUpdateEvent(ctx, cmp.Or(map[string]event.EventSeverity{
-			string(updater.StatusFailed):  event.EventSeverityError,
-			types.UpdaterStatusBlocked:    event.EventSeverityWarning,
-			string(updater.StatusUpdated): event.EventSeveritySuccess,
-		}[item.Status], event.EventSeverityInfo), database.JSON{
+		s.recordAutoUpdateEvent(ctx, cmp.Or(map[string]eventInternal.EventSeverity{
+			string(updater.StatusFailed):  eventInternal.EventSeverityError,
+			types.UpdaterStatusBlocked:    eventInternal.EventSeverityWarning,
+			string(updater.StatusUpdated): eventInternal.EventSeveritySuccess,
+		}[item.Status], eventInternal.EventSeverityInfo), database.JSON{
 			"phase":        item.ResourceType,
 			"resourceId":   item.ResourceID,
 			"resourceName": item.ResourceName,
@@ -1864,7 +2048,7 @@ func (s *UpdaterService) collectUsedImagesFromProjects(ctx context.Context, out 
 	for _, project := range allProjects {
 		name := strings.TrimSpace(project.Name)
 		if project.IsArchived ||
-			(project.Status != projectpkg.ProjectStatusRunning && project.Status != projectpkg.ProjectStatusPartiallyRunning) ||
+			(project.Status != projectInternal.ProjectStatusRunning && project.Status != projectInternal.ProjectStatusPartiallyRunning) ||
 			name == "" {
 			continue
 		}
@@ -1929,7 +2113,7 @@ func (s *UpdaterService) PruneHistory(ctx context.Context, retentionDays int) (i
 func (s *UpdaterService) RecordUpdateRun(ctx context.Context, result updater.ResourceResult) error {
 	now := time.Now()
 	errorText := s.skipReason(ctx, result.Error)
-	_, blockedReason, blocked := strings.Cut(kit.Ternary(result.Status == updater.StatusFailed, result.Error, ""), vulnerabilityGateBlockedPrefix)
+	_, blockedReason, blocked := strings.Cut(kit.Ternary(result.Status == updater.StatusFailed, result.Error, ""), vulnerabilityInternal.UpdateGateBlockedPrefix)
 	recordErr := s.deps.DB.WithContext(ctx).Create(&AutoUpdateRecord{
 		ResourceID:       result.ResourceID,
 		ResourceType:     string(result.ResourceType),
@@ -1954,7 +2138,7 @@ func (s *UpdaterService) RecordUpdateRun(ctx context.Context, result updater.Res
 	}[result.Status], types.RunStatusNeedsAttention)
 	activityID := activityIDFromContext(ctx)
 	if activityID != "" {
-		if _, appendErr := s.deps.Activity.AppendMessage(ctx, activityID, activitylib.AppendMessageRequest{
+		if _, appendErr := s.deps.Activity.AppendMessage(ctx, activityID, activity.AppendMessageRequest{
 			Level: func() types.ActivityMessageLevel {
 				switch {
 				case blocked:
@@ -2104,6 +2288,22 @@ func (p *updateProgress) completeBatch(ctx context.Context, options types.Update
 }
 
 func (s *UpdaterService) ListTags(ctx context.Context, imageRef string) ([]string, error) {
+	inspected, err := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		return dockerClient.ImageInspect(ctx, imageRef)
+	})
+	if err != nil && !errdefs.IsNotFound(err) {
+		return nil, fmt.Errorf("inspect image %s for its source build: %w", imageRef, err)
+	}
+	if err == nil {
+		_, sourceBuilt, sourceErr := s.deps.Builds.SourceBuild(ctx, imageRef, kit.FromPtr(inspected.Config).Labels)
+		if sourceErr != nil {
+			return nil, sourceErr
+		}
+		// A Git-built tag has no registry versions: offering only itself sends it to the source rebuild.
+		if parsed, parseErr := refs.NormalizeReference(imageRef); sourceBuilt && parseErr == nil {
+			return []string{parsed.Tag}, nil
+		}
+	}
 	return s.deps.RegistryDigestResolver.ListImageTags(ctx, imageRef, nil)
 }
 
@@ -2121,7 +2321,9 @@ func (s *UpdaterService) AcceptTag(ctx context.Context, candidate updatertypes.T
 
 func (s *UpdaterService) UpdateServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange) error {
 	s.appendAutoUpdateActivityMessage(ctx, activityIDFromContext(ctx), "Updating Compose image references", "Persisting image updates", 50)
-	return s.deps.Projects.UpdateProjectServiceImages(ctx, projectID, changes, projectpkg.ServiceUpdateOptions{
+	patchTargets, _ := ctx.Value(patchTargetsKey{}).(map[string]string)
+	return s.deps.Projects.UpdateProjectServiceImages(ctx, projectID, changes, projectInternal.ServiceUpdateOptions{
+		PatchTargets: patchTargets,
 		PinnedImages: approvedImageRefs(ctx),
 		User:         s.deps.SystemUser,
 	})
@@ -2193,7 +2395,7 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 		return outcome.result, outcome.err
 	}
 
-	records := make([]imageupdate.ImageUpdateRecord, len(services))
+	records := make([]imageupdateInternal.ImageUpdateRecord, len(services))
 	var g errgroup.Group
 	g.SetLimit(projectCheckConcurrency)
 	for i, service := range services {
@@ -2208,14 +2410,14 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 	}
 	if transactionErr := s.deps.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The checks ran unlocked, so the project may be gone; the row lock holds off a delete until this commits.
-		if _, lockErr := projectpkg.LockProjectForSync(tx, projectID); lockErr != nil {
+		if _, lockErr := projectInternal.LockProjectForSync(tx, projectID); lockErr != nil {
 			return lockErr
 		}
-		var pending []imageupdate.ImageUpdateRecord
+		var pending []imageupdateInternal.ImageUpdateRecord
 		if findPendingErr := tx.Where("project_id = ? AND has_update = ?", projectID, true).Find(&pending).Error; findPendingErr != nil {
 			return findPendingErr
 		}
-		if deleteProjectUpdatesErr := tx.Where("project_id = ?", projectID).Delete(&imageupdate.ImageUpdateRecord{}).Error; deleteProjectUpdatesErr != nil {
+		if deleteProjectUpdatesErr := tx.Where("project_id = ?", projectID).Delete(&imageupdateInternal.ImageUpdateRecord{}).Error; deleteProjectUpdatesErr != nil {
 			return deleteProjectUpdatesErr
 		}
 		if len(records) == 0 {
@@ -2225,7 +2427,7 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 			return createErr
 		}
 		for _, record := range pending {
-			if carryErr := tx.Model(&imageupdate.ImageUpdateRecord{}).
+			if carryErr := tx.Model(&imageupdateInternal.ImageUpdateRecord{}).
 				Where("id = ? AND policy_key = ?", record.ID, record.PolicyKey).
 				Where(
 					"(has_update = ? AND COALESCE(latest_digest, '') = ? AND COALESCE(latest_version, '') = ?) OR (has_update = ? AND COALESCE(last_error, '') <> '')",
@@ -2249,7 +2451,7 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 	}); transactionErr != nil {
 		return nil, fmt.Errorf("save project update checks: %w", transactionErr)
 	}
-	return projectpkg.BuildConfiguredUpdateInfo(projectID, details.Services, nil, records), nil
+	return projectInternal.BuildConfiguredUpdateInfo(projectID, details.Services, nil, records), nil
 }
 
 func (s *UpdaterService) checkProjectService(
@@ -2258,18 +2460,52 @@ func (s *UpdaterService) checkProjectService(
 	service composeTypes.ServiceConfig,
 	runtime []types.ProjectRuntimeService,
 	checkImage func(context.Context, string, string, updatertypes.CheckRequest) (updatertypes.CheckResult, error),
-) imageupdate.ImageUpdateRecord {
+) imageupdateInternal.ImageUpdateRecord {
 	checkTime := time.Now().UTC()
 	policyKey := imageref.UpdatePolicyKey(service.Image, service.Labels)
 	parsed, err := refs.NormalizeReference(service.Image)
 	if err != nil {
-		return imageupdate.ImageUpdateRecord{
+		return imageupdateInternal.ImageUpdateRecord{
 			ProjectID:   projectID,
 			ServiceName: service.Name,
 			PolicyKey:   policyKey,
 			CheckTime:   checkTime,
 			LastError:   new(err.Error()),
 			ID:          "project::" + projectID + "::" + service.Name,
+		}
+	}
+	if !imageref.IsUpdateCheckDisabled(service.Labels) {
+		source, sourceErr := s.checkServiceSource(ctx, service, runtime)
+		if !source.Tracked && sourceErr != nil {
+			return imageupdateInternal.ImageUpdateRecord{
+				ProjectID:   projectID,
+				ServiceName: service.Name,
+				PolicyKey:   policyKey,
+				CheckTime:   checkTime,
+				LastError:   new(sourceErr.Error()),
+				ID:          "project::" + projectID + "::" + service.Name,
+			}
+		}
+		if source.Tracked {
+			return imageupdateInternal.ImageUpdateRecord{
+				ProjectID:     projectID,
+				ServiceName:   service.Name,
+				PolicyKey:     policyKey,
+				CheckTime:     checkTime,
+				LatestVersion: mo.EmptyableToOption(source.Latest).ToPointer(),
+				LastError: func() *string {
+					if sourceErr == nil {
+						return nil
+					}
+					return new(sourceErr.Error())
+				}(),
+				ID:             "project::" + projectID + "::" + service.Name,
+				Repository:     parsed.RegistryHost + "/" + parsed.Repository,
+				Tag:            parsed.Tag,
+				UpdateType:     imageupdateInternal.UpdateTypeSource,
+				CurrentVersion: source.Current,
+				HasUpdate:      source.HasUpdate,
+			}
 		}
 	}
 	policy := updater.DefaultLabelPolicy().TagPolicy(service.Labels)
@@ -2343,7 +2579,7 @@ func (s *UpdaterService) checkProjectService(
 		}
 		return new(target.Tag), nil
 	}()
-	return imageupdate.ImageUpdateRecord{
+	return imageupdateInternal.ImageUpdateRecord{
 		ProjectID:     projectID,
 		ServiceName:   service.Name,
 		PolicyKey:     policyKey,
@@ -2368,15 +2604,43 @@ func (s *UpdaterService) checkProjectService(
 		UpdateType: func() string {
 			switch {
 			case service.Build != nil || parsed.RegistryHost == imageref.PodmanLocalRegistry:
-				return imageupdate.UpdateTypeLocal
+				return imageupdateInternal.UpdateTypeLocal
 			case errdefs.IsNotFound(checkErr):
-				return imageupdate.UpdateTypeNotPulled
+				return imageupdateInternal.UpdateTypeNotPulled
 			}
 			return check.UpdateType
 		}(),
 		CurrentVersion: cmp.Or(check.CurrentVersion, parsed.Tag),
 		HasUpdate:      (check.UpdateAvailable || stale) && targetErr == nil,
 	}
+}
+
+func (s *UpdaterService) checkServiceSource(ctx context.Context, service composeTypes.ServiceConfig, runtime []types.ProjectRuntimeService) (buildInternal.SourceCheck, error) {
+	inspected, err := s.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		return dockerClient.ImageInspect(ctx, service.Image)
+	})
+	if err != nil && !errdefs.IsNotFound(err) {
+		return buildInternal.SourceCheck{}, fmt.Errorf("inspect image %s for its source build: %w", service.Image, err)
+	}
+	source, err := s.deps.Builds.CheckSource(ctx, service.Image, kit.FromPtr(inspected.Config).Labels)
+	if !source.Tracked || source.HasUpdate || err != nil {
+		return source, err
+	}
+	running, err := s.runningServiceImages(ctx, service, runtime)
+	if err != nil {
+		return source, err
+	}
+	stale := slices.IndexFunc(running, func(image mobyClient.ImageInspectResult) bool { return image.ID != inspected.ID })
+	if stale < 0 {
+		return source, nil
+	}
+	revision := kit.FromPtr(running[stale].Config).Labels[imageref.SourceRevisionLabel]
+	return buildInternal.SourceCheck{ //exhaustruct:enforce
+		Current:   cmp.Or(revision[:min(12, len(revision))], source.Current),
+		Latest:    source.Latest,
+		Tracked:   true,
+		HasUpdate: true,
+	}, nil
 }
 
 // runningServiceImages inspects the running images of service replicas whose configured image matches service.Image.
@@ -2422,11 +2686,11 @@ func staleDigestInImages(images []mobyClient.ImageInspectResult, imageRef, targe
 func (s *UpdaterService) RegisterWorkflows(engine *flow.Engine) error {
 	autoUpdate, err := engine.Define(flow.Definition{
 		Name:        "auto-update",
-		Version:     6,
-		Fingerprint: "d8d498483b96e0c4ae07c5b84f00961e28c8f27e0f10b999bb8d30d0ad7bf7a8",
+		Version:     7,
+		Fingerprint: "9d8e863782ae143162f9f0f79636fe0b290ec67235e0ab58d8a2f5a94791c0b5",
 		Concurrency: 1,
 		Timeout:     2 * time.Hour,
-		Activity: activitylib.StartRequest{
+		Activity: activity.StartRequest{
 			Type:          types.ActivityTypeAutoUpdate,
 			Queue:         true,
 			ResourceType:  new("system"),
@@ -2449,7 +2713,7 @@ func (s *UpdaterService) RegisterWorkflows(engine *flow.Engine) error {
 			workflow.Step("candidates", engine.Handler(s.autoUpdateCandidates), workflow.WithSkipIf("resume", true)),
 			workflow.Child("check", workflow.WithDefinition(s.deps.ImageUpdates.CheckWorkflow().Francis()), workflow.WithSkipIf("resume", true)),
 			workflow.Step("plan", engine.Handler(s.planAutoUpdate)),
-			workflow.Step("apply", engine.Handler(s.applyAutoUpdate),
+			workflow.Step("apply", engine.Handler(s.applyAutoUpdate), workflow.WithInputFrom("check"),
 				workflow.WithMaxAttempts(5), workflow.WithRetryBackoff(30*time.Second, 5*time.Minute)),
 			workflow.Step("finalize", engine.Handler(s.finalizeAutoUpdate)),
 		},
@@ -2527,14 +2791,17 @@ func (s *UpdaterService) planAutoUpdate(ctx context.Context, t flow.Task) (any, 
 	if err != nil {
 		return nil, common.Classify(common.ErrUnavailable, err)
 	}
-	if _, freezeErr := s.recovery.FreezePending(contextWithActivityID(ctx, t.ActivityID()), run, excluded, deferred); freezeErr != nil {
+	unfrozen := func(record updater.ImageUpdateRecord, candidate mobyContainer.Summary) bool {
+		return string(record.UpdateType) == imageupdateInternal.UpdateTypeSource || deferred(record, candidate)
+	}
+	if _, freezeErr := s.recovery.FreezePending(contextWithActivityID(ctx, t.ActivityID()), run, excluded, unfrozen); freezeErr != nil {
 		return nil, common.Classify(common.ErrUnavailable, freezeErr)
 	}
 	return nil, nil
 }
 
 func (s *UpdaterService) autoUpdateDeferral(ctx context.Context, now time.Time) (func(updater.ImageUpdateRecord, mobyContainer.Summary) bool, error) {
-	var seen []imageupdate.ImageUpdateRecord
+	var seen []imageupdateInternal.ImageUpdateRecord
 	if err := s.deps.DB.WithContext(ctx).
 		Select("id", "latest_seen_at", "blocked_reason", "blocked_policy").
 		Where("environment_id = ? AND has_update = ?", envcontext.EnvironmentIDOrDefault(ctx), true).
@@ -2543,10 +2810,10 @@ func (s *UpdaterService) autoUpdateDeferral(ctx context.Context, now time.Time) 
 	}
 	seenAt := make(map[string]*time.Time, len(seen))
 	stillBlocked := map[string]string{}
-	gate := s.vulnerabilityGate(ctx)
+	gate := vulnerabilityInternal.NewUpdateGate(ctx, s.deps.Settings)
 	for _, record := range seen {
 		seenAt[record.ID] = record.LatestSeenAt
-		if gate.enabled && kit.FromPtr(record.BlockedReason) != "" && kit.FromPtr(record.BlockedPolicy) == gate.policy {
+		if gate.Enabled && kit.FromPtr(record.BlockedReason) != "" && kit.FromPtr(record.BlockedPolicy) == gate.Policy {
 			stillBlocked[record.ID] = kit.FromPtr(record.BlockedReason)
 		}
 	}
@@ -2578,6 +2845,50 @@ func (s *UpdaterService) autoUpdateDeferral(ctx context.Context, now time.Time) 
 	}, nil
 }
 
+func (s *UpdaterService) pendingSourceContainers(ctx context.Context, failed []types.TargetOutcome) ([]string, error) {
+	var pending int64
+	if err := s.deps.DB.WithContext(ctx).Model(&imageupdateInternal.ImageUpdateRecord{}).
+		Where("has_update = ? AND update_type = ? AND project_id = ?", true, imageupdateInternal.UpdateTypeSource, "").
+		Limit(1).Count(&pending).Error; err != nil || pending == 0 {
+		return nil, err
+	}
+	records, err := s.loadPendingImageUpdates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	records = slices.DeleteFunc(records, func(record updater.ImageUpdateRecord) bool {
+		return string(record.UpdateType) != imageupdateInternal.UpdateTypeSource || record.ContainerID == "" ||
+			slices.ContainsFunc(failed, func(target types.TargetOutcome) bool {
+				switch target.ResourceType {
+				case "image":
+					return refs.NormalizeImageUpdateRef(target.ID) == refs.NormalizeImageUpdateRef(record.ImageRef())
+				case "container":
+					return target.ID == record.ContainerID
+				}
+				return false
+			})
+	})
+	if len(records) == 0 {
+		return nil, nil
+	}
+	deferred, err := s.autoUpdateDeferral(ctx, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	containers, _, _, _, err := s.deps.Docker.GetAllContainers(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
+	var containerIDs []string
+	for _, record := range records {
+		index := slices.IndexFunc(containers, func(summary mobyContainer.Summary) bool { return summary.ID == record.ContainerID })
+		if index >= 0 && !deferred(record, containers[index]) {
+			containerIDs = append(containerIDs, record.ContainerID)
+		}
+	}
+	return kit.Unique(containerIDs), nil
+}
+
 func (s *UpdaterService) applyAutoUpdate(ctx context.Context, t flow.Task) (any, error) {
 	run, ok := jobcontext.Run(ctx)
 	if !ok {
@@ -2587,10 +2898,18 @@ func (s *UpdaterService) applyAutoUpdate(ctx context.Context, t flow.Task) (any,
 	if err != nil {
 		return nil, common.Classify(common.ErrUnavailable, err)
 	}
-	ctx, release, err := s.acquireUpdate(ctx, targetIDs, false)
+	var checked types.SchedulerOutcome
+	if checkErr := t.DecodeOutput("check", &checked); checkErr != nil && !errors.Is(checkErr, workflow.ErrStepSkipped) {
+		return nil, checkErr
+	}
+	sourceIDs, err := s.pendingSourceContainers(ctx, checked.Targets)
+	if err != nil {
+		return nil, common.Classify(common.ErrUnavailable, err)
+	}
+	ctx, release, err := s.acquireUpdate(ctx, slices.Concat(targetIDs, sourceIDs), false)
 	if errors.Is(err, errUpdateBusy) {
 		// A plan whose every target already settled needs no updater, so it finishes normally.
-		if unsettled, unsettledErr := s.recovery.Unsettled(run); unsettledErr == nil && unsettled == 0 {
+		if unsettled, unsettledErr := s.recovery.Unsettled(run); len(sourceIDs) == 0 && unsettledErr == nil && unsettled == 0 {
 			return autoUpdateApplied{Completed: true}, nil
 		}
 		return autoUpdateApplied{Busy: true, Started: s.recovery.Started(run)}, nil
@@ -2604,16 +2923,23 @@ func (s *UpdaterService) applyAutoUpdate(ctx context.Context, t flow.Task) (any,
 	progress := &updateProgress{}
 	ctx = context.WithValue(ctx, updateProgressKey{}, progress)
 
+	unplannedCtx := ctx
 	ctx, remaining, unresolved, err := s.recovery.ResumePlan(ctx, run)
 	if err != nil {
 		return nil, common.Classify(common.ErrUnavailable, err)
 	}
 	var result types.UpdaterResult
 	applyErr := func() error {
-		if remaining == 0 {
-			return nil
+		var frozenErr error
+		if remaining > 0 {
+			frozenErr = s.applyBatch(ctx, types.UpdaterOptions{}, &result)
 		}
-		return s.applyBatch(ctx, types.UpdaterOptions{}, &result)
+		if len(sourceIDs) == 0 {
+			return frozenErr
+		}
+		sourceCtx, cancelSource := context.WithTimeout(unplannedCtx, timeouts.DefaultAutoUpdateApply)
+		defer cancelSource()
+		return errors.Join(frozenErr, s.applyBatch(sourceCtx, types.UpdaterOptions{Type: "container", ResourceIds: sourceIDs}, &result))
 	}()
 	// A shutdown hands the task back so the redelivery finishes the remaining frozen targets.
 	if applyErr != nil && ctx.Err() != nil {
@@ -2649,6 +2975,7 @@ func (s *UpdaterService) applyAutoUpdate(ctx context.Context, t flow.Task) (any,
 		}(),
 		SelfTriggered: progress.selfTriggered,
 		SelfID:        progress.selfID,
+		SourceIDs:     sourceIDs,
 		Unresolved:    unresolved,
 		Completed:     applyErr == nil,
 	}, nil
@@ -2681,7 +3008,9 @@ func (s *UpdaterService) finalizeAutoUpdate(ctx context.Context, t flow.Task) (a
 	}
 	// Containers that could not be planned never reached apply, so they count as failed here.
 	run, _ := jobcontext.Run(ctx)
-	unplanned := s.recovery.Unplanned(run)
+	unplanned := slices.DeleteFunc(s.recovery.Unplanned(run), func(target types.TargetOutcome) bool {
+		return slices.Contains(applied.SourceIDs, target.ID)
+	})
 	result := &types.UpdaterResult{ //exhaustruct:enforce
 		Success:    applied.Result.Success,
 		Checked:    applied.Result.Checked,

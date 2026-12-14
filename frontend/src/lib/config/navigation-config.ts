@@ -29,6 +29,7 @@ import {
 	UpdateIcon,
 	VariableIcon,
 	ActivityIcon,
+	StatsIcon,
 	BackupIcon,
 	FileTextIcon,
 	DockerBrandIcon,
@@ -112,12 +113,6 @@ export const navigationItems: NavigationSections = {
 					url: resolve('/(app)/projects/templates'),
 					icon: TemplateIcon,
 					accessSurfaceId: 'route.projects.templates'
-				},
-				{
-					title: m.variables_title(),
-					url: resolve('/(app)/projects/variables'),
-					icon: VariableIcon,
-					accessSurfaceId: 'route.projects.variables'
 				}
 			]
 		},
@@ -133,6 +128,20 @@ export const navigationItems: NavigationSections = {
 					url: resolve('/(app)/gitops/repositories'),
 					icon: GitBranchIcon,
 					accessSurfaceId: 'route.gitops.repositories'
+				}
+			]
+		},
+		{
+			title: m.variables_and_secrets(),
+			url: resolve('/(app)/variables'),
+			icon: VariableIcon,
+			accessSurfaceId: 'route.variables',
+			items: [
+				{
+					title: m.providers(),
+					url: resolve('/(app)/variables/providers'),
+					icon: ApiKeyIcon,
+					accessSurfaceId: 'route.variables.providers'
 				}
 			]
 		}
@@ -266,6 +275,12 @@ export const navigationItems: NavigationSections = {
 					url: resolve('/(app)/settings/activity'),
 					icon: ActivityIcon,
 					accessSurfaceId: 'settings.category.activity'
+				},
+				{
+					title: m.containers_nav_metrics(),
+					url: resolve('/(app)/settings/metrics'),
+					icon: StatsIcon,
+					accessSurfaceId: 'settings.category.metrics'
 				},
 				{
 					title: m.builds(),

@@ -10,7 +10,12 @@
 	import BackupStatusCell from '#lib/components/arcane-table/cells/backup-status-cell.svelte';
 	import BackupTriggerCell from '#lib/components/arcane-table/cells/backup-trigger-cell.svelte';
 	import CreatedAtCell from '#lib/components/arcane-table/cells/created-at-cell.svelte';
-	import { UniversalMobileCard, type ColumnSpec, type MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
+	import {
+		UniversalMobileCard,
+		type BulkAction,
+		type ColumnSpec,
+		type MobileFieldVisibility
+	} from '#lib/components/arcane-table/index.js';
 	import BackupPolicyCard from '#lib/components/backup-policy-card.svelte';
 	import BackupPolicyDialog from '#lib/components/backup-policy-dialog.svelte';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
@@ -45,7 +50,6 @@
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { activityService } from '#lib/services/activity-service.js';
 	import { projectService } from '#lib/services/project-service.js';
-	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import type { S3Destination, SystemBackupDestination } from '#lib/types/backup.js';
 	import type { Paginated } from '#lib/types/base.js';
 	import type {
@@ -69,6 +73,7 @@
 		restorableVolumes,
 		s3DestinationOptions
 	} from '#lib/utils/backups.js';
+	import { bulkConfirmAndRun } from '#lib/utils/bulk-actions.js';
 	import { bytes, formatDateTimeShort } from '#lib/utils/formatting.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -130,7 +135,8 @@
 	const policies = $derived<ProjectBackupPolicy[]>(policiesQuery.data?.policies ?? []);
 	// Saving sends the whole list, so schedules are only edited once the current list has loaded.
 	const policiesLoaded = $derived(policiesQuery.isSuccess);
-	const backupSelectable = (volume: ProjectVolume) => volume.included;
+	const backupSelectable = (volume: ProjectVolume) => volume.included || volume.kind === 'bind';
+	const restoreDefault = (volume: ProjectVolume) => volume.kind !== 'bind';
 	const backupVolumeNotes = {
 		backupStore: m.backup_store_not_backed_up(),
 		missing: m.not_created_yet_nothing_to_back_up(),
@@ -142,7 +148,9 @@
 	);
 	const needsS3Destination = $derived(destination !== 'local');
 	const restoreVolumes = $derived(restorableVolumes(restoreItem?.volumes ?? []));
-	const selectedRestoreVolumes = $derived(restoreVolumes.filter((volume) => restoreOverrides[volume.key] ?? true));
+	const selectedRestoreVolumes = $derived(
+		restoreVolumes.filter((volume) => restoreOverrides[volume.key] ?? restoreDefault(volume))
+	);
 
 	const queryClient = useQueryClient();
 	const backupsQuery = createQuery(() => ({
@@ -287,6 +295,42 @@
 			}
 		});
 	}
+
+	let selectedIds = $state<string[]>([]);
+	let deletingSelected = $state(false);
+
+	function handleDeleteSelected(ids: string[]) {
+		bulkConfirmAndRun({
+			ids,
+			title: m.remove_selected_backups_title({ count: ids.length }),
+			message: m.remove_selected_backups_message(),
+			confirmLabel: m.common_remove(),
+			destructive: true,
+			run: (id) => projectService.deleteBackup(projectId, id, environmentId),
+			messages: {
+				success: (count) => m.common_bulk_remove_success({ count, resource: m.backups() }),
+				partial: (success, total, failed) => m.common_bulk_remove_partial({ success, total, failed, resource: m.backups() }),
+				failure: () => m.common_bulk_remove_failed({ count: ids.length, resource: m.backups() })
+			},
+			// Deletes hold the project's backup lease, so concurrent ones would reject each other.
+			sequential: true,
+			setLoading: (loading) => (deletingSelected = loading),
+			onComplete: invalidateBackups,
+			clearSelection: () => (selectedIds = [])
+		});
+	}
+
+	const bulkActions = $derived.by<BulkAction[]>(() => [
+		{
+			id: 'remove',
+			label: m.common_remove_selected_count({ count: selectedIds.length }),
+			action: 'remove',
+			onclick: handleDeleteSelected,
+			loading: deletingSelected,
+			disabled: deletingSelected || selectedIds.length === 0,
+			icon: TrashIcon
+		}
+	]);
 
 	function resetRestore(backup: ProjectBackup) {
 		restoreItem = backup;
@@ -506,34 +550,6 @@
 {/snippet}
 
 <div class="min-w-0 space-y-4" data-testid="project-backups-panel">
-	{#each restoreActivity.activeIds as activityId (activityId)}
-		<Alert.Root>
-			<Alert.Description>
-				{m.restore_in_progress()}
-				{#if canReadActivities}
-					<ArcaneButton
-						action="inspect"
-						customLabel={m.activity_view_activity()}
-						onclick={() => activityStore.openCenter(activityId, undefined, environmentId)}
-					/>
-				{/if}
-			</Alert.Description>
-		</Alert.Root>
-	{/each}
-	{#each backupActivity.activeIds as activityId (activityId)}
-		<Alert.Root>
-			<Alert.Description>
-				{m.backups_running()}
-				{#if canReadActivities}
-					<ArcaneButton
-						action="inspect"
-						customLabel={m.activity_view_activity()}
-						onclick={() => activityStore.openCenter(activityId, undefined, environmentId)}
-					/>
-				{/if}
-			</Alert.Description>
-		</Alert.Root>
-	{/each}
 	<div class="flex flex-col gap-3 sm:flex-row sm:items-start">
 		<Alert.Root size="sm" class="min-w-0 flex-1">
 			<InfoIcon class="size-4" />
@@ -587,7 +603,9 @@
 		items={backups}
 		bind:requestOptions
 		bind:mobileFieldVisibility
-		selectionDisabled={true}
+		bind:selectedIds
+		selectionDisabled={!canBackup}
+		{bulkActions}
 		withoutSearch={true}
 		{columns}
 		{mobileFields}
@@ -782,6 +800,7 @@
 				volumes={restoreVolumes}
 				bind:overrides={restoreOverrides}
 				selectable={() => true}
+				checkedByDefault={restoreDefault}
 				idPrefix="project-restore-volume"
 				disabled={restoring}
 			/>

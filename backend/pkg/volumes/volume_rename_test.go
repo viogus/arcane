@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyVolume "github.com/moby/moby/api/types/volume"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func newTestDockerClient(t *testing.T, server *httptest.Server) *mobyClient.Client {
@@ -75,5 +75,7 @@ func TestPlanRenamePreservesStandaloneVolumeConfiguration(t *testing.T) {
 	require.Equal(t, "renamed-data", entry.CreateOptions.Name)
 	require.Equal(t, "local", entry.CreateOptions.Driver)
 	require.Equal(t, map[string]string{"type": "none", "device": "/srv/data"}, entry.CreateOptions.DriverOpts)
-	require.Equal(t, map[string]string{"owner": "arcane"}, entry.CreateOptions.Labels)
+	require.Equal(t, "arcane", entry.CreateOptions.Labels["owner"])
+	require.NotEmpty(t, entry.Owner)
+	require.Equal(t, entry.Owner, entry.CreateOptions.Labels[projectVolumeRenameOwnerLabel])
 }

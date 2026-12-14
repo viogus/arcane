@@ -2,21 +2,22 @@ package project
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	mobyContainer "github.com/moby/moby/api/types/container"
 
-	"getarcane.dev/arcane/v3/internal/activity"
-	"getarcane.dev/arcane/v3/internal/backup"
-	"getarcane.dev/arcane/v3/internal/environment"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
+	backupInternal "getarcane.dev/arcane/v3/internal/backup"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	projectbackup "getarcane.dev/arcane/v3/internal/project/children/backup"
 	"getarcane.dev/arcane/v3/internal/project/children/bundle"
 	"getarcane.dev/arcane/v3/internal/project/children/listing"
 	"getarcane.dev/arcane/v3/internal/project/children/transfer"
-	"getarcane.dev/arcane/v3/internal/s3"
+	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	"getarcane.dev/arcane/v3/pkg/authz"
@@ -27,30 +28,32 @@ import (
 
 type (
 	Module struct {
-		service  *ProjectService
-		activity *activity.ActivityService
-		transfer *transfer.Service
-		backups  *projectbackup.Service
-		bundles  *bundle.Service
+		service              *ProjectService
+		activity             *activityInternal.ActivityService
+		transfer             *transfer.Service
+		backups              *projectbackup.Service
+		bundles              *bundle.Service
+		prepareVolumeRemoval func(ctx context.Context, names []string) (func(), error)
 	}
 
 	ModuleParams struct {
-		Service  *ProjectService
-		Activity *activity.ActivityService
-		Transfer TransferDependencies
-		Backups  BackupDependencies
+		Service          *ProjectService
+		Activity         *activityInternal.ActivityService
+		Transfer         TransferDependencies
+		Backups          BackupDependencies
+		StopVolumeHelper func(ctx context.Context, volumeName string) error
 	}
 
 	BackupDependencies struct {
 		Ctx            context.Context
 		Scheduler      types.DynamicScheduler
 		Admission      *runs.Admission
-		Environments   *environment.EnvironmentService
-		Engine         *backup.Engine
-		Repository     *backup.VolumeRepository
-		Policies       *backup.Policies
-		Containers     *backup.Containers
-		S3Destinations *s3.S3DestinationService
+		Environments   *environmentInternal.EnvironmentService
+		Engine         *backupInternal.Engine
+		Repository     *backupInternal.VolumeRepository
+		Policies       *backupInternal.Policies
+		Containers     *backupInternal.Containers
+		S3Destinations *s3Internal.S3DestinationService
 		LockVolumes    func(ctx context.Context, names []string) (func(), error)
 	}
 )
@@ -81,7 +84,8 @@ func New(p ModuleParams) *Module {
 			if err != nil {
 				return false, err
 			}
-			return p.Service.runsArcane(ctx, proj), nil
+			containers, listErr := p.Service.projectContainers(ctx, projectRecord(*proj))
+			return runsArcane(containers), listErr
 		},
 		ProjectContainers: func(ctx context.Context, projectID string) ([]mobyContainer.Summary, error) {
 			proj, err := p.Service.GetProjectFromDatabaseByID(ctx, projectID)
@@ -192,6 +196,18 @@ func New(p ModuleParams) *Module {
 			Backups:    p.Transfer.Backups,
 		}),
 		backups: backups,
+		prepareVolumeRemoval: func(ctx context.Context, names []string) (func(), error) {
+			unlock, err := p.Backups.LockVolumes(ctx, names)
+			if err != nil {
+				return nil, err
+			}
+			for _, name := range names {
+				if stopErr := p.StopVolumeHelper(ctx, name); stopErr != nil {
+					slog.WarnContext(ctx, "could not stop volume browse helper before removing project volumes", "volume", name, "error", stopErr.Error())
+				}
+			}
+			return unlock, nil
+		},
 	}
 }
 
@@ -233,10 +249,11 @@ func (m *Module) RegisterRoutes(api huma.API, appCtx handlerutil.ActivityAppCont
 		return
 	}
 	RegisterProjects(api, &ProjectHandler{
-		projectService:  m.service,
-		activityService: m.activity,
-		appCtx:          appCtx.Context(),
-		bundles:         m.bundles,
+		projectService:       m.service,
+		activityService:      m.activity,
+		appCtx:               appCtx.Context(),
+		bundles:              m.bundles,
+		prepareVolumeRemoval: m.prepareVolumeRemoval,
 	})
 	transfer.RegisterRoutes(api, transfer.NewHandler(m.transfer))
 	projectbackup.RegisterRoutes(api, projectbackup.NewHandler(m.backups, appCtx.Context()))
@@ -437,16 +454,6 @@ func RegisterProjects(api huma.API, h *ProjectHandler) {
 	}, authz.PermProjectsExport, h.GetProjectExportOptions)
 
 	middleware.RegisterWithPermission(api, huma.Operation{
-		OperationID: "get-project-backup-options",
-		Method:      http.MethodGet,
-		Path:        "/agents/{id}/projects/{projectId}/backup-options",
-		Summary:     "Get project backup options",
-		Description: "List the project's volumes, which of them a backup includes by default, and whether the project is running",
-		Tags:        []string{"Projects"},
-		Security:    handlerutil.DefaultOperationSecurity(),
-	}, authz.PermProjectsBackup, h.GetProjectExportOptions)
-
-	middleware.RegisterWithPermission(api, huma.Operation{
 		OperationID: "export-project-archive",
 		Method:      http.MethodPost,
 		Path:        "/agents/{id}/projects/{projectId}/export",
@@ -477,6 +484,26 @@ func RegisterProjects(api huma.API, h *ProjectHandler) {
 		Tags:        []string{"Projects"},
 		Security:    handlerutil.DefaultOperationSecurity(),
 	}, authz.PermProjectsRead, h.GetProjectCompose)
+
+	middleware.RegisterWithPermission(api, huma.Operation{
+		OperationID: "list-project-revisions",
+		Method:      http.MethodGet,
+		Path:        "/agents/{id}/projects/{projectId}/revisions",
+		Summary:     "List project revisions",
+		Description: "List revision metadata newest first, without file contents",
+		Tags:        []string{"Projects"},
+		Security:    handlerutil.DefaultOperationSecurity(),
+	}, authz.PermProjectsRead, h.ListProjectRevisions)
+
+	middleware.RegisterWithPermission(api, huma.Operation{
+		OperationID: "get-project-revision",
+		Method:      http.MethodGet,
+		Path:        "/agents/{id}/projects/{projectId}/revisions/{revisionId}",
+		Summary:     "Get a project revision",
+		Description: "Get a saved Compose snapshot for a project revision",
+		Tags:        []string{"Projects"},
+		Security:    handlerutil.DefaultOperationSecurity(),
+	}, authz.PermProjectsRead, h.GetProjectRevision)
 
 	middleware.RegisterWithPermission(api, huma.Operation{
 		OperationID: "get-project-runtime",

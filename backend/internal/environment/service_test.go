@@ -14,32 +14,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/labstack/echo/v5"
 	"github.com/libtnb/sqlite"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/sys/crypto"
 
-	"getarcane.dev/arcane/v3/internal/apikey"
+	apikeyInternal "getarcane.dev/arcane/v3/internal/apikey"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/internal/environment/children/enrollment"
-	"getarcane.dev/arcane/v3/internal/event"
-	"getarcane.dev/arcane/v3/internal/gitrepo"
-	"getarcane.dev/arcane/v3/internal/group"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	gitrepoInternal "getarcane.dev/arcane/v3/internal/gitrepo"
+	groupInternal "getarcane.dev/arcane/v3/internal/group"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/role"
-	"getarcane.dev/arcane/v3/internal/s3"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
+	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/entityjobs"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
-	"getarcane.dev/arcane/v3/internal/session"
-	"getarcane.dev/arcane/v3/internal/settings"
-	"getarcane.dev/arcane/v3/internal/user"
+	sessionInternal "getarcane.dev/arcane/v3/internal/session"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	userInternal "getarcane.dev/arcane/v3/internal/user"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	francistest "getarcane.dev/arcane/v3/pkg/francis/testing"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -48,7 +48,9 @@ import (
 )
 
 type (
-	environmentTestVariableSyncer struct{}
+	environmentTestVariableSyncer struct {
+		forgotten []string
+	}
 
 	environmentTestScheduler struct {
 		submitted []types.SchedulerRequest
@@ -136,16 +138,16 @@ func setupEnvironmentServiceTestDB(t *testing.T) *database.DB {
 		&Environment{},
 		&enrollment.Token{},
 		&registryInternal.ContainerRegistry{},
-		&s3.S3Destination{},
-		&settings.SettingVariable{},
-		&user.User{},
-		&apikey.ApiKey{},
-		&role.Role{},
-		&role.UserRoleAssignment{},
-		&group.GroupMember{},
-		&group.GroupRoleAssignment{},
-		&role.ApiKeyPermission{},
-		&event.Event{},
+		&s3Internal.S3Destination{},
+		&settingsInternal.SettingVariable{},
+		&userInternal.User{},
+		&apikeyInternal.ApiKey{},
+		&roleInternal.Role{},
+		&roleInternal.UserRoleAssignment{},
+		&groupInternal.GroupMember{},
+		&groupInternal.GroupRoleAssignment{},
+		&roleInternal.ApiKeyPermission{},
+		&eventInternal.Event{},
 		&testProjectRow{},
 		&testGitOpsSyncRow{},
 		&testFederatedCredentialRow{},
@@ -170,10 +172,10 @@ func setupEnvironmentServiceTestDB(t *testing.T) *database.DB {
 	return &database.DB{DB: db}
 }
 
-func createTestEnvironmentServiceUser(t *testing.T, ctx context.Context, userService *user.UserService, id string) *user.User {
+func createTestEnvironmentServiceUser(t *testing.T, ctx context.Context, userService *userInternal.UserService, id string) *userInternal.User {
 	t.Helper()
 
-	localUser := &user.User{
+	localUser := &userInternal.User{
 		ID:       id,
 		Username: "user-" + id,
 	}
@@ -297,7 +299,7 @@ func TestEnvironmentService_DeleteEnvironment_CascadesGitOpsSyncs(t *testing.T) 
 		Tunnels:         tunnels,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		InvalidateUser:  func(string) {},
 		Config:          &config.Config{},
@@ -325,7 +327,7 @@ func TestEnvironmentService_DeleteEnvironment_RemovesScopedCredentialsAndVariabl
 
 	createTestEnvironment(t, db, "env-delete-scoped", "http://scoped.example", nil)
 	createTestEnvironment(t, db, "env-keep", "http://keep.example", nil)
-	require.NoError(t, db.Create(&user.User{ID: "federated-user", Username: "federated-user"}).Error)
+	require.NoError(t, db.Create(&userInternal.User{ID: "federated-user", Username: "federated-user"}).Error)
 	require.NoError(t, db.Create(&testFederatedCredentialRow{
 		ID:             "credential-scoped",
 		Name:           "scoped",
@@ -348,7 +350,7 @@ func TestEnvironmentService_DeleteEnvironment_RemovesScopedCredentialsAndVariabl
 		Tunnels:         tunnels,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		InvalidateUser: func(userID string) {
 			invalidatedUserIDs = append(invalidatedUserIDs, userID)
@@ -362,7 +364,7 @@ func TestEnvironmentService_DeleteEnvironment_RemovesScopedCredentialsAndVariabl
 
 	var credentialCount, userCount int64
 	require.NoError(t, db.Model(&testFederatedCredentialRow{}).Count(&credentialCount).Error)
-	require.NoError(t, db.Model(&user.User{}).Where("id = ?", "federated-user").Count(&userCount).Error)
+	require.NoError(t, db.Model(&userInternal.User{}).Where("id = ?", "federated-user").Count(&userCount).Error)
 	require.Zero(t, credentialCount)
 	require.Zero(t, userCount)
 
@@ -385,7 +387,7 @@ func TestEnvironmentService_IsKnownAccessToken_TracksTokenWrites(t *testing.T) {
 		Tunnels:         tunnels,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
@@ -397,7 +399,7 @@ func TestEnvironmentService_IsKnownAccessToken_TracksTokenWrites(t *testing.T) {
 	require.True(t, svc.IsKnownAccessToken("seeded-token"))
 	require.False(t, svc.IsKnownAccessToken(strings.Repeat("x", maxAccessTokenLength+1)))
 
-	require.NoError(t, svc.linkEnvironmentApiKey(ctx, "env-known", "key-rotated", "rotated-token", "", "", "env-known"))
+	require.NoError(t, svc.linkEnvironmentApiKey(ctx, "env-known", "key-rotated", "rotated-token", "env-known", AgentKeyParams{}))
 	require.True(t, svc.IsKnownAccessToken("seeded-token"))
 	require.True(t, svc.IsKnownAccessToken("rotated-token"))
 
@@ -466,7 +468,7 @@ func createTestECRRegistry(t *testing.T, db *database.DB, id string) {
 	require.NoError(t, db.WithContext(t.Context()).Create(localRegistry).Error)
 }
 
-func createTestGitRepository(t *testing.T, db *database.DB, repository gitrepo.GitRepository) {
+func createTestGitRepository(t *testing.T, db *database.DB, repository gitrepoInternal.GitRepository) {
 	t.Helper()
 	require.NoError(t, db.Create(&repository).Error)
 }
@@ -487,7 +489,7 @@ func TestEnvironmentService_SyncRegistriesToRemoteEnvironments_SyncsEligibleRemo
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -572,7 +574,7 @@ func TestEnvironmentService_SyncRegistriesToEnvironment_IncludesECRFields(t *tes
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -638,7 +640,7 @@ func TestEnvironmentService_SyncS3DestinationsToEnvironment(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -646,7 +648,7 @@ func TestEnvironmentService_SyncS3DestinationsToEnvironment(t *testing.T) {
 
 	encryptedSecret, err := crypto.Encrypt("s3-secret")
 	require.NoError(t, err)
-	require.NoError(t, db.WithContext(ctx).Create(&s3.S3Destination{
+	require.NoError(t, db.WithContext(ctx).Create(&s3Internal.S3Destination{
 		ID:              "s3-1",
 		Name:            "Offsite",
 		Endpoint:        "https://s3.example.com",
@@ -703,19 +705,19 @@ func TestEnvironmentService_SyncRepositoriesToEnvironment_UsesAgentHeaders(t *te
 	tunnels := agent.NewTunnelRegistry()
 	ctx := t.Context()
 	db := setupEnvironmentServiceTestDB(t)
-	require.NoError(t, db.AutoMigrate(&gitrepo.GitRepository{}))
+	require.NoError(t, db.AutoMigrate(&gitrepoInternal.GitRepository{}))
 	svc := NewEnvironmentService(EnvironmentServiceParams{
 		Tunnels:         tunnels,
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
 	})
 
-	createTestGitRepository(t, db, gitrepo.GitRepository{
+	createTestGitRepository(t, db, gitrepoInternal.GitRepository{
 		ID: "repo-1", CreatedAt: time.Now(),
 		Name:        "repo-1",
 		URL:         "https://github.com/getarcaneapp/arcane.git",
@@ -774,7 +776,7 @@ func TestEnvironmentService_SyncRegistriesToRemoteEnvironments_SkipsRemoteWithou
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -806,7 +808,7 @@ func TestEnvironmentService_SyncRegistriesToRemoteEnvironments_ReportsFailuresBu
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -842,7 +844,7 @@ func TestEnvironmentService_ReconcileAgentStatusesOnStartup(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -881,7 +883,7 @@ func TestEnvironmentService_ReconcileAgentStatusesOnStartup_SeedsLeases(t *testi
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -915,21 +917,28 @@ func TestEnvironmentService_UpdateEnvironmentConnectionState(t *testing.T) {
 	tunnels := agent.NewTunnelRegistry()
 	ctx := t.Context()
 	db := setupEnvironmentServiceTestDB(t)
+	syncer := &environmentTestVariableSyncer{}
+	jobs := &environmentTestScheduler{}
 	svc := NewEnvironmentService(EnvironmentServiceParams{
 		Tunnels:         tunnels,
-		VariableSyncer:  &environmentTestVariableSyncer{},
+		VariableSyncer:  syncer,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
-		Scheduler:       &environmentTestScheduler{},
+		Scheduler:       jobs,
 	})
 
 	createTestEnvironmentWithState(t, db, "agent-runtime", "agent://runtime", string(EnvironmentStatusOffline), nil)
 
-	err := svc.UpdateEnvironmentConnectionState(ctx, "agent-runtime", EnvironmentStatusOnline)
-	require.NoError(t, err)
+	// A reconnect need not have an intervening offline callback.
+	for range 2 {
+		require.NoError(t, svc.UpdateEnvironmentConnectionState(ctx, "agent-runtime", EnvironmentStatusOnline))
+	}
+	require.Equal(t, []string{"agent-runtime", "agent-runtime"}, syncer.forgotten)
+	require.Len(t, jobs.submitted, 2)
+	require.Equal(t, svc.jobs.JobName("agent-runtime"), jobs.submitted[1].JobID)
 
 	var env Environment
 	require.NoError(t, db.WithContext(ctx).Where("id = ?", "agent-runtime").First(&env).Error)
@@ -938,7 +947,7 @@ func TestEnvironmentService_UpdateEnvironmentConnectionState(t *testing.T) {
 
 	lastSeen := env.LastSeen
 
-	err = svc.UpdateEnvironmentConnectionState(ctx, "agent-runtime", EnvironmentStatusOffline)
+	err := svc.UpdateEnvironmentConnectionState(ctx, "agent-runtime", EnvironmentStatusOffline)
 	require.NoError(t, err)
 
 	require.NoError(t, db.WithContext(ctx).Where("id = ?", "agent-runtime").First(&env).Error)
@@ -956,7 +965,7 @@ func TestEnvironmentService_UpdateEnvironmentStatus_DoesNotDemotePendingEnvOnFai
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -982,7 +991,7 @@ func TestEnvironmentService_UpdateEnvironmentStatus_LeavesPendingAgentEnvAlone(t
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1009,7 +1018,7 @@ func TestEnvironmentService_ResolveAgentEnvironmentByToken_CachesAndInvalidatesO
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1047,7 +1056,7 @@ func TestEnvironmentService_ResolveAgentEnvironmentByToken_CachesAndInvalidatesO
 	_, err = svc.ResolveAgentEnvironmentByToken(ctx, newToken)
 	require.Error(t, err)
 
-	require.NoError(t, svc.linkEnvironmentApiKey(ctx, "agent-auth", "key-rotated", "agent-token-rotated", "", "", "agent-auth"))
+	require.NoError(t, svc.linkEnvironmentApiKey(ctx, "agent-auth", "key-rotated", "agent-token-rotated", "agent-auth", AgentKeyParams{}))
 	_, err = svc.ResolveAgentEnvironmentByToken(ctx, "agent-token-rotated")
 	require.Error(t, err)
 
@@ -1077,7 +1086,7 @@ func TestEnvironmentService_UpdateEnvironment_ClearingAccessTokenInvalidatesCach
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1114,7 +1123,7 @@ func TestEnvironmentService_getCachedEnvironmentIDForToken_ExpiresAndCleansRever
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1151,7 +1160,7 @@ func TestEnvironmentService_ResolveEnvironmentByAccessToken(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1180,7 +1189,7 @@ func TestEnvironmentService_ResolveEventEnvironmentByAccessToken(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1212,7 +1221,7 @@ func TestEnvironmentService_GenerateDeploymentSnippets_TransportDefaults(t *test
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1238,19 +1247,19 @@ func TestEnvironmentService_EnsureSwarmNodeAgentEnvironment_CreatesVisibleEnviro
 	tunnels := agent.NewTunnelRegistry()
 	ctx := t.Context()
 	db := setupEnvironmentServiceTestDB(t)
-	roleService := role.NewRoleService(db)
-	userService := user.NewUserService(user.UserServiceParams{
+	roleService := roleInternal.NewRoleService(db)
+	userService := userInternal.NewUserService(userInternal.UserServiceParams{
 		DB:                   db,
 		RoleService:          roleService,
-		RevokeSessionsExcept: session.RevokeAllUserSessionsExceptInDB,
+		RevokeSessionsExcept: sessionInternal.RevokeAllUserSessionsExceptInDB,
 	})
-	apiKeyService := apikey.NewApiKeyService(db, userService, roleService)
+	apiKeyService := apikeyInternal.NewApiKeyService(db, userService, roleService)
 	svc := NewEnvironmentService(EnvironmentServiceParams{
 		Tunnels:         tunnels,
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		APIKeyService:   apiKeyService,
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
@@ -1289,7 +1298,7 @@ func TestEnvironmentService_EnsureSwarmNodeAgentEnvironment_CreatesVisibleEnviro
 	require.Len(t, childEnvironments, 1)
 
 	var apiKeyCount int64
-	require.NoError(t, db.WithContext(ctx).Model(&apikey.ApiKey{}).Where("environment_id = ?", createdEnv.ID).Count(&apiKeyCount).Error)
+	require.NoError(t, db.WithContext(ctx).Model(&apikeyInternal.ApiKey{}).Where("environment_id = ?", createdEnv.ID).Count(&apiKeyCount).Error)
 	require.Zero(t, apiKeyCount)
 }
 
@@ -1302,7 +1311,7 @@ func TestEnvironmentService_EnsureSwarmNodeAgentEnvironment_ReusesLegacyHiddenRe
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1343,19 +1352,19 @@ func TestEnvironmentService_RegenerateEnvironmentApiKey_TokenResolvesEndToEnd(t 
 	tunnels := agent.NewTunnelRegistry()
 	ctx := t.Context()
 	db := setupEnvironmentServiceTestDB(t)
-	roleService := role.NewRoleService(db)
-	userService := user.NewUserService(user.UserServiceParams{
+	roleService := roleInternal.NewRoleService(db)
+	userService := userInternal.NewUserService(userInternal.UserServiceParams{
 		DB:                   db,
 		RoleService:          roleService,
-		RevokeSessionsExcept: session.RevokeAllUserSessionsExceptInDB,
+		RevokeSessionsExcept: sessionInternal.RevokeAllUserSessionsExceptInDB,
 	})
-	apiKeyService := apikey.NewApiKeyService(db, userService, roleService)
+	apiKeyService := apikeyInternal.NewApiKeyService(db, userService, roleService)
 	svc := NewEnvironmentService(EnvironmentServiceParams{
 		Tunnels:         tunnels,
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		APIKeyService:   apiKeyService,
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
@@ -1371,7 +1380,7 @@ func TestEnvironmentService_RegenerateEnvironmentApiKey_TokenResolvesEndToEnd(t 
 		Username:            localUser.Username,
 	})
 	require.NoError(t, err)
-	createdToken, err := svc.RegenerateEnvironmentApiKey(ctx, env, localUser.ID, localUser.Username)
+	createdToken, err := svc.RegenerateEnvironmentApiKey(ctx, env, AgentKeyParams{UserID: localUser.ID, Username: localUser.Username})
 	require.NoError(t, err)
 	require.NotEmpty(t, createdToken)
 
@@ -1385,7 +1394,7 @@ func TestEnvironmentService_RegenerateEnvironmentApiKey_TokenResolvesEndToEnd(t 
 
 	linked, err := svc.GetEnvironmentByID(ctx, env.ID)
 	require.NoError(t, err)
-	rotatedToken, err := svc.RegenerateEnvironmentApiKey(ctx, linked, localUser.ID, localUser.Username)
+	rotatedToken, err := svc.RegenerateEnvironmentApiKey(ctx, linked, AgentKeyParams{UserID: localUser.ID, Username: localUser.Username})
 	require.NoError(t, err)
 	require.NotEqual(t, createdToken, rotatedToken)
 
@@ -1398,7 +1407,7 @@ func TestEnvironmentService_RegenerateEnvironmentApiKey_TokenResolvesEndToEnd(t 
 	require.Contains(t, err.Error(), "invalid agent token")
 
 	var apiKeyCount int64
-	require.NoError(t, db.WithContext(ctx).Model(&apikey.ApiKey{}).Where("environment_id = ?", env.ID).Count(&apiKeyCount).Error)
+	require.NoError(t, db.WithContext(ctx).Model(&apikeyInternal.ApiKey{}).Where("environment_id = ?", env.ID).Count(&apiKeyCount).Error)
 	require.Equal(t, int64(1), apiKeyCount)
 }
 
@@ -1413,7 +1422,7 @@ func TestEnvironmentService_BindSwarmNodeEnvironment_PreservesVisibleEnvironment
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1444,7 +1453,7 @@ func TestEnvironmentService_BindSwarmNodeEnvironment_RequiresExplicitRebind(t *t
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1470,8 +1479,8 @@ func TestEnvironmentService_ListMethods_ExcludeHiddenEnvironments(t *testing.T) 
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
-		Lister:          NewLister(db, tunnels, &config.Config{LocalDockerEnabled: true}),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
+		Lister:          NewLister(ListerParams{DB: db, Tunnels: tunnels, Config: &config.Config{LocalDockerEnabled: true}}),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1518,7 +1527,7 @@ func TestEnvironmentService_GenerateAgentDeploymentSnippets_WithAutoGeneratedMTL
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1563,7 +1572,7 @@ func TestEnvironmentService_GenerateAgentDeploymentSnippets_ReturnsBasicSnippets
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1598,7 +1607,7 @@ func TestEnvironmentServiceTestConnectionProbesThroughTunnel(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1631,8 +1640,8 @@ func setupSyncDB(t *testing.T) *database.DB {
 		db.AutoMigrate(
 			&Environment{},
 			&registryInternal.ContainerRegistry{},
-			&gitrepo.GitRepository{},
-			&s3.S3Destination{},
+			&gitrepoInternal.GitRepository{},
+			&s3Internal.S3Destination{},
 		),
 	)
 	sqlDB, err := db.DB()
@@ -1662,7 +1671,7 @@ func TestSyncCredentialDecryptionAbortsSnapshot(t *testing.T) {
 				VariableSyncer:  &environmentTestVariableSyncer{},
 				DB:              db,
 				RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-				EventService:    event.NewEventService(db, &config.Config{}, nil),
+				EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 				Config:          &config.Config{},
 				Ctx:             t.Context(),
 				Scheduler:       &environmentTestScheduler{},
@@ -1679,7 +1688,7 @@ func TestSyncCredentialDecryptionAbortsSnapshot(t *testing.T) {
 				}).Error)
 				syncResource = service.SyncRegistriesToEnvironment
 			case "repository token", "repository SSH key":
-				require.NoError(t, db.Create(&gitrepo.GitRepository{
+				require.NoError(t, db.Create(&gitrepoInternal.GitRepository{
 					ID:     "bad-credential",
 					Name:   "Repository",
 					URL:    "https://example.com/repo.git",
@@ -1688,7 +1697,7 @@ func TestSyncCredentialDecryptionAbortsSnapshot(t *testing.T) {
 				}).Error)
 				syncResource = service.SyncRepositoriesToEnvironment
 			case "S3 secret":
-				require.NoError(t, db.Create(&s3.S3Destination{
+				require.NoError(t, db.Create(&s3Internal.S3Destination{
 					ID:              "bad-credential",
 					Name:            "Backup",
 					SecretAccessKey: "invalid-ciphertext",
@@ -1707,7 +1716,7 @@ func TestSyncCredentialDecryptionAbortsSnapshot(t *testing.T) {
 func TestSyncRepositoriesPreservesEmptyCredentials(t *testing.T) {
 	tunnels := agent.NewTunnelRegistry()
 	db := setupSyncDB(t)
-	require.NoError(t, db.Create(&gitrepo.GitRepository{
+	require.NoError(t, db.Create(&gitrepoInternal.GitRepository{
 		ID:       "public-repo",
 		Name:     "Public",
 		URL:      "https://example.com/public.git",
@@ -1735,7 +1744,7 @@ func TestSyncRepositoriesPreservesEmptyCredentials(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -1776,7 +1785,7 @@ func TestSyncSkipsUnchangedPayloadUntilForgotten(t *testing.T) {
 		Tunnels:         tunnels,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
@@ -1915,7 +1924,8 @@ func TestListerApplyRuntimeState_MapsAgentHostAndTunnelStats(t *testing.T) {
 		tunnels.Unregister(envID)
 	})
 
-	env := NewLister(nil, tunnels, &config.Config{LocalDockerEnabled: true}).ApplyRuntimeState(types.Environment{ID: envID, Status: string(EnvironmentStatusOffline)})
+	lister := NewLister(ListerParams{DB: nil, Tunnels: tunnels, Config: &config.Config{LocalDockerEnabled: true}})
+	env := lister.ApplyRuntimeState(types.Environment{ID: envID, Status: string(EnvironmentStatusOffline)})
 
 	assert.Equal(t, &types.AgentHostInfo{
 		Hostname:      "edge-1",
@@ -1948,7 +1958,8 @@ func TestListerApplyRuntimeState_DisconnectedAgentKeepsTunnelHistory(t *testing.
 	require.NoError(t, tunnel.CloseWithReason("agent tunnel keepalive failed"))
 	require.True(t, tunnels.UnregisterCurrent(t.Context(), tunnel))
 
-	env := NewLister(nil, tunnels, &config.Config{LocalDockerEnabled: true}).ApplyRuntimeState(types.Environment{ID: envID, Status: string(EnvironmentStatusOnline)})
+	lister := NewLister(ListerParams{DB: nil, Tunnels: tunnels, Config: &config.Config{LocalDockerEnabled: true}})
+	env := lister.ApplyRuntimeState(types.Environment{ID: envID, Status: string(EnvironmentStatusOnline)})
 
 	assert.Nil(t, env.AgentHost)
 	require.NotNil(t, env.AgentTunnelStats)
@@ -1961,7 +1972,8 @@ func TestListerApplyRuntimeState_DisconnectedAgentKeepsTunnelHistory(t *testing.
 
 func TestListerApplyRuntimeState_OmitsTunnelStatsWithoutHistory(t *testing.T) {
 	tunnels := agent.NewTunnelRegistry()
-	env := NewLister(nil, tunnels, &config.Config{LocalDockerEnabled: true}).ApplyRuntimeState(types.Environment{ID: "env-runtime-never-connected", Status: string(EnvironmentStatusOffline)})
+	lister := NewLister(ListerParams{DB: nil, Tunnels: tunnels, Config: &config.Config{LocalDockerEnabled: true}})
+	env := lister.ApplyRuntimeState(types.Environment{ID: "env-runtime-never-connected", Status: string(EnvironmentStatusOffline)})
 
 	assert.Nil(t, env.AgentHost)
 	assert.Nil(t, env.AgentTunnelStats)
@@ -1975,7 +1987,7 @@ func TestEnvironmentService_RestartTunnel(t *testing.T) {
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		Config:          &config.Config{},
 		Ctx:             t.Context(),
 		Scheduler:       &environmentTestScheduler{},
@@ -2048,7 +2060,7 @@ func TestEnvironmentService_CreateEnrollmentToken(t *testing.T) {
 		Tunnels:      tunnels,
 		DB:           db,
 		Config:       &config.Config{AppUrl: "https://manager.example.com/"},
-		EventService: event.NewEventService(db, &config.Config{}, nil),
+		EventService: eventInternal.NewEventService(db, &config.Config{}, nil),
 	})
 	actor := types.Actor{
 		ID:       "user-1",
@@ -2067,12 +2079,22 @@ func TestEnvironmentService_CreateEnrollmentToken(t *testing.T) {
 	assert.Equal(t, 3, kit.FromPtr(plain.MaxUses))
 	assert.Equal(t, "https://manager.example.com", types.EnrollmentTokenManagerURL(plain.Token))
 
-	unlimited, err := svc.CreateEnrollmentToken(t.Context(), CreateEnrollmentTokenParams{
+	dedicatedSvc := NewEnvironmentService(EnvironmentServiceParams{
+		Tunnels: tunnels,
+		DB:      db,
+		Config: &config.Config{
+			AppUrl:   "https://manager.example.com/",
+			AgentURL: "https://agents.example.com:3553/",
+		},
+		EventService: eventInternal.NewEventService(db, &config.Config{}, nil),
+	})
+	unlimited, err := dedicatedSvc.CreateEnrollmentToken(t.Context(), CreateEnrollmentTokenParams{
 		Request: types.CreateEnrollmentTokenRequest{Name: "Secure"},
 		Actor:   actor,
 	})
 	require.NoError(t, err)
 	assert.Nil(t, unlimited.MaxUses)
+	assert.Equal(t, "https://agents.example.com:3553", types.EnrollmentTokenManagerURL(unlimited.Token))
 
 	revealed, err := svc.RevealEnrollmentToken(t.Context(), RevealEnrollmentTokenParams{
 		ID:    plain.ID,
@@ -2098,15 +2120,15 @@ func TestEnvironmentService_CreateEnrollmentToken(t *testing.T) {
 	assert.Equal(t, plain.ID, tokens[0].ID)
 	require.ErrorIs(t, svc.DeleteEnrollmentToken(t.Context(), unlimited.ID, actor), common.ErrNotFound)
 
-	var events []event.Event
+	var events []eventInternal.Event
 	require.NoError(t, db.WithContext(t.Context()).Where("resource_type = ?", "enrollment_token").Order("created_at ASC").Find(&events).Error)
 	require.Len(t, events, 4)
-	assert.Equal(t, []event.EventType{
-		event.EventTypeEnrollmentTokenCreate,
-		event.EventTypeEnrollmentTokenCreate,
-		event.EventTypeEnrollmentTokenReveal,
-		event.EventTypeEnrollmentTokenDelete,
-	}, []event.EventType{
+	assert.Equal(t, []eventInternal.EventType{
+		eventInternal.EventTypeEnrollmentTokenCreate,
+		eventInternal.EventTypeEnrollmentTokenCreate,
+		eventInternal.EventTypeEnrollmentTokenReveal,
+		eventInternal.EventTypeEnrollmentTokenDelete,
+	}, []eventInternal.EventType{
 		events[0].Type,
 		events[1].Type,
 		events[2].Type,
@@ -2126,7 +2148,7 @@ func TestEnvironmentService_DeleteEnvironment_RemovesBoundEnrollmentTokens(t *te
 		Tunnels:         tunnels,
 		DB:              db,
 		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
-		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
 		VariableSyncer:  &environmentTestVariableSyncer{},
 		InvalidateUser:  func(string) {},
 		Config:          &config.Config{},
@@ -2156,4 +2178,6 @@ func (*environmentTestVariableSyncer) SyncEnvironment(context.Context, string) e
 	return nil
 }
 
-func (*environmentTestVariableSyncer) ForgetSyncState(string) {}
+func (s *environmentTestVariableSyncer) ForgetSyncState(id string) {
+	s.forgotten = append(s.forgotten, id)
+}

@@ -28,6 +28,16 @@ export type Settings = {
 	upgradeMaxParallelAgents: number;
 	activityHistoryMaxEntries: number;
 	maxConcurrentActivities: number;
+	metricsEnabled: boolean;
+	metricsSampleInterval: number;
+	metricsRetentionDays: number;
+	metricsAlertsEnabled: boolean;
+	metricsAlertCpuPercent: number;
+	metricsAlertMemoryPercent: number;
+	metricsAlertDiskPercent: number;
+	metricsAlertCpuTemperature: number;
+	metricsAlertDurationMinutes: number;
+	composeHistoryLimit: number;
 	defaultDeployPullPolicy: 'missing' | 'always' | 'never';
 	scheduledPruneEnabled?: boolean;
 	scheduledPruneInterval?: number;
@@ -108,6 +118,11 @@ export type Settings = {
 	imagePatchTimeoutSec: number;
 	imagePatchAllPlatforms: boolean;
 	imageAutoPatchEnabled: boolean;
+	imageAutoPatchRefresh: boolean;
+	imageAutoPatchDeploy: boolean;
+	imageAutoPatchApproval: boolean;
+	imageAutoPatchProjects: string;
+	imageAutoPatchSources: string;
 	imageAutoPatchInterval: string;
 	vulnerabilityUpdateGateEnabled?: boolean;
 	vulnerabilityUpdateGateMaxCritical?: number;

@@ -20,12 +20,6 @@ import { isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker
 import type { EnvironmentRow } from '#lib/utils/environments.js';
 import { bytes, formatDateTime, formatRelativeTime, parseInstant } from '#lib/utils/formatting.js';
 
-function metadataText(value: unknown): string {
-	if (typeof value === 'string') return value;
-	if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-	return '';
-}
-
 export function shouldLoadEnvironment(environment: Environment): boolean {
 	return environment.enabled && isEnvironmentOnline(environment);
 }
@@ -114,6 +108,30 @@ export function formatPercent(value: number | null | undefined): string {
 
 export function getCpuMetric(stats: SystemStats | null): number | null {
 	return stats?.cpuUsage ?? null;
+}
+
+export function getTemperatureMetric(stats: SystemStats | null): number | null {
+	return stats?.cpuTemperature ?? stats?.diskTemperature ?? stats?.memoryTemperature ?? null;
+}
+
+export function getTemperatureLabel(stats: SystemStats | null): string {
+	if (!stats) return m.cpu_temperature();
+	if (stats.cpuTemperature !== undefined) return m.cpu_temperature();
+	if (stats.diskTemperature !== undefined) return m.disk_temperature();
+	if (stats.memoryTemperature !== undefined) return m.memory_temperature();
+	return m.cpu_temperature();
+}
+
+export function getTemperatureDetails(stats: SystemStats | null): string | undefined {
+	if (!stats) return undefined;
+	const lines: string[] = [];
+	if (stats.cpuTemperature !== undefined)
+		lines.push(`${m.cpu_temperature()}: ${m.temperature_celsius({ value: stats.cpuTemperature.toFixed(1) })}`);
+	if (stats.memoryTemperature !== undefined)
+		lines.push(`${m.memory_temperature()}: ${m.temperature_celsius({ value: stats.memoryTemperature.toFixed(1) })}`);
+	if (stats.diskTemperature !== undefined)
+		lines.push(`${m.disk_temperature()}: ${m.temperature_celsius({ value: stats.diskTemperature.toFixed(1) })}`);
+	return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
 export function getMemoryMetric(stats: SystemStats | null): number | null {
@@ -329,39 +347,53 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 	];
 }
 
+function eventMetadataText(value: unknown, fallback = ''): string {
+	if (typeof value === 'string' || typeof value === 'number') return String(value);
+	return fallback;
+}
+
 function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant): AttentionItem[] {
 	const cutoff = now.subtract({ hours: CONTAINER_EVENT_WINDOW_HOURS });
 	const latest = new Map<string, EnvironmentEvent>();
 	const failures = new Map<string, number>();
 	const started = new Map<string, number>();
+	const deleted = new Map<string, number>();
 	for (const entry of events) {
 		const { event } = entry;
 		const at = parseInstant(event.timestamp);
 		if (!at || Temporal.Instant.compare(at, cutoff) < 0 || !event.resourceId) continue;
 		const key = `${entry.environmentId}:${event.resourceId}`;
-		if (event.type === 'container.start' || event.type === 'container.restart') {
-			started.set(key, Math.max(started.get(key) ?? 0, at.epochMilliseconds));
+		const atMs = at.epochMilliseconds;
+		if (event.type === 'container.delete') {
+			deleted.set(key, Math.max(deleted.get(key) ?? 0, atMs));
 			continue;
 		}
-		const failedExit = event.type === 'container.die' && metadataText(event.metadata?.['exitCode'] ?? '0') !== '0';
+		if (event.type === 'container.start' || event.type === 'container.restart') {
+			started.set(key, Math.max(started.get(key) ?? 0, atMs));
+			continue;
+		}
+		const failedExit = event.type === 'container.die' && eventMetadataText(event.metadata?.['exitCode'], '0') !== '0';
 		if (failedExit) failures.set(key, (failures.get(key) ?? 0) + 1);
 		if (!failedExit && event.type !== 'container.oom') continue;
 		const existing = latest.get(key);
-		if (!existing || (parseInstant(existing.event.timestamp)?.epochMilliseconds ?? 0) < at.epochMilliseconds) {
+		if (!existing || (parseInstant(existing.event.timestamp)?.epochMilliseconds ?? 0) < atMs) {
 			latest.set(key, entry);
 		}
 	}
 	const quietSince = now.subtract({ minutes: CONTAINER_RECOVERY_QUIET_MINUTES }).epochMilliseconds;
 	const failing = [...latest.entries()]
 		.filter(([key, { event }]) => {
+			const failedAt = parseInstant(event.timestamp)?.epochMilliseconds ?? 0;
+			const deletedAt = deleted.get(key);
+			if (deletedAt !== undefined && deletedAt >= failedAt) return false;
 			const startedAt = started.get(key) ?? 0;
-			if (startedAt <= (parseInstant(event.timestamp)?.epochMilliseconds ?? 0)) return true;
+			if (startedAt <= failedAt) return true;
 			return (failures.get(key) ?? 0) > 1 && startedAt > quietSince;
 		})
 		.map(([key, entry]) => ({
 			key,
 			entry,
-			name: entry.event.resourceName || metadataText(entry.event.metadata?.['name']) || entry.event.resourceId || ''
+			name: entry.event.resourceName || eventMetadataText(entry.event.metadata?.['name'], entry.event.resourceId)
 		}));
 	const nameCounts = new Map<string, number>();
 	for (const { entry, name } of failing) {
@@ -371,7 +403,7 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 		const sharedName = (nameCounts.get(`${environmentId}:${displayName}`) ?? 0) > 1;
 		const name = sharedName ? m.name_with_short_id({ name: displayName, id: (event.resourceId ?? '').slice(0, 8) }) : displayName;
 		const oom = event.type === 'container.oom';
-		let title = m.name_exited_with_code({ name, code: metadataText(event.metadata?.['exitCode'] ?? '') });
+		let title = m.name_exited_with_code({ name, code: eventMetadataText(event.metadata?.['exitCode']) });
 		if (oom) {
 			title = m.name_ran_out_of_memory({ name });
 		}

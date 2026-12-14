@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 
-	"getarcane.dev/arcane/v3/internal/activity"
-	"getarcane.dev/arcane/v3/internal/backup"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
+	backupInternal "getarcane.dev/arcane/v3/internal/backup"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
@@ -77,7 +77,7 @@ func TestVolumeBackupPolicy_RetentionCountsFailedRunsSeparately(t *testing.T) {
 		"failed-snap-old", "app-data", 0, time.Now().Add(-3*time.Hour), policyID, types.VolumeBackupStatusFailed, "snapshot-3",
 	).Error)
 
-	expired, err := backup.ExpiredRunIDs(t.Context(), &database.DB{DB: gormDB}, "volume_backups", policyID, 1)
+	expired, err := backupInternal.ExpiredRunIDs(t.Context(), &database.DB{DB: gormDB}, "volume_backups", policyID, 1)
 	require.NoError(t, err)
 	require.Equal(t, []string{"failed-snap-old"}, expired)
 }
@@ -97,10 +97,10 @@ func TestVolumeBackupDisabledRejectsBackupEntryPoints(t *testing.T) {
 func TestVolumeBackupPolicy_ScheduledRunCreatesActivity(t *testing.T) {
 	gormDB, err := gorm.Open(sqlite.Open("file:volume-backup-scheduled-activity?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&backup.Policy{}, &activity.Activity{}, &activity.ActivityMessage{}))
+	require.NoError(t, gormDB.AutoMigrate(&backupInternal.Policy{}, &activityInternal.Activity{}, &activityInternal.ActivityMessage{}))
 	db := &database.DB{DB: gormDB}
-	policy := &backup.Policy{
-		SubjectKind:    backup.PolicyVolume,
+	policy := &backupInternal.Policy{
+		SubjectKind:    backupInternal.PolicyVolume,
 		SubjectID:      "app-data",
 		Enabled:        true,
 		Schedule:       "0 2 * * *",
@@ -108,17 +108,17 @@ func TestVolumeBackupPolicy_ScheduledRunCreatesActivity(t *testing.T) {
 		LocalEnabled:   true,
 	}
 	require.NoError(t, gormDB.Create(policy).Error)
-	harness := flowtest.New(t, activity.NewActivityService(db, nil))
+	harness := flowtest.New(t, activityInternal.NewActivityService(db, nil))
 	gate := runs.NewAdmission(harness.Runtime.Service(), t.Name())
 	require.NoError(t, gate.Register(harness.Runtime))
-	engine := backup.NewEngine(gate, nil, func(context.Context, types.BackupRequester) error {
+	engine := backupInternal.NewEngine(gate, nil, nil, func(context.Context, types.BackupRequester) error {
 		return nil
 	}, false)
 	t.Cleanup(func() { require.NoError(t, engine.Stop(context.WithoutCancel(t.Context()))) })
 	jobScheduler := &volumeBackupPolicyScheduler{jobs: make(map[string]types.SchedulerJob)}
 	service := NewService(Dependencies{
 		DB:             db,
-		Policies:       backup.NewPolicies(db),
+		Policies:       backupInternal.NewPolicies(db),
 		Engine:         engine,
 		AlreadyRunning: errors.New("a backup is already running for this volume"),
 		Docker:         &dockerInternal.DockerClientService{},
@@ -139,7 +139,7 @@ func TestVolumeBackupPolicy_ScheduledRunCreatesActivity(t *testing.T) {
 	require.NoError(t, scheduledBackupErr)
 	require.Equal(t, types.RunStatusCanceled, outcome.Status)
 
-	var backupActivity activity.Activity
+	var backupActivity activityInternal.Activity
 	require.NoError(t, gormDB.Where("resource_type = ?", "volume_backup").First(&backupActivity).Error)
 	require.Equal(t, types.ActivityStatusCancelled, backupActivity.Status)
 	require.Equal(t, "scheduled_volume_backup", backupActivity.Metadata["action"])
@@ -149,8 +149,8 @@ func TestVolumeBackupPolicy_ScheduledRunCreatesActivity(t *testing.T) {
 func TestVolumeBackup_ValidationErrors(t *testing.T) {
 	gormDB, err := gorm.Open(sqlite.Open("file:volume-backup-validation?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&backup.Policy{}))
-	service := NewService(Dependencies{DB: &database.DB{DB: gormDB}, Policies: backup.NewPolicies(&database.DB{DB: gormDB})})
+	require.NoError(t, gormDB.AutoMigrate(&backupInternal.Policy{}))
+	service := NewService(Dependencies{DB: &database.DB{DB: gormDB}, Policies: backupInternal.NewPolicies(&database.DB{DB: gormDB})})
 	ctx := t.Context()
 
 	_, err = service.policies.UpdateBackupPolicies(ctx, "app-data", []types.UpdateBackupPolicy{{Schedule: "not a cron", LocalEnabled: true}})
@@ -167,7 +167,7 @@ func TestVolumeBackup_ValidationErrors(t *testing.T) {
 }
 
 func TestDiscoveredVolumeBackupMapping(t *testing.T) {
-	snapshot := backup.DiscoveredSnapshot{ID: "abc123", Label: "app-data", Time: time.Unix(1700000000, 0).UTC()}
+	snapshot := backupInternal.DiscoveredSnapshot{ID: "abc123", Label: "app-data", Time: time.Unix(1700000000, 0).UTC()}
 	snapshot.Summary.TotalBytesProcessed = 2048
 
 	entry := discoveredVolumeBackup("destination-1", "instance-a", snapshot)
@@ -185,15 +185,15 @@ func TestDiscoveredVolumeBackupMapping(t *testing.T) {
 
 	// Snapshots without a volume label, and system recovery snapshots, never
 	// map to a volume backup.
-	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backup.DiscoveredSnapshot{ID: "x"}))
-	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backup.DiscoveredSnapshot{ID: "x", Label: "arcane-system-recovery"}))
-	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backup.DiscoveredSnapshot{ID: "x", Label: "web", Tags: []string{backup.ProjectSnapshotTag, "arcane-project:p1"}}))
+	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backupInternal.DiscoveredSnapshot{ID: "x"}))
+	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backupInternal.DiscoveredSnapshot{ID: "x", Label: "arcane-system-recovery"}))
+	require.Nil(t, discoveredVolumeBackup("destination-1", "instance-a", backupInternal.DiscoveredSnapshot{ID: "x", Label: "web", Tags: []string{backupInternal.ProjectSnapshotTag, "arcane-project:p1"}}))
 
-	fallback := discoveredVolumeBackup("d", "r", backup.DiscoveredSnapshot{ID: "x", Label: "vol"})
+	fallback := discoveredVolumeBackup("d", "r", backupInternal.DiscoveredSnapshot{ID: "x", Label: "vol"})
 	require.NotNil(t, fallback)
 	require.False(t, fallback.CreatedAt.IsZero())
 
-	local := discoveredVolumeBackup("", "", backup.DiscoveredSnapshot{ID: "abc123", Label: "app-data", Tags: []string{"daily", backup.RunSnapshotTag("backup-1")}})
+	local := discoveredVolumeBackup("", "", backupInternal.DiscoveredSnapshot{ID: "abc123", Label: "app-data", Tags: []string{"daily", backupInternal.RunSnapshotTag("backup-1")}})
 	require.NotNil(t, local)
 	require.Equal(t, "backup-1", local.ID)
 	require.Equal(t, types.VolumeBackupTriggerDiscovered, local.Trigger)
@@ -202,7 +202,7 @@ func TestDiscoveredVolumeBackupMapping(t *testing.T) {
 	require.Empty(t, local.RemoteSnapshotID)
 	require.Empty(t, local.S3DestinationID)
 
-	untagged := discoveredVolumeBackup("", "", backup.DiscoveredSnapshot{ID: "def456", Label: "app-data"})
+	untagged := discoveredVolumeBackup("", "", backupInternal.DiscoveredSnapshot{ID: "def456", Label: "app-data"})
 	require.NotNil(t, untagged)
 	require.Equal(t, "local-def456", untagged.ID)
 }
@@ -211,7 +211,7 @@ func TestDiscoveredSnapshotDecodesRusticLabel(t *testing.T) {
 	// Rustic snapshot JSON carries the volume name in the label field written
 	// by CreateSnapshot; discovery maps it back to the volume.
 	payload := `{"id":"abc123","label":"app-data","time":"2026-09-08T10:00:00Z","summary":{"total_bytes_processed":2048}}`
-	var snapshot backup.DiscoveredSnapshot
+	var snapshot backupInternal.DiscoveredSnapshot
 	require.NoError(t, json.Unmarshal([]byte(payload), &snapshot))
 	require.Equal(t, "abc123", snapshot.ID)
 	require.Equal(t, "app-data", snapshot.Label)
@@ -270,7 +270,7 @@ func TestDeleteExpiredBackupsLeavesBusyVolumesForTheNextRun(t *testing.T) {
 	require.NoError(t, service.DeleteExpiredBackups(t.Context(), ExpiredBackupDeletion{
 		IncludeRemote: true,
 		Expired: func(ctx context.Context, _ []string) ([]string, error) {
-			return backup.ExpiredRunIDs(ctx, db, "volume_backups", seriesID, 1)
+			return backupInternal.ExpiredRunIDs(ctx, db, "volume_backups", seriesID, 1)
 		},
 	}))
 
