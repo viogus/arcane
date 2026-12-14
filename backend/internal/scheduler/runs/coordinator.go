@@ -20,7 +20,7 @@ import (
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 
-	"getarcane.dev/arcane/v3/internal/kv"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
@@ -34,7 +34,7 @@ type (
 		observer     types.RunObserver
 		observers    concurrency.KeyedMutex
 		mutations    concurrency.KeyedMutex
-		store        *kv.KVService
+		store        *kvInternal.KVService
 		service      *actor.Service
 		// environmentTarget reports the Docker endpoint of an environment the manager serves
 		// in-process (a docker-host environment), or "" for the local and agent-backed ones.

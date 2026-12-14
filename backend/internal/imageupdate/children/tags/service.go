@@ -26,7 +26,7 @@ import (
 
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/registry"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
@@ -38,7 +38,7 @@ type (
 	Service struct {
 		registry *registryInternal.ContainerRegistryService
 		docker   *dockerInternal.DockerClientService
-		settings *settings.SettingsService
+		settings *settingsInternal.SettingsService
 		limiter  *registry.RegistryRateLimiter
 	}
 
@@ -47,6 +47,7 @@ type (
 		Wanted             map[string]bool
 		SeedDigests        map[string]string
 		ClearDigestTracked func(context.Context, []string) error
+		TagPolicy          func(context.Context, string, map[string]string) updatertypes.Policy
 		Save               func(context.Context, mobyContainer.Summary, *types.ImageUpdateResponse) error
 		Listed             []mobyContainer.Summary
 		Credentials        []types.ContainerRegistryCredential
@@ -57,7 +58,7 @@ type (
 		service         *registryInternal.ContainerRegistryService
 		docker          *dockerInternal.DockerClientService
 		dockerClient    *scanDockerClient
-		settings        *settings.SettingsService
+		settings        *settingsInternal.SettingsService
 		limiter         *registry.RegistryRateLimiter
 		tags            *scanRegistryMemo[[]string]
 		digests         *scanRegistryMemo[string]
@@ -88,7 +89,7 @@ const (
 func NewService(
 	registryService *registryInternal.ContainerRegistryService,
 	dockerService *dockerInternal.DockerClientService,
-	settingsService *settings.SettingsService,
+	settingsService *settingsInternal.SettingsService,
 	limiter *registry.RegistryRateLimiter,
 ) *Service {
 	return &Service{
@@ -107,7 +108,7 @@ func (s *Service) Check(ctx context.Context, req CheckRequest) (map[string]*type
 		if !req.Wanted[refs.NormalizeImageUpdateRef(cnt.Image)] || imageref.IsUpdateCheckDisabled(cnt.Labels) {
 			continue
 		}
-		tagPolicy, policyErr := tagpolicy.Resolve(cnt.Image, updater.DefaultLabelPolicy().TagPolicy(cnt.Labels))
+		tagPolicy, policyErr := tagpolicy.Resolve(cnt.Image, req.TagPolicy(ctx, cnt.Image, cnt.Labels))
 		if policyErr == nil && tagPolicy.Strategy == "digest" {
 			staleDigestContainerIDs = append(staleDigestContainerIDs, cnt.ID)
 			continue

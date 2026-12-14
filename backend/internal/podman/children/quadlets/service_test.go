@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/pkg/podman"
@@ -46,6 +46,10 @@ func (f *fakeSystemd) UnitStatus(_ context.Context, unit string) (types.PodmanUn
 		ActiveState: "active",
 		SubState:    "running",
 	}, nil
+}
+
+func (f *fakeSystemd) QuadletInvocation(context.Context, types.Quadlet) (string, error) {
+	return "", common.ErrNotFound
 }
 
 func (f *fakeSystemd) UnitByPID(context.Context, uint32) (string, error) {

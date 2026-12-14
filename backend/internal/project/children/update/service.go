@@ -31,17 +31,18 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/kv"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
 )
 
 type (
 	// Project rows stay with the parent, which supplies their state through callbacks.
 	Service struct {
-		kv              *kv.KVService
+		kv              *kvInternal.KVService
 		dockerService   *dockerInternal.DockerClientService
 		registryService *registryInternal.ContainerRegistryService
 		projectState    func(ctx context.Context, projectID string) (name, path string, found bool, err error)
@@ -51,13 +52,21 @@ type (
 	}
 
 	Params struct {
-		KVService       *kv.KVService
+		KVService       *kvInternal.KVService
 		DockerService   *dockerInternal.DockerClientService
 		RegistryService *registryInternal.ContainerRegistryService
 		ProjectState    func(ctx context.Context, projectID string) (name, path string, found bool, err error)
 		RestoreState    func(ctx context.Context, journal *types.ProjectRenameJournal) error
 		ResolveEnv      func(ctx context.Context, projectPath string, effective *composeTypes.Project, values map[string]string) (*composeTypes.Project, string, error)
 		PersistEnv      func(ctx context.Context, projectPath, content string) error
+	}
+
+	ImageChangeRequest struct {
+		Effective          *composeTypes.Project
+		Changes            map[string]updatertypes.ServiceImageChange
+		PinnedImages       map[string]string
+		BeforeComposeWrite func([]byte) error
+		ProjectPath        string
 	}
 
 	ImageEdits struct {
@@ -291,25 +300,27 @@ func (s *Service) RollbackFailedUpdate(
 	journalActive bool,
 	err error,
 ) error {
+	rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultDockerAPI)
+	defer cancelRollback()
 	renameErr := func() error {
 		switch {
 		case currentPath == originalPath:
 			return nil
 		case filepath.Dir(originalPath) == filepath.Dir(currentPath):
-			return acfs.Root{Path: filepath.Dir(originalPath)}.Rename(context.WithoutCancel(ctx), "/"+filepath.Base(currentPath), "/"+filepath.Base(originalPath))
+			return acfs.Root{Path: filepath.Dir(originalPath)}.Rename(rollbackCtx, "/"+filepath.Base(currentPath), "/"+filepath.Base(originalPath))
 		}
-		return acfs.Host{}.Rename(context.WithoutCancel(ctx), currentPath, originalPath)
+		return acfs.Host{}.Rename(rollbackCtx, currentPath, originalPath)
 	}()
 	if renameErr != nil {
-		slog.WarnContext(ctx, "failed to rollback project directory rename", "from", currentPath, "to", originalPath, "error", renameErr)
+		slog.WarnContext(rollbackCtx, "failed to rollback project directory rename", "from", currentPath, "to", originalPath, "error", renameErr)
 	}
 	if backup != nil {
-		if restoreErr := projects.RestoreProjectDirectoryBackup(context.WithoutCancel(ctx), projectsDirectory, kit.Ternary(renameErr == nil, originalPath, currentPath), backup); restoreErr != nil {
+		if restoreErr := projects.RestoreProjectDirectoryBackup(rollbackCtx, projectsDirectory, kit.Ternary(renameErr == nil, originalPath, currentPath), backup); restoreErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to restore project files after update failure: %w", restoreErr))
 		}
 	}
 	if journalActive {
-		if recoverErr := s.RecoverProject(ctx, projectID); recoverErr != nil {
+		if recoverErr := s.RecoverProject(rollbackCtx, projectID); recoverErr != nil {
 			err = errors.Join(err, fmt.Errorf("project rename recovery failed: %w", recoverErr))
 		}
 	}
@@ -639,7 +650,19 @@ func (s *Service) ImageChanges(ctx context.Context, effective *composeTypes.Proj
 	return changes, nil
 }
 
-func (s *Service) ApplyImageChanges(ctx context.Context, projectPath string, effective *composeTypes.Project, changes map[string]updatertypes.ServiceImageChange) ([]string, error) {
+func (s *Service) ApplyImageChanges(ctx context.Context, req ImageChangeRequest) ([]string, error) {
+	projectPath, effective, changes := req.ProjectPath, req.Effective, req.Changes
+	localPatch := false
+	for name, change := range changes {
+		if !refs.IsImageIDLikeReference(req.PinnedImages[refs.NormalizeImageUpdateRef(change.TargetRef)]) {
+			continue
+		}
+		localPatch = true
+		service := effective.Services[name]
+		if service.Build != nil || refs.IsImmutableReference(service.Image) {
+			return nil, fmt.Errorf("cannot automatically patch built or pinned service %s", name)
+		}
+	}
 	if len(effective.ComposeFiles) != 1 {
 		return nil, errors.New("tag updates require one authoritative Compose file; multi-file selections and overrides must be updated manually")
 	}
@@ -656,6 +679,7 @@ func (s *Service) ApplyImageChanges(ctx context.Context, projectPath string, eff
 		return nil, err
 	}
 	services := edits.Services
+	var envContent string
 	if len(edits.Env) > 0 {
 		updated, content, resolveErr := s.resolveEnv(ctx, projectPath, effective, edits.Env)
 		if resolveErr != nil {
@@ -665,11 +689,22 @@ func (s *Service) ApplyImageChanges(ctx context.Context, projectPath string, eff
 		if followerErr != nil {
 			return nil, followerErr
 		}
+		if localPatch && len(followers) > 0 {
+			return nil, fmt.Errorf("patch would change the image of other services through a shared variable: %s", strings.Join(followers, ", "))
+		}
 		services = slices.Sorted(slices.Values(slices.Concat(services, followers)))
 		if _, sourceErr := checkProjectServiceImagesSource(ctx, projectPath, logical, original); sourceErr != nil {
 			return nil, sourceErr
 		}
-		if persistErr := s.persistEnv(ctx, projectPath, content); persistErr != nil {
+		envContent = content
+	}
+	if !bytes.Equal(original, edits.Compose) {
+		if captureErr := req.BeforeComposeWrite(edits.Compose); captureErr != nil {
+			return nil, captureErr
+		}
+	}
+	if len(edits.Env) > 0 {
+		if persistErr := s.persistEnv(ctx, projectPath, envContent); persistErr != nil {
 			return nil, persistErr
 		}
 	}

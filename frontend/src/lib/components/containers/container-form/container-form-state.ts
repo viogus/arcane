@@ -16,6 +16,7 @@ import type {
 	ContainerPortBindingCreate
 } from '#lib/types/container.js';
 import type { ContainerCreate } from '#lib/types/ui/container.js';
+import type { FormInputs } from '#lib/types/ui/form.js';
 
 export const LINUX_CAPABILITIES = [
 	'AUDIT_CONTROL',
@@ -75,6 +76,8 @@ export const containerFormSchema = z.object({
 	memorySwapMb: z.coerce.number().default(0),
 	cpus: z.coerce.number().min(0).default(0),
 	cpuShares: z.coerce.number().min(0).default(0),
+	openStdin: z.boolean().default(false),
+	tty: z.boolean().default(false),
 	privileged: z.boolean().default(false),
 	readonlyRootfs: z.boolean().default(false),
 	autoRemove: z.boolean().default(false),
@@ -128,6 +131,8 @@ export function emptyContainerFormValues(): ContainerFormValues {
 		memorySwapMb: 0,
 		cpus: 0,
 		cpuShares: 0,
+		openStdin: false,
+		tty: false,
 		privileged: false,
 		readonlyRootfs: false,
 		autoRemove: false,
@@ -186,7 +191,7 @@ export function formValuesFromEditConfig(cfg: ContainerEditConfig): ContainerFor
 	};
 }
 
-function parseBindString(bind: string): VolumeMountRow {
+export function parseBindString(bind: string): VolumeMountRow {
 	const parts = bind.split(':');
 	const source = parts[0] ?? '';
 	const target = parts[1] ?? '';
@@ -281,7 +286,7 @@ function buildHealthcheck(values: ContainerFormValues): ContainerHealthcheckCrea
 	};
 }
 
-function buildEnv(rows: ContainerFormRows): string[] {
+export function buildEnv(rows: ContainerFormRows): string[] {
 	return rows.env.filter((row) => row.key.trim()).map((row) => `${row.key.trim()}=${row.value}`);
 }
 
@@ -305,7 +310,7 @@ function buildPortBindings(rows: ContainerFormRows): Record<string, ContainerPor
 	return bindings;
 }
 
-function buildBinds(rows: ContainerFormRows): string[] {
+export function buildBinds(rows: ContainerFormRows): string[] {
 	return rows.volumes.filter((row) => row.kind !== 'mount' && row.source.trim() && row.target.trim()).map(serializeBindRow);
 }
 
@@ -369,6 +374,8 @@ export function toCreateRequest(values: ContainerFormValues, rows: ContainerForm
 		name: values.name.trim(),
 		image: values.image.trim(),
 		cmd: values.command.trim() ? splitShellWords(values.command.trim()) : undefined,
+		openStdin: values.openStdin,
+		tty: values.tty,
 		entrypoint: values.entrypoint.trim() ? splitShellWords(values.entrypoint.trim()) : undefined,
 		workingDir: values.workingDir.trim() || undefined,
 		user: values.user.trim() || undefined,
@@ -415,4 +422,16 @@ export function toEditRequest(values: ContainerFormValues, rows: ContainerFormRo
 		hostConfig,
 		networkingConfig: { endpointsConfig: buildEndpoints(rows) }
 	};
+}
+
+export function hasContainerFormChanges(
+	inputs: FormInputs<ContainerFormValues>,
+	initialValues: ContainerFormValues,
+	rows: ContainerFormRows,
+	initialRowsSnapshot: string
+): boolean {
+	for (const key of Object.keys(initialValues) as (keyof ContainerFormValues)[]) {
+		if (JSON.stringify(inputs[key].value) !== JSON.stringify(initialValues[key])) return true;
+	}
+	return JSON.stringify(rows) !== initialRowsSnapshot;
 }

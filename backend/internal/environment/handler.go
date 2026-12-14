@@ -27,13 +27,13 @@ import (
 	"kit.getarcane.app/docker/streams/agg"
 	"kit.getarcane.app/mapping"
 
-	"getarcane.dev/arcane/v3/internal/apikey"
+	apikeyInternal "getarcane.dev/arcane/v3/internal/apikey"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
@@ -46,9 +46,9 @@ import (
 type (
 	EnvironmentHandler struct {
 		environmentService *EnvironmentService
-		settingsService    *settings.SettingsService
-		apiKeyService      *apikey.ApiKeyService
-		eventService       *event.EventService
+		settingsService    *settingsInternal.SettingsService
+		apiKeyService      *apikeyInternal.ApiKeyService
+		eventService       *eventInternal.EventService
 		cfg                *config.Config
 		mtls               *agent.MTLS
 		streamHub          *agg.Hub[[]types.Environment]
@@ -134,9 +134,9 @@ type (
 
 	HandlerParams struct {
 		EnvironmentService *EnvironmentService
-		SettingsService    *settings.SettingsService
-		APIKeyService      *apikey.ApiKeyService
-		EventService       *event.EventService
+		SettingsService    *settingsInternal.SettingsService
+		APIKeyService      *apikeyInternal.ApiKeyService
+		EventService       *eventInternal.EventService
 		Config             *config.Config
 		MTLS               *agent.MTLS
 		ActivityService    activity.Service
@@ -254,9 +254,9 @@ func (h *EnvironmentHandler) RunStreamProducer(ctx context.Context, ps *authz.Pe
 		}
 	}, func(all []types.Environment) bool {
 		// all is shared across subscribers, so filter a copy.
-		envs := all
+		envs := slices.Clone(all)
 		if accessibleEnvIDs != nil {
-			envs = slices.DeleteFunc(slices.Clone(all), func(env types.Environment) bool { return !slices.Contains(accessibleEnvIDs, env.ID) })
+			envs = slices.DeleteFunc(envs, func(env types.Environment) bool { return !slices.Contains(accessibleEnvIDs, env.ID) })
 		}
 		fingerprint := kit.Fingerprint(envs)
 		// Re-send unchanged state on a floor so relative UI timestamps keep advancing.
@@ -407,10 +407,11 @@ func (h *EnvironmentHandler) CreateEnvironment(ctx context.Context, input *Creat
 		return nil, huma.Error500InternalServerError("Failed to map environment")
 	}
 
+	out = h.environmentService.ApplyRuntimeState(out)
 	return &handlerutil.Out[types.Environment]{
 		Body: types.ApiResponse[types.Environment]{
 			Success: true,
-			Data:    h.environmentService.ApplyRuntimeState(out),
+			Data:    out,
 		},
 	}, nil
 }
@@ -497,10 +498,11 @@ func (h *EnvironmentHandler) UpdateEnvironment(ctx context.Context, input *Updat
 	if mapErr != nil {
 		return nil, huma.Error500InternalServerError("Failed to map environment")
 	}
+	out = h.environmentService.ApplyRuntimeState(out)
 	return &handlerutil.Out[types.Environment]{
 		Body: types.ApiResponse[types.Environment]{
 			Success: true,
-			Data:    h.environmentService.ApplyRuntimeState(out),
+			Data:    out,
 		},
 	}, nil
 }
@@ -875,7 +877,7 @@ func (h *EnvironmentHandler) loadEnvironmentMTLSFiles(ctx context.Context, envir
 	}
 	snippets, err := h.environmentService.GenerateAgentDeploymentSnippets(ctx, AgentDeploymentSnippetsParams{
 		EnvironmentID: env.ID,
-		ManagerURL:    h.cfg.GetAppURL(),
+		ManagerURL:    cmp.Or(h.cfg.AgentURL, h.cfg.GetAppURL()),
 		MTLS:          h.mtls,
 	})
 	if err != nil {
@@ -907,9 +909,9 @@ func (h *EnvironmentHandler) mtlsDownloadResponse(env *Environment, contentType,
 				metadata["remoteAddr"] = remoteAddr
 			}
 			userID, username := currentUserRefs(ctx)
-			if _, err := h.eventService.CreateEvent(ctx, event.CreateEventRequest{
-				Type:          event.EventTypeEnvironmentMTLSDownload,
-				Severity:      event.EventSeverityInfo,
+			if _, err := h.eventService.CreateEvent(ctx, eventInternal.CreateEventRequest{
+				Type:          eventInternal.EventTypeEnvironmentMTLSDownload,
+				Severity:      eventInternal.EventSeverityInfo,
 				Title:         title,
 				Description:   description,
 				ResourceType:  kit.Ternary(env != nil, new("environment"), nil),
@@ -920,7 +922,7 @@ func (h *EnvironmentHandler) mtlsDownloadResponse(env *Environment, contentType,
 				EnvironmentID: kit.Ternary(env != nil, new(kit.FromPtr(env).ID), nil),
 				Metadata:      metadata,
 			}); err != nil {
-				slog.WarnContext(ctx, "Failed to record mTLS audit event", "type", string(event.EventTypeEnvironmentMTLSDownload), "error", err)
+				slog.WarnContext(ctx, "Failed to record mTLS audit event", "type", string(eventInternal.EventTypeEnvironmentMTLSDownload), "error", err)
 			}
 		},
 	}

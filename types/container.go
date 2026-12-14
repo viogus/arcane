@@ -235,6 +235,9 @@ type (
 		Env         []string              `json:"env,omitempty"`
 		Cmd         []string              `json:"cmd,omitempty"`
 		Entrypoint  []string              `json:"entrypoint,omitempty"`
+		Tty         bool                  `json:"tty"`
+		OpenStdin   bool                  `json:"openStdin"`
+		StdinOnce   bool                  `json:"stdinOnce"`
 	}
 
 	ContainerHostConfig struct {
@@ -248,10 +251,11 @@ type (
 	}
 
 	ContainerResourceSample struct {
-		SampleTime       time.Time `json:"sampleTime"`
-		CPUPercent       float64   `json:"cpuPercent"`
-		MemoryUsageBytes uint64    `json:"memoryUsageBytes"`
-		MemoryLimitBytes uint64    `json:"memoryLimitBytes"`
+		SampleTime time.Time `json:"sampleTime"`
+		// CPUPercent is nil until two samples exist to measure CPU use between.
+		CPUPercent       *float64 `json:"cpuPercent,omitempty"`
+		MemoryUsageBytes uint64   `json:"memoryUsageBytes"`
+		MemoryLimitBytes uint64   `json:"memoryLimitBytes"`
 
 		BlockReadBytes  uint64 `json:"blockReadBytes"`
 		BlockWriteBytes uint64 `json:"blockWriteBytes"`
@@ -624,6 +628,9 @@ func mapInspectConfig(config *mobyContainer.Config) (ContainerConfig, map[string
 	}
 
 	cfg := ContainerConfig{
+		Tty:        config.Tty,
+		OpenStdin:  config.OpenStdin,
+		StdinOnce:  config.StdinOnce,
 		Env:        append([]string{}, config.Env...),
 		Cmd:        append([]string{}, config.Cmd...),
 		Entrypoint: append([]string{}, config.Entrypoint...),

@@ -90,7 +90,7 @@ func (r *TunnelRegistry) Acquire(ctx context.Context, envID string, opts Acquire
 }
 
 func (s *TunnelServer) muxLeaseHandler(ctx context.Context, tunnel *AgentTunnel) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		tunnel.leaseMu.Lock()
 		defer tunnel.leaseMu.Unlock()
 		s.registry.GrantLeases([]string{tunnel.EnvironmentID})

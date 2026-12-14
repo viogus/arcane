@@ -13,7 +13,7 @@ import (
 
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
-	wshub "getarcane.dev/arcane/v3/pkg/ws"
+	"getarcane.dev/arcane/v3/pkg/ws"
 	"getarcane.dev/types/v3"
 )
 
@@ -37,12 +37,12 @@ func (h *WebSocketHandler) ContainerStats(c *echo.Context) error {
 
 	hubKey := c.Param("id") + "|" + containerID
 	for attempt := range 2 {
-		actual, loaded := h.containerStatsHubs.LoadOrStore(hubKey, wshub.NewHub(64))
-		hub, _ := actual.(*wshub.Hub)
+		actual, loaded := h.containerStatsHubs.LoadOrStore(hubKey, ws.NewHub(64))
+		hub, _ := actual.(*ws.Hub)
 		if !loaded {
 			h.runContainerStatsHub(c.Request().Context(), hubKey, containerID, hub)
 		}
-		if wshub.ServeClientWithOnRemove(h.ctx, hub, conn, onRemove) {
+		if ws.ServeClientWithOnRemove(h.ctx, hub, conn, onRemove) {
 			return nil
 		}
 		h.containerStatsHubs.CompareAndDelete(hubKey, hub)
@@ -56,7 +56,7 @@ func (h *WebSocketHandler) ContainerStats(c *echo.Context) error {
 	return nil
 }
 
-func (h *WebSocketHandler) runContainerStatsHub(reqCtx context.Context, hubKey, containerID string, hub *wshub.Hub) {
+func (h *WebSocketHandler) runContainerStatsHub(reqCtx context.Context, hubKey, containerID string, hub *ws.Hub) {
 	baseCtx := h.ctx
 	if target, ok := envcontext.TargetFromContext(reqCtx); ok {
 		baseCtx = envcontext.WithTarget(baseCtx, target)

@@ -15,8 +15,8 @@ import (
 	"kit.getarcane.app/concurrency"
 
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/environment"
-	"getarcane.dev/arcane/v3/internal/event"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 )
 
@@ -26,8 +26,8 @@ type (
 	// them; without this their events and activity would be missing from the log.
 	dockerHostEventWatcher struct {
 		docker       *dockerInternal.DockerClientService
-		environments *environment.EnvironmentService
-		events       *event.EventService
+		environments *environmentInternal.EnvironmentService
+		events       *eventInternal.EventService
 		streams      map[string]*dockerHostStream
 		cancel       context.CancelFunc
 		mu           sync.Mutex
@@ -43,8 +43,8 @@ type (
 
 		AppCtx       context.Context
 		Docker       *dockerInternal.DockerClientService
-		Environments *environment.EnvironmentService
-		Events       *event.EventService
+		Environments *environmentInternal.EnvironmentService
+		Events       *eventInternal.EventService
 	}
 )
 

@@ -1,3 +1,5 @@
+import type { HostDiskUsage } from './metrics';
+
 export interface RuntimeInfo {
 	goroutines: number;
 	wsWorkerGoroutines: number;
@@ -233,18 +235,41 @@ export interface GPUStats {
 	memoryTotal: number;
 }
 
+export interface TemperatureSensor {
+	key: string;
+	temperature: number;
+}
+
+export interface HostTemperatures {
+	cpuTemperature?: number;
+	memoryTemperature?: number;
+	diskTemperature?: number;
+	sensors?: TemperatureSensor[];
+}
+
 export interface SystemStats {
 	architecture: string;
 	platform: string;
 	hostname?: string;
 	gpus?: GPUStats[];
+	cpuTemperature?: number;
+	memoryTemperature?: number;
+	diskTemperature?: number;
 	cpuUsage: number;
 	memoryUsage: number;
 	memoryTotal: number;
 	diskUsage?: number;
 	diskTotal?: number;
+	disks?: HostDiskUsage[];
 	cpuCount: number;
 	gpuCount: number;
+	loadAverage1: number;
+	loadAverage5: number;
+	loadAverage15: number;
+	networkRxBytes: number;
+	networkTxBytes: number;
+	/** When the counters were read; absent from older agents. */
+	sampledAt?: string;
 }
 
 export type PruneContainerMode = 'none' | 'stopped' | 'olderThan';

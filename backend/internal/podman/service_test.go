@@ -11,15 +11,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 
 	"kit.getarcane.app/docker/compat"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/notifications"
-	libpodman "getarcane.dev/arcane/v3/pkg/podman"
+	"getarcane.dev/arcane/v3/pkg/podman"
 	"getarcane.dev/types/v3"
 )
 
@@ -84,6 +84,10 @@ func (f *fakeSystemd) UnitStatus(_ context.Context, unit string) (types.PodmanUn
 	}, nil
 }
 
+func (f *fakeSystemd) QuadletInvocation(context.Context, types.Quadlet) (string, error) {
+	return "", common.ErrNotFound
+}
+
 func (f *fakeSystemd) UnitByPID(_ context.Context, pid uint32) (string, error) {
 	unit, ok := f.owners[pid]
 	if !ok {
@@ -126,7 +130,7 @@ func newTestService(t *testing.T, host *testHost) *Service {
 		Host: func() (string, error) {
 			return server.URL, nil
 		},
-		NewSystemd: func(rootless bool) libpodman.Systemd {
+		NewSystemd: func(rootless bool) podman.Systemd {
 			assert.Equal(t, host.rootless, rootless)
 			return host.systemd
 		},
@@ -214,7 +218,7 @@ func TestServiceStatusOnPodman(t *testing.T) {
 		Host: func() (string, error) {
 			return hostURL, nil
 		},
-		NewSystemd: func(bool) libpodman.Systemd {
+		NewSystemd: func(bool) podman.Systemd {
 			return host.systemd
 		},
 	})
@@ -434,7 +438,7 @@ func TestServiceContainerUnitAction(t *testing.T) {
 				},
 			})
 
-			handled, err := svc.ContainerUnitAction(t.Context(), tt.ref, libpodman.Systemd.Stop)
+			handled, err := svc.ContainerUnitAction(t.Context(), tt.ref, podman.Systemd.Stop)
 			require.NoError(t, err)
 			assert.Equal(t, tt.handled, handled)
 			assert.Equal(t, tt.want, systemd.calls)
@@ -482,7 +486,7 @@ func TestServiceContainerUnitActionSystemdManaged(t *testing.T) {
 				},
 			})
 
-			handled, err := svc.ContainerUnitAction(t.Context(), "web", libpodman.Systemd.Stop)
+			handled, err := svc.ContainerUnitAction(t.Context(), "web", podman.Systemd.Stop)
 			assert.True(t, handled)
 			assert.Equal(t, tt.want, systemd.calls)
 			if tt.wantErr != nil {
@@ -539,7 +543,7 @@ func TestServiceGuardQuadletManaged(t *testing.T) {
 func TestServiceContainerUnitActionOnDocker(t *testing.T) {
 	svc := newTestService(t, &testHost{engine: "docker"})
 
-	handled, err := svc.ContainerUnitAction(t.Context(), "abc123", libpodman.Systemd.Start)
+	handled, err := svc.ContainerUnitAction(t.Context(), "abc123", podman.Systemd.Start)
 	require.NoError(t, err)
 	assert.False(t, handled)
 }

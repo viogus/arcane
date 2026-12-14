@@ -23,7 +23,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
@@ -37,11 +37,11 @@ type (
 	NetworkService struct {
 		db            *database.DB
 		dockerService *dockerInternal.DockerClientService
-		eventService  *event.EventService
+		eventService  *eventInternal.EventService
 	}
 )
 
-func NewNetworkService(db *database.DB, dockerService *dockerInternal.DockerClientService, eventService *event.EventService) *NetworkService {
+func NewNetworkService(db *database.DB, dockerService *dockerInternal.DockerClientService, eventService *eventInternal.EventService) *NetworkService {
 	return &NetworkService{
 		db:            db,
 		dockerService: dockerService,
@@ -147,8 +147,8 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, name string, options
 		return dockerClient.NetworkCreate(ctx, name, options)
 	})
 	if err != nil {
-		s.eventService.LogErrorEvent(ctx, event.ResourceEvent{
-			Type:          event.EventTypeNetworkError,
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
+			Type:          eventInternal.EventTypeNetworkError,
 			ResourceType:  "network",
 			ResourceName:  name,
 			UserID:        user.ID,
@@ -159,8 +159,8 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, name string, options
 		return nil, fmt.Errorf("failed to create network: %w", err)
 	}
 
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
-		Type:          event.EventTypeNetworkCreate,
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
+		Type:          eventInternal.EventTypeNetworkCreate,
 		ResourceType:  "network",
 		ResourceID:    response.ID,
 		ResourceName:  name,
@@ -192,8 +192,8 @@ func (s *NetworkService) RemoveNetwork(ctx context.Context, id string, user type
 	if _, networkRemoveErr := s.dockerService.Call(ctx, dockerInternal.TimeoutNetwork, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NetworkRemoveResult, error) {
 		return dockerClient.NetworkRemove(ctx, id, mobyClient.NetworkRemoveOptions{})
 	}); networkRemoveErr != nil {
-		s.eventService.LogErrorEvent(ctx, event.ResourceEvent{
-			Type:          event.EventTypeNetworkError,
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
+			Type:          eventInternal.EventTypeNetworkError,
 			ResourceType:  "network",
 			ResourceID:    id,
 			ResourceName:  networkName,
@@ -205,8 +205,8 @@ func (s *NetworkService) RemoveNetwork(ctx context.Context, id string, user type
 		return fmt.Errorf("failed to remove network: %w", networkRemoveErr)
 	}
 
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
-		Type:          event.EventTypeNetworkDelete,
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
+		Type:          eventInternal.EventTypeNetworkDelete,
 		ResourceType:  "network",
 		ResourceID:    id,
 		ResourceName:  networkName,
@@ -251,8 +251,8 @@ func (s *NetworkService) ConnectContainer(ctx context.Context, networkID string,
 			},
 		})
 	}); networkConnectErr != nil {
-		s.eventService.LogErrorEvent(ctx, event.ResourceEvent{
-			Type:          event.EventTypeNetworkError,
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
+			Type:          eventInternal.EventTypeNetworkError,
 			ResourceType:  "network",
 			ResourceID:    networkID,
 			UserID:        user.ID,
@@ -266,8 +266,8 @@ func (s *NetworkService) ConnectContainer(ctx context.Context, networkID string,
 		return fmt.Errorf("failed to connect container to network: %w", networkConnectErr)
 	}
 
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
-		Type:          event.EventTypeNetworkConnect,
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
+		Type:          eventInternal.EventTypeNetworkConnect,
 		ResourceType:  "network",
 		ResourceID:    networkID,
 		ResourceName:  networkID,
@@ -293,8 +293,8 @@ func (s *NetworkService) DisconnectContainer(ctx context.Context, networkID stri
 			Force:     req.Force,
 		})
 	}); networkDisconnectErr != nil {
-		s.eventService.LogErrorEvent(ctx, event.ResourceEvent{
-			Type:          event.EventTypeNetworkError,
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
+			Type:          eventInternal.EventTypeNetworkError,
 			ResourceType:  "network",
 			ResourceID:    networkID,
 			UserID:        user.ID,
@@ -308,8 +308,8 @@ func (s *NetworkService) DisconnectContainer(ctx context.Context, networkID stri
 		return fmt.Errorf("failed to disconnect container from network: %w", networkDisconnectErr)
 	}
 
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
-		Type:          event.EventTypeNetworkDisconnect,
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
+		Type:          eventInternal.EventTypeNetworkDisconnect,
 		ResourceType:  "network",
 		ResourceID:    networkID,
 		ResourceName:  networkID,
@@ -337,8 +337,8 @@ func (s *NetworkService) PruneNetworks(ctx context.Context) (*mobyNetwork.PruneR
 		return nil, fmt.Errorf("failed to prune networks: %w", err)
 	}
 
-	if logErr := s.eventService.LogResourceEvent(ctx, event.ResourceEvent{
-		Type:          event.EventTypeNetworkDelete,
+	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
+		Type:          eventInternal.EventTypeNetworkDelete,
 		ResourceType:  "network",
 		ResourceName:  "bulk_prune",
 		UserID:        types.SystemUser.ID,

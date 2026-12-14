@@ -32,14 +32,16 @@ type (
 	}
 
 	AgentTunnelConfig struct {
-		Conn          TunnelConnection
-		Host          *AgentHostInfo
-		EnvironmentID string
-		SessionID     string
-		AgentInstance string
-		SecurityMode  string
-		RemoteAddr    string
-		Capabilities  []string
+		DedicatedListenerPort string
+		Conn                  TunnelConnection
+		Host                  *AgentHostInfo
+		EnvironmentID         string
+		SessionID             string
+		AgentInstance         string
+		SecurityMode          string
+		RemoteAddr            string
+		Capabilities          []string
+		currentCA             bool
 	}
 
 	WaitForActiveOptions struct {
@@ -77,21 +79,23 @@ func NewAgentTunnel(cfg AgentTunnelConfig) *AgentTunnel {
 		closed: make(chan struct{}),
 	}
 	return &AgentTunnel{
-		ConnectedAt:    now,
-		LastHeartbeat:  now,
-		Conn:           cfg.Conn,
-		HTTPClient:     newMuxHTTPClient(mux.dial, ProxyResponseHeaderTimeout),
-		deadlineClient: newMuxHTTPClient(mux.dial, 0),
-		done:           make(chan struct{}),
-		mux:            mux,
-		Host:           cfg.Host,
-		EnvironmentID:  cfg.EnvironmentID,
-		SessionID:      cmp.Or(cfg.SessionID, uuid.New().String()),
-		AgentInstance:  cfg.AgentInstance,
-		SecurityMode:   cfg.SecurityMode,
-		State:          "connected",
-		RemoteAddr:     cfg.RemoteAddr,
-		Capabilities:   cfg.Capabilities,
+		DedicatedListenerPort: cfg.DedicatedListenerPort,
+		ConnectedAt:           now,
+		LastHeartbeat:         now,
+		Conn:                  cfg.Conn,
+		HTTPClient:            newMuxHTTPClient(mux.dial, ProxyResponseHeaderTimeout),
+		deadlineClient:        newMuxHTTPClient(mux.dial, 0),
+		done:                  make(chan struct{}),
+		mux:                   mux,
+		Host:                  cfg.Host,
+		EnvironmentID:         cfg.EnvironmentID,
+		SessionID:             cmp.Or(cfg.SessionID, uuid.New().String()),
+		AgentInstance:         cfg.AgentInstance,
+		SecurityMode:          cfg.SecurityMode,
+		State:                 "connected",
+		RemoteAddr:            cfg.RemoteAddr,
+		Capabilities:          cfg.Capabilities,
+		currentCA:             cfg.currentCA,
 	}
 }
 
@@ -212,25 +216,26 @@ func (r *TunnelRegistry) RuntimeState(envID string) mo.Option[*TunnelRuntimeStat
 	if session := tunnel.mux.session.Load(); session != nil {
 		openStreams = session.NumStreams()
 	}
-	return mo.Some(&TunnelRuntimeState{
-		RoundTripTime: kit.Ternary(rtt > 0, &rtt, nil),
-		RTTMin:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMin.Load())), nil),
-		RTTAvg:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttSum.Load()/max(rttCount, 1))), nil),
-		RTTMax:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMax.Load())), nil),
-		OpenStreams:   openStreams,
-		BytesIn:       bytesIn,
-		BytesOut:      bytesOut,
-		StreamsOpened: tunnel.mux.opened.Load(),
-		Host:          meta.Host,
-		RemoteAddr:    meta.RemoteAddr,
-		Transport:     tunnel.Conn.Transport(),
-		ConnectedAt:   new(meta.ConnectedAt),
-		LastHeartbeat: new(meta.LastHeartbeat),
-		SessionID:     meta.SessionID,
-		AgentInstance: meta.AgentInstance,
-		SecurityMode:  meta.SecurityMode,
-		Capabilities:  meta.Capabilities,
-		State:         meta.State,
+	return mo.Some(&TunnelRuntimeState{ //exhaustruct:enforce
+		RoundTripTime:         kit.Ternary(rtt > 0, &rtt, nil),
+		RTTMin:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMin.Load())), nil),
+		RTTAvg:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttSum.Load()/max(rttCount, 1))), nil),
+		RTTMax:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMax.Load())), nil),
+		OpenStreams:           openStreams,
+		BytesIn:               bytesIn,
+		BytesOut:              bytesOut,
+		StreamsOpened:         tunnel.mux.opened.Load(),
+		Host:                  meta.Host,
+		RemoteAddr:            meta.RemoteAddr,
+		Transport:             tunnel.Conn.Transport(),
+		DedicatedListenerPort: tunnel.DedicatedListenerPort,
+		ConnectedAt:           new(meta.ConnectedAt),
+		LastHeartbeat:         new(meta.LastHeartbeat),
+		SessionID:             meta.SessionID,
+		AgentInstance:         meta.AgentInstance,
+		SecurityMode:          meta.SecurityMode,
+		Capabilities:          meta.Capabilities,
+		State:                 meta.State,
 	})
 }
 

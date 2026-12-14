@@ -183,6 +183,9 @@ export interface ContainerHealthcheck {
 }
 
 export interface ContainerConfig {
+	tty?: boolean;
+	openStdin?: boolean;
+	stdinOnce?: boolean;
 	env?: string[];
 	cmd?: string[];
 	entrypoint?: string[];
@@ -202,7 +205,7 @@ export interface ContainerHostConfig {
 }
 
 export interface ContainerResourceSample {
-	cpuPercent: number;
+	cpuPercent?: number;
 	memoryUsageBytes: number;
 	memoryLimitBytes: number;
 	sampleTime: string;

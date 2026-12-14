@@ -17,22 +17,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
 	mobyVolume "github.com/moby/moby/api/types/volume"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	"kit.getarcane.app/acfs"
 	acfstypes "kit.getarcane.app/acfs/types"
 
-	"getarcane.dev/arcane/v3/internal/backup"
+	backupInternal "getarcane.dev/arcane/v3/internal/backup"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	"getarcane.dev/arcane/v3/internal/s3"
-	"getarcane.dev/arcane/v3/internal/settings"
+	s3Internal "getarcane.dev/arcane/v3/internal/s3"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -94,11 +94,11 @@ func TestEnrichVolumesWithUsageData(t *testing.T) {
 	}
 }
 
-func newBackupVolumeTestRepository(t *testing.T) *backup.VolumeRepository {
+func newBackupVolumeTestRepository(t *testing.T) *backupInternal.VolumeRepository {
 	t.Helper()
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	return backup.NewVolumeRepository(backup.VolumeRepositoryDependencies{
+	return backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{
 		Docker:           newVolumeTestDockerService(t, newVolumeServiceTestDockerClient(t, server)),
 		BackupVolumeName: "arcane-backups",
 	})
@@ -153,7 +153,7 @@ func TestRenameVolumeMetadataPreservesPoliciesAndHistory(t *testing.T) {
 	service := NewVolumeService(VolumeServiceParams{
 		Config:   &config.Config{},
 		DB:       &database.DB{DB: gormDB},
-		Policies: backup.NewPolicies(&database.DB{DB: gormDB}),
+		Policies: backupInternal.NewPolicies(&database.DB{DB: gormDB}),
 	})
 	require.NoError(t, service.renameVolumeMetadata(t.Context(), "source-data", "renamed-data"))
 
@@ -307,16 +307,16 @@ func TestDownloadVolumeWorkspaceFileHoldsReadLockUntilClosed(t *testing.T) {
 	unlockMutation()
 }
 
-func newVolumeWorkspaceTestSettings(t *testing.T, name string) *settings.SettingsService {
+func newVolumeWorkspaceTestSettings(t *testing.T, name string) *settingsInternal.SettingsService {
 	t.Helper()
 	gormDB, err := gorm.Open(sqlite.Open("file:"+name+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&settings.SettingVariable{}))
-	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
+	require.NoError(t, gormDB.AutoMigrate(&settingsInternal.SettingVariable{}))
+	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     &database.DB{DB: gormDB},
 		Config: &config.Config{},
-		Env:    settings.Env{},
+		Env:    settingsInternal.Env{},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -464,9 +464,9 @@ func TestUpdateVolumeWorkspaceRejectsChangedFileBeforeStaging(t *testing.T) {
 func TestVolumeBackup_ListResolvesDestinationName(t *testing.T) {
 	gormDB, err := gorm.Open(sqlite.Open("file:volume-backup-destination-name?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&VolumeBackup{}, &s3.S3Destination{}))
+	require.NoError(t, gormDB.AutoMigrate(&VolumeBackup{}, &s3Internal.S3Destination{}))
 	db := &database.DB{DB: gormDB}
-	destination := &s3.S3Destination{
+	destination := &s3Internal.S3Destination{
 		Name:            "Offsite",
 		Bucket:          "volume-backups",
 		Region:          "us-east-1",
@@ -483,13 +483,13 @@ func TestVolumeBackup_ListResolvesDestinationName(t *testing.T) {
 	}).Error)
 
 	settingsService := newVolumeTestSettingsService(t)
-	s3Destinations := s3.NewS3DestinationService(db, nil)
+	s3Destinations := s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{DB: db})
 	service := NewVolumeService(VolumeServiceParams{
 		Config:          &config.Config{},
 		DB:              db,
 		SettingsService: settingsService,
 		S3Destinations:  s3Destinations,
-		Repository:      backup.NewVolumeRepository(backup.VolumeRepositoryDependencies{Settings: settingsService, S3Destinations: s3Destinations}),
+		Repository:      backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Settings: settingsService, S3Destinations: s3Destinations}),
 	})
 	backups, _, err := service.backup.List(t.Context(), "app-data", pagination.QueryParams{})
 	require.NoError(t, err)
@@ -506,13 +506,13 @@ func TestVolumeBackup_HistoryIsScopedToEnvironment(t *testing.T) {
 	require.NoError(t, gormDB.AutoMigrate(&VolumeBackup{}))
 	db := &database.DB{DB: gormDB}
 	settingsService := newVolumeTestSettingsService(t)
-	s3Destinations := s3.NewS3DestinationService(db, nil)
+	s3Destinations := s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{DB: db})
 	service := NewVolumeService(VolumeServiceParams{
 		Config:          &config.Config{},
 		DB:              db,
 		SettingsService: settingsService,
 		S3Destinations:  s3Destinations,
-		Repository:      backup.NewVolumeRepository(backup.VolumeRepositoryDependencies{Settings: settingsService, S3Destinations: s3Destinations}),
+		Repository:      backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Settings: settingsService, S3Destinations: s3Destinations}),
 	})
 
 	managerCtx := t.Context()

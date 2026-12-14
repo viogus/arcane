@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,7 +32,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/dhi"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/startup"
@@ -49,13 +50,14 @@ type (
 		*mobyClient.Client
 
 		db              *database.DB
-		settingsService *settings.SettingsService
+		settingsService *settingsInternal.SettingsService
 		engineClient    *mobyClient.Client
 		eventBus        *bus.DockerEventBus
 		VolumeUsage     *docker.VolumeUsageCache
 		streamConnected *concurrency.Signal[struct{}]
 		inventory       atomic.Pointer[dockerInventory]
 		hostClients     map[string]*mobyClient.Client
+		diskUsage       atomic.Pointer[diskUsageSnapshot]
 
 		engine        compat.EngineCompatibilityInfo
 		clientVersion string
@@ -78,12 +80,14 @@ type (
 	dockerInventory struct {
 		containers atomic.Pointer[[]mobyContainer.Summary]
 		images     atomic.Pointer[[]mobyImage.Summary]
-		diskUsage  atomic.Pointer[diskUsageSnapshot]
 	}
 
 	diskUsageSnapshot struct {
-		fetchedAt time.Time
-		usage     mobyClient.DiskUsageResult
+		err        error
+		inventory  *dockerInventory
+		startedAt  time.Time
+		finishedAt time.Time
+		usage      mobyClient.DiskUsageResult
 	}
 
 	// Timeout selects the timeouts setting that bounds a Call.
@@ -104,12 +108,13 @@ const (
 	TimeoutSwarm
 )
 
-func NewDockerClientService(ctx context.Context, db *database.DB, settingsService *settings.SettingsService, opts ClientServiceOptions) *DockerClientService {
+func NewDockerClientService(ctx context.Context, db *database.DB, settingsService *settingsInternal.SettingsService, opts ClientServiceOptions) *DockerClientService {
 	service := &DockerClientService{
-		db:                  db,
-		settingsService:     settingsService,
-		eventBus:            bus.NewDockerEventBus(opts.EventBus),
-		VolumeUsage:         docker.NewVolumeUsageCache(docker.VolumeUsageCacheConfig{}),
+		db:              db,
+		settingsService: settingsService,
+		eventBus:        bus.NewDockerEventBus(opts.EventBus),
+		// Measuring volumes can take minutes on large hosts, far past Kit's 30s default.
+		VolumeUsage:         docker.NewVolumeUsageCache(docker.VolumeUsageCacheConfig{RefreshTimeout: timeouts.DefaultDockerDiskUsage}),
 		streamConnected:     concurrency.NewSignal[struct{}](),
 		localDockerDisabled: opts.LocalDockerDisabled,
 	}
@@ -614,28 +619,38 @@ func (s *DockerClientService) ListImages(ctx context.Context) ([]mobyImage.Summa
 
 func (s *DockerClientService) GetDiskUsage(ctx context.Context) (mobyClient.DiskUsageResult, error) {
 	inventory := s.inventoryForContext(ctx)
+	requestedAt := time.Now()
+	unchanged := func(last *diskUsageSnapshot, current *dockerInventory) bool {
+		return last != nil && last.err == nil && current != nil && last.inventory == current && time.Since(last.finishedAt) < dockerDiskUsageMaxAge
+	}
 	if inventory != nil {
-		if cached := inventory.diskUsage.Load(); cached != nil && time.Since(cached.fetchedAt) < dockerDiskUsageMaxAge {
-			return cached.usage, nil
+		if last := s.diskUsage.Load(); unchanged(last, inventory) {
+			return last.usage, nil
 		}
 	}
 	return s.ListCoalesced(ctx, &s.diskUsageFlight, fmt.Sprintf("%p", inventory), func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.DiskUsageResult, error) {
 		if inventory != nil {
 			s.diskUsageMu.Lock()
 			defer s.diskUsageMu.Unlock()
-		}
-		if err := ctx.Err(); err != nil {
-			return mobyClient.DiskUsageResult{}, err
-		}
-		current := s.inventoryForContext(ctx)
-		if current != nil {
-			if cached := current.diskUsage.Load(); cached != nil && time.Since(cached.fetchedAt) < dockerDiskUsageMaxAge {
-				return cached.usage, nil
+			last := s.diskUsage.Load()
+			if unchanged(last, s.inventoryForContext(ctx)) {
+				return last.usage, nil
+			}
+			if last != nil {
+				// A fetch that began after this request already saw every change the request could have, so the
+				// requests that queued behind one fetch share the next one instead of each running their own.
+				if last.startedAt.After(requestedAt) {
+					return last.usage, last.err
+				}
+				// Docker recomputes disk usage from scratch and keeps going after a cancelled request, so rest as
+				// long as the last fetch took: a busy host then spends at most half its time on it.
+				time.Sleep(time.Until(last.finishedAt.Add(last.finishedAt.Sub(last.startedAt))))
 			}
 		}
+		current := s.inventoryForContext(ctx)
 		usageCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultDockerDiskUsage)
 		defer cancel()
-		fetchedAt := time.Now()
+		startedAt := time.Now()
 		usage, err := FetchDiskUsage(usageCtx, dockerClient, mobyClient.DiskUsageOptions{
 			Containers: true,
 			Images:     true,
@@ -643,16 +658,17 @@ func (s *DockerClientService) GetDiskUsage(ctx context.Context) (mobyClient.Disk
 			BuildCache: true,
 			Verbose:    true,
 		})
-		if err != nil {
-			return mobyClient.DiskUsageResult{}, err
-		}
 		if current != nil {
-			current.diskUsage.Store(&diskUsageSnapshot{
-				fetchedAt: fetchedAt,
-				usage:     usage,
+			// Stored against the inventory read before the fetch, so a change during it is never served from the cache.
+			s.diskUsage.Store(&diskUsageSnapshot{
+				inventory:  current,
+				startedAt:  startedAt,
+				finishedAt: time.Now(),
+				usage:      usage,
+				err:        err,
 			})
 		}
-		return usage, nil
+		return usage, err
 	})
 }
 
@@ -689,12 +705,68 @@ func FetchDiskUsage(ctx context.Context, dockerClient *mobyClient.Client, option
 	if err := g.Wait(); err != nil {
 		return mobyClient.DiskUsageResult{}, err
 	}
+	images, err := normalizeDiskUsageImages(ctx, dockerClient, usage.Images)
+	if err != nil {
+		return mobyClient.DiskUsageResult{}, err
+	}
 
 	return mobyClient.DiskUsageResult{
 		Containers: kit.Ternary(options.Containers, mobyClient.ContainersDiskUsage{Items: containers.Items}, usage.Containers),
-		Images:     usage.Images,
+		Images:     images,
 		BuildCache: usage.BuildCache,
 		Volumes:    usage.Volumes,
+	}, nil
+}
+
+// normalizeDiskUsageImages rewrites Podman's disk usage rows, which repeat an image per name with a bare ID
+// and a repository-less tag ("<none>" when untagged), into one Docker-shaped row per image.
+func normalizeDiskUsageImages(ctx context.Context, dockerClient *mobyClient.Client, usage mobyClient.ImagesDiskUsage) (mobyClient.ImagesDiskUsage, error) {
+	if !slices.ContainsFunc(usage.Items, func(item mobyImage.Summary) bool { return !strings.Contains(item.ID, ":") }) {
+		return usage, nil
+	}
+	listed, err := dockerClient.ImageList(ctx, mobyClient.ImageListOptions{All: true})
+	if err != nil {
+		return mobyClient.ImagesDiskUsage{}, fmt.Errorf("failed to list images for disk usage: %w", err)
+	}
+	summaries := make(map[string]mobyImage.Summary, len(listed.Items))
+	for _, item := range listed.Items {
+		summaries[item.ID] = item
+	}
+	items := make([]mobyImage.Summary, 0, len(usage.Items))
+	seen := make(map[string]bool, len(usage.Items))
+	for _, item := range usage.Items {
+		id := item.ID
+		if !strings.Contains(id, ":") {
+			id = "sha256:" + id
+		}
+		summary, found := summaries[id]
+		// An image missing from the list has unknown names, so it is left out rather than treated as untagged.
+		if seen[id] || !found {
+			continue
+		}
+		seen[id] = true
+		//exhaustruct:enforce
+		items = append(items, mobyImage.Summary{
+			Containers:  item.Containers,
+			Created:     item.Created,
+			ID:          id,
+			Labels:      summary.Labels,
+			ParentID:    summary.ParentID,
+			Descriptor:  summary.Descriptor,
+			Manifests:   summary.Manifests,
+			RepoDigests: summary.RepoDigests,
+			RepoTags:    summary.RepoTags,
+			SharedSize:  item.SharedSize,
+			Size:        item.Size,
+		})
+	}
+	//exhaustruct:enforce
+	return mobyClient.ImagesDiskUsage{
+		ActiveCount: usage.ActiveCount,
+		TotalCount:  usage.TotalCount,
+		Reclaimable: usage.Reclaimable,
+		TotalSize:   usage.TotalSize,
+		Items:       items,
 	}, nil
 }
 

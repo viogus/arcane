@@ -21,7 +21,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/arcane/v3/pkg/rustic"
@@ -149,7 +149,7 @@ func (e *Engine) standaloneContext(ctx context.Context, binding Binding) (contex
 	if err := service.GetState(ctx, evidenceActorType, binding.RootID, &run.Outcome.Targets); err != nil && !errors.Is(err, actor.ErrStateNotFound) {
 		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("load instance %s progress: %w", binding.RootID, err))
 	}
-	ctx = activitylib.WithActivityBatchID(ctx, binding.RootID)
+	ctx = activity.WithActivityBatchID(ctx, binding.RootID)
 	if e.coordinator != nil {
 		ctx = e.coordinator.ScopeContext(ctx, run.EnvironmentID)
 		if run.EnvironmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
@@ -170,9 +170,9 @@ func classify(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, actor.ErrJobRejected), errors.Is(err, actor.ErrJobPermanentFailure):
 		return err
-	case errors.Is(context.Cause(ctx), activitylib.ErrCanceled):
+	case errors.Is(context.Cause(ctx), activity.ErrCanceled):
 		// A user cancel must not be redelivered.
-		return fmt.Errorf("%w: %w", actor.ErrJobPermanentFailure, activitylib.ErrCanceled)
+		return fmt.Errorf("%w: %w", actor.ErrJobPermanentFailure, activity.ErrCanceled)
 	case errors.Is(ctx.Err(), context.Canceled):
 		// Host shutdown: redeliver without spending an attempt.
 		return actor.ErrJobRejected

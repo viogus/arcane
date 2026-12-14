@@ -2,7 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { onDestroy } from 'svelte';
 
-	import MetricRing from '#lib/components/metric-ring.svelte';
+	import MetricRing, { getUsageTone } from '#lib/components/metric-ring.svelte';
 	import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { containerDetailQuery } from '#lib/query/containers.js';
@@ -14,7 +14,7 @@
 
 	import { ContainerStatsManager } from '../../../containers/components/container-stats-manager.svelte';
 	import ContainerStatsSync from '../../../containers/components/container-stats-sync.svelte';
-	import { getContainerStatusLabel, getStateBadgeVariant, getUsageTone } from '../../../containers/container-table.helpers';
+	import { getContainerStatusLabel, getStateBadgeVariant } from '../../../containers/container-table.helpers';
 	import DashboardPanel from '../dashboard-panel.svelte';
 	import ContainerWidgetLink from './container-widget-link.svelte';
 	import WidgetStatus from './widget-status.svelte';
@@ -79,7 +79,7 @@
 		return `${m.containers_stats_cpu_limit()}: ${limit} ${unit}`;
 	});
 
-	const cpuSeries = $derived(history.map((entry) => entry.cpuPercent));
+	const cpuSeries = $derived(history.map((entry) => entry.cpuPercent ?? 0));
 	const memorySeries = $derived(history.map((entry) => entry.memoryUsageBytes));
 	const rxSeries = $derived(rates(history, 'networkRxBytes'));
 	const txSeries = $derived(rates(history, 'networkTxBytes'));

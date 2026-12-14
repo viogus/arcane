@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/pressly/goose/v3"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	"getarcane.dev/arcane/v3/internal/database/migrations"
@@ -79,7 +79,7 @@ func TestInitialize_CreatesSQLiteDirectory(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	require.DirExists(t, filepath.Join(tempDir, "nested"))
-	require.NoDirExists(t, filepath.Join("var", "folders"))
+	require.DirNotExists(t, filepath.Join("var", "folders"))
 }
 
 func TestMigrateDatabase_BlocksDowngradeWithoutFlag(t *testing.T) {
@@ -358,7 +358,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 	for i, permission := range authz.AllPermissions() {
 		if slices.Contains([]string{
 			authz.PermGitOpsBidirectional, authz.PermProjectsJobsRun, authz.PermProjectsExport, authz.PermProjectsBackup, authz.PermProjectsRestore,
-		}, permission) {
+		}, permission) || strings.HasPrefix(permission, "variables:providers:") {
 			continue
 		}
 		id := fmt.Sprintf("c%d", i)
@@ -443,9 +443,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 		return out
 	}
 
-	// 126 is last here on purpose: the assertion below covers every permission the catalog knows,
-	// and projects:export only reaches existing roles once that grant migration has run.
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 126))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 137))
 	checker := expanded("image-updates:check", "image-updates:apply")
 	assert.Equal(t, map[string][]string{
 		"r1": {"containers:list"},
@@ -1887,4 +1885,278 @@ func TestMigration00131_GitOpsRedeployPolicyUpDown(t *testing.T) {
 	var hasCol int
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy'`).Scan(&hasCol))
 	assert.Zero(t, hasCol)
+}
+
+func TestMigration00130_BackupRepositoryStatsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-backup-repository-stats.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 132))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO backup_repository_stats (id, snapshot_count, stored_bytes, raw_bytes, logical_bytes) VALUES ('volumes:local', 3, 10, 25, 90)`)
+	require.NoError(t, err)
+	var stored, raw int64
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT stored_bytes, raw_bytes FROM backup_repository_stats WHERE id = 'volumes:local'`).Scan(&stored, &raw))
+	assert.Equal(t, int64(10), stored)
+	assert.Equal(t, int64(25), raw)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 131))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'backup_repository_stats'`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00133_PairedSwarmManagerUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-paired-manager.db")
+	rawDB.SetMaxOpenConns(1)
+	const column = `SELECT COUNT(*) FROM pragma_table_info('environments') WHERE name = 'paired_swarm_manager_id'`
+	var count int
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 135))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 134))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00132_SwarmAgentManagerUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-swarm-agent.db")
+	rawDB.SetMaxOpenConns(1)
+	const column = `SELECT COUNT(*) FROM pragma_table_info('environments') WHERE name = 'swarm_manager_node_id'`
+	var count int
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 134))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 133))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00131_MetricSamplesUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-metric-samples-migration.db")
+	rawDB.SetMaxOpenConns(1)
+	const countTables = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('host_metric_samples', 'container_metric_samples')`
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 133))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countTables).Scan(&count))
+	assert.Equal(t, 2, count)
+	const insertHost = `INSERT INTO host_metric_samples (id, sampled_at) VALUES (?, 1700000000)`
+	const insertContainer = `INSERT INTO container_metric_samples (id, container_id, sampled_at, project_id, cpu_percent) VALUES (?, ?, 1700000000, 'app', 12.5)`
+	_, err := rawDB.ExecContext(ctx, insertHost, "h1")
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, insertHost, "h2")
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+	_, err = rawDB.ExecContext(ctx, insertContainer, "s1", "c1")
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, insertContainer, "s2", "c1")
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+	_, err = rawDB.ExecContext(ctx, insertContainer, "s3", "c2")
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 132))
+	require.NoError(t, rawDB.QueryRowContext(ctx, countTables).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00137_ProjectRevisionsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-revisions.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 139))
+	var columns string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT group_concat(name, ',' ORDER BY seqno) FROM pragma_index_info('idx_project_revisions_project_created')`).Scan(&columns))
+	require.Equal(t, "project_id,created_at,id", columns)
+	_, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO projects (id, name, path, status) VALUES ('p', 'demo', '/demo', 'stopped')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO project_revisions (id, project_id, content, content_hash, created_by, source) VALUES ('r', 'p', 'services: {}', 'hash', 'admin', 'editor')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM projects WHERE id = 'p'`)
+	require.NoError(t, err)
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_revisions`).Scan(&count))
+	assert.Zero(t, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 138))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = 'project_revisions'`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00136_PatchedImageIDUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-patch.db")
+	rawDB.SetMaxOpenConns(1)
+	const column = `SELECT COUNT(*) FROM pragma_table_info('image_patches') WHERE name = 'patched_image_id'`
+	var count int
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 138))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 137))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration137_AddsProvidersAndGrantsFullAdmins(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-providers.db")
+	schemaObjects := func() int {
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master
+			WHERE (type = 'table' AND name IN ('providers', 'provider_environments'))
+				OR (type = 'index' AND name IN ('idx_providers_name', 'idx_provider_environments_env'))`).Scan(&count))
+		return count
+	}
+	providerPermissions := slices.DeleteFunc(authz.AllPermissions(), func(permission string) bool {
+		return !strings.HasPrefix(permission, "variables:providers:")
+	})
+	priorPermissions := slices.DeleteFunc(authz.AllPermissions(), func(permission string) bool {
+		return strings.HasPrefix(permission, "variables:providers:")
+	})
+	require.Len(t, providerPermissions, 6)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 136))
+	priorJSON, err := json.Marshal(priorPermissions)
+	require.NoError(t, err)
+	almostPermissions := append(slices.Clone(priorPermissions[1:]), "unknown:one")
+	almostJSON, err := json.Marshal(almostPermissions)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES
+		('admin', 'Custom admin', ?),
+		('almost', 'Almost admin', ?),
+		('editor', 'Editor-like', '["variables:list","variables:read","variables:create"]')`, string(priorJSON), string(almostJSON))
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES
+		('ka', 'Admin key', 'hash-ka', 'ka'),
+		('kn', 'Almost admin key', 'hash-kn', 'kn'),
+		('kv', 'Variables key', 'hash-kv', 'kv')`)
+	require.NoError(t, err)
+	for i, permission := range priorPermissions {
+		_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission) VALUES (?, 'ka', ?)`, fmt.Sprintf("ka%d", i), permission)
+		require.NoError(t, err)
+	}
+	for i, permission := range almostPermissions {
+		_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission) VALUES (?, 'kn', ?)`, fmt.Sprintf("kn%d", i), permission)
+		require.NoError(t, err)
+	}
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission) VALUES ('kv1', 'kv', 'variables:create')`)
+	require.NoError(t, err)
+	state := func() (admin, editor []string, adminKeyGrants, variablesKeyGrants int) {
+		for id, target := range map[string]*[]string{"admin": &admin, "editor": &editor} {
+			var raw string
+			require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = ?`, id).Scan(&raw))
+			require.NoError(t, json.Unmarshal([]byte(raw), target))
+		}
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_key_permissions WHERE api_key_id = 'ka' AND permission LIKE 'variables:providers:%'`).Scan(&adminKeyGrants))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_key_permissions WHERE api_key_id = 'kv' AND permission LIKE 'variables:providers:%'`).Scan(&variablesKeyGrants))
+		return admin, editor, adminKeyGrants, variablesKeyGrants
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 137))
+	assert.Equal(t, 4, schemaObjects())
+	admin, editor, adminKeyGrants, variablesKeyGrants := state()
+	assert.ElementsMatch(t, authz.AllPermissions(), admin, "full admins keep global admin status")
+	assert.NotContains(t, editor, "variables:providers:list")
+	assert.Equal(t, 6, adminKeyGrants)
+	assert.Zero(t, variablesKeyGrants)
+	var almostRole string
+	var almostKeyGrants int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'almost'`).Scan(&almostRole))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_key_permissions WHERE api_key_id = 'kn' AND permission LIKE 'variables:providers:%'`).Scan(&almostKeyGrants))
+	assert.NotContains(t, almostRole, "variables:providers:", "a role missing one prior permission is not a full admin")
+	assert.Zero(t, almostKeyGrants, "an API key missing one prior permission is not a full admin")
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO providers (id, created_at, name, kind, definition) VALUES ('p1', CURRENT_TIMESTAMP, 'vault', 'http', '{}')`)
+	require.NoError(t, err)
+	var lastKeys string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT last_keys FROM providers WHERE id = 'p1'`).Scan(&lastKeys))
+	assert.Equal(t, "[]", lastKeys)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO providers (id, created_at, name, kind, definition) VALUES ('p2', CURRENT_TIMESTAMP, 'vault', 'http', '{}')`)
+	require.Error(t, err, "provider names are unique")
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO webhooks (id, name, token_hash, token_prefix, target_type, target_id) VALUES ('w1', 'refresh', 'h1', 'p1', 'provider', 'p1')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 136))
+	assert.Zero(t, schemaObjects())
+	admin, _, adminKeyGrants, _ = state()
+	assert.ElementsMatch(t, priorPermissions, admin)
+	assert.Zero(t, adminKeyGrants)
+	var webhooks int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM webhooks WHERE target_type = 'provider'`).Scan(&webhooks))
+	assert.Zero(t, webhooks)
+}
+
+func TestMigration00138_GitCredentialsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-git-credentials.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 139))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO git_repositories (id,name,url,auth_type) VALUES ('repo','repo','https://example.org/repo','http')`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 140))
+	_, err = rawDB.ExecContext(ctx, `PRAGMA foreign_keys=ON;
+		INSERT INTO git_credentials (id,name,host,auth_type,secret) VALUES ('c','test','example.org','http','encrypted');
+		UPDATE git_repositories SET credential_id='c'`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM git_credentials`)
+	require.ErrorContains(t, err, "FOREIGN KEY")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 139))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM git_repositories WHERE id='repo'`).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('git_repositories') WHERE name='credential_id'`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00134_HostTemperaturesUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-host-temperatures-migration.db")
+	rawDB.SetMaxOpenConns(1)
+	const countCols = `SELECT COUNT(*) FROM pragma_table_info('host_metric_samples') WHERE name IN ('cpu_temperature', 'memory_temperature', 'disk_temperature')`
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 136))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countCols).Scan(&count))
+	assert.Equal(t, 3, count)
+
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO host_metric_samples (id, sampled_at, cpu_temperature, memory_temperature, disk_temperature) VALUES ('h1', 1700000000, 52.5, 38.0, 41.2)`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 135))
+	require.NoError(t, rawDB.QueryRowContext(ctx, countCols).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00140_GitOpsDriftUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-gitops-drift.db")
+	rawDB.SetMaxOpenConns(1)
+	const columns = `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name IN ('managed_hashes', 'deployed_services', 'drift')`
+	var count int
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 142))
+	require.NoError(t, rawDB.QueryRowContext(ctx, columns).Scan(&count))
+	assert.Equal(t, 3, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 141))
+	require.NoError(t, rawDB.QueryRowContext(ctx, columns).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00139_WebhookTargetsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "webhook-targets.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 139))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO webhooks (id, name, token_hash, token_prefix, target_type, target_id) VALUES ('w', 'old', 'hash', 'prefix', 'project', 'p')`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 141))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM webhooks WHERE token_hash = 'hash' AND target_id = 'p'
+		AND targets = '{"targetMode":"selected"}' AND user_id = '' AND api_key_id = ''`).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 139))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('webhooks') WHERE name IN ('targets', 'user_id', 'api_key_id')`).Scan(&count))
+	assert.Zero(t, count)
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -33,8 +34,8 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/role"
-	"getarcane.dev/arcane/v3/internal/settings"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -55,11 +56,11 @@ type (
 
 	UserService struct {
 		db                   *database.DB
-		roleService          *role.RoleService
+		roleService          *roleInternal.RoleService
 		argon2Params         *Argon2Params
 		argon2Slots          chan struct{}
 		revokeSessionsExcept func(context.Context, *gorm.DB, string, string) error
-		settingsService      *settings.SettingsService
+		settingsService      *settingsInternal.SettingsService
 		userCache            *cache.Cache[string, User]
 		cacheGen             atomic.Uint64
 		cacheFillMu          sync.Mutex
@@ -67,8 +68,8 @@ type (
 
 	UserServiceParams struct {
 		DB                   *database.DB
-		RoleService          *role.RoleService
-		SettingsService      *settings.SettingsService
+		RoleService          *roleInternal.RoleService
+		SettingsService      *settingsInternal.SettingsService
 		RevokeSessionsExcept func(context.Context, *gorm.DB, string, string) error
 	}
 
@@ -100,21 +101,27 @@ const (
 )
 
 var (
-	ErrCannotRemoveLastAdmin = errors.New("cannot remove the last admin user")
-	ErrUsernameRequired      = errors.New("username is required")
-	ErrUsernameTaken         = errors.New("username already in use")
-	ErrEmailTaken            = common.Classify(common.ErrConflict, errors.New("email already in use"))
-	ErrEmailChangeBlocked    = common.Classify(common.ErrForbidden, errors.New("email cannot be changed while OIDC account merging is enabled"))
-	ErrInsufficientPrivilege = errors.New("insufficient privilege to modify this user")
-	ErrLdapManaged           = common.Classify(common.ErrForbidden, errors.New("this account is managed by LDAP; change it in the directory"))
-	ErrLdapUserNotDisabled   = common.Classify(common.ErrForbidden, errors.New("LDAP users must be disabled before they can be deleted"))
-	ErrBackdropTooLarge      = common.Classify(common.ErrValidation, fmt.Errorf("background image must be %d MB or smaller", BackdropMaxBytes>>20))
-	ErrBackdropUnsupported   = common.Classify(common.ErrValidation, errors.New("unsupported image format: only PNG, JPEG and WebP are accepted"))
+	ErrCannotRemoveLastAdmin  = errors.New("cannot remove the last admin user")
+	ErrUsernameRequired       = errors.New("username is required")
+	ErrUsernameTaken          = errors.New("username already in use")
+	ErrEmailTaken             = common.Classify(common.ErrConflict, errors.New("email already in use"))
+	ErrEmailChangeBlocked     = common.Classify(common.ErrForbidden, errors.New("email cannot be changed while OIDC account merging is enabled"))
+	ErrInsufficientPrivilege  = errors.New("insufficient privilege to modify this user")
+	ErrLdapManaged            = common.Classify(common.ErrForbidden, errors.New("this account is managed by LDAP; change it in the directory"))
+	ErrServiceAccountPassword = common.Classify(common.ErrForbidden, errors.New("service accounts cannot have local passwords"))
+	ErrLdapUserNotDisabled    = common.Classify(common.ErrForbidden, errors.New("LDAP users must be disabled before they can be deleted"))
+	ErrBackdropTooLarge       = common.Classify(common.ErrValidation, fmt.Errorf("background image must be %d MB or smaller", BackdropMaxBytes>>20))
+	ErrBackdropUnsupported    = common.Classify(common.ErrValidation, errors.New("unsupported image format: only PNG, JPEG and WebP are accepted"))
 )
 
 func DefaultArgon2Params() *Argon2Params {
+	memory := uint32(64 * 1024)
+	if testing.Testing() {
+		// Exercise real Argon2 hashes without allocating 64 MiB per fixture.
+		memory = 1024
+	}
 	return &Argon2Params{
-		memory:      64 * 1024,
+		memory:      memory,
 		iterations:  3,
 		parallelism: 2,
 		saltLength:  16,
@@ -488,6 +495,12 @@ func ensureEmailAvailable(tx *gorm.DB, userID string, email *string) error {
 	if kit.FromPtr(email) == "" {
 		return nil
 	}
+	// The email index is not unique, so serialize concurrent claims of the same address until commit.
+	if tx.Name() == "postgres" {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(LOWER(?)))", *email).Error; err != nil {
+			return fmt.Errorf("failed to lock email: %w", err)
+		}
+	}
 	var ids []string
 	if err := tx.Model(&User{}).
 		Where("LOWER(email) = LOWER(?) AND id <> ?", *email, userID).
@@ -586,6 +599,9 @@ func (s *UserService) SetPasswordAndRevokeSessionsExcept(ctx context.Context, lo
 			}
 			return fmt.Errorf("failed to load user for password reset: %w", loadPasswordResetUserErr)
 		}
+		if updatedUser.IsServiceAccount {
+			return ErrServiceAccountPassword
+		}
 		if updatedUser.LdapID != nil && s.settingsService.GetBoolSetting(ctx, "ldapEnabled") {
 			return ErrLdapManaged
 		}
@@ -618,14 +634,28 @@ func (s *UserService) AttachOidcSubjectTransactional(ctx context.Context, userID
 			return fmt.Errorf("failed to load user for OIDC merge: %w", err)
 		}
 
+		if u.Disabled {
+			return common.ErrUserDisabled
+		}
+
 		if current := kit.FromPtr(u.OidcSubjectId); current != "" && current != subject {
 			return common.Classify(common.ErrConflict, errors.New("user already linked to another OIDC subject"))
 		}
 
 		u.OidcSubjectId = new(subject)
 
+		previousEmail := u.Email
 		if updateFn != nil {
 			updateFn(&u)
+		}
+
+		if nextEmail := kit.FromPtr(u.Email); nextEmail != "" && !strings.EqualFold(kit.FromPtr(previousEmail), nextEmail) {
+			if emailErr := ensureEmailAvailable(tx, u.ID, u.Email); errors.Is(emailErr, ErrEmailTaken) {
+				slog.WarnContext(ctx, "Skipping OIDC email update because email is already used by another user", "userId", userID, "email", nextEmail)
+				u.Email = previousEmail
+			} else if emailErr != nil {
+				return emailErr
+			}
 		}
 
 		if err := normalization.Normalize(&u); err != nil {
@@ -756,17 +786,17 @@ func (s *UserService) grantDefaultAdminRole(ctx context.Context, adminUserID str
 			return nil
 		}
 	}
-	manual := make([]role.UserRoleAssignment, 0, len(assignments)+1)
+	manual := make([]roleInternal.UserRoleAssignment, 0, len(assignments)+1)
 	for _, a := range assignments {
-		if a.Source == role.RoleAssignmentSourceManual {
-			manual = append(manual, role.UserRoleAssignment{RoleID: a.RoleID, EnvironmentID: a.EnvironmentID})
+		if a.Source == roleInternal.RoleAssignmentSourceManual {
+			manual = append(manual, roleInternal.UserRoleAssignment{RoleID: a.RoleID, EnvironmentID: a.EnvironmentID})
 		}
 	}
-	manual = append(manual, role.UserRoleAssignment{
+	manual = append(manual, roleInternal.UserRoleAssignment{
 		RoleID:        authz.BuiltInRoleAdmin,
 		EnvironmentID: nil,
 	})
-	if setUserAssignmentsErr := s.roleService.ReplaceUserAssignments(ctx, adminUserID, role.RoleAssignmentSourceManual, manual); setUserAssignmentsErr != nil {
+	if setUserAssignmentsErr := s.roleService.ReplaceUserAssignments(ctx, adminUserID, roleInternal.RoleAssignmentSourceManual, manual); setUserAssignmentsErr != nil {
 		return fmt.Errorf("failed to grant default admin global role: %w", setUserAssignmentsErr)
 	}
 	slog.InfoContext(ctx, "Default admin granted global Admin role assignment", "userId", adminUserID)
@@ -895,8 +925,13 @@ func (s *UserService) toUserResponseDto(ctx context.Context, u User) types.User 
 	if rows, err := s.roleService.ListUserAssignments(ctx, u.ID); err == nil {
 		dto.RoleAssignments = make([]types.RoleAssignmentSummary, len(rows))
 		for i, r := range rows {
+			var roleName string
+			if r.Role != nil {
+				roleName = r.Role.Name
+			}
 			dto.RoleAssignments[i] = types.RoleAssignmentSummary{
 				RoleID:        r.RoleID,
+				RoleName:      roleName,
 				EnvironmentID: r.EnvironmentID,
 				ResourceType:  r.ResourceType,
 				ResourceID:    r.ResourceID,

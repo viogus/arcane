@@ -25,15 +25,15 @@ import (
 	"kit.getarcane.app/concurrency"
 
 	"getarcane.dev/arcane/v3/internal/common"
-	"getarcane.dev/arcane/v3/internal/settings"
-	"getarcane.dev/arcane/v3/pkg/projects"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/types/v3"
 )
 
 type (
 	UploadService struct {
 		locks           concurrency.KeyedMutex
-		settingsService *settings.SettingsService
+		settingsService *settingsInternal.SettingsService
 		root            string
 	}
 
@@ -65,7 +65,7 @@ const (
 
 var uploadIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
-func NewUploadService(settingsService *settings.SettingsService) *UploadService {
+func NewUploadService(settingsService *settingsInternal.SettingsService) *UploadService {
 	return &UploadService{
 		settingsService: settingsService,
 		root:            filepath.Join(os.TempDir(), "arcane-uploads"),
@@ -136,7 +136,7 @@ func (s *UploadService) budget(ctx context.Context, kind string) (budget, reserv
 	if err = (acfs.Host{}).MkdirAll(ctx, s.root, 0o700); err != nil {
 		return 0, 0, false, fmt.Errorf("create upload root: %w", err)
 	}
-	budget, reserve, err = projects.FreeSpaceBudget(ctx, s.root)
+	budget, reserve, err = paths.FreeSpaceBudget(ctx, s.root)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("check free space for the upload: %w", err)
 	}

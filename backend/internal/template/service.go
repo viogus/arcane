@@ -39,10 +39,11 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/logging"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
 )
@@ -66,7 +67,7 @@ type (
 		httpClient      *http.Client
 		safeHTTPClient  *http.Client
 		lookupIP        httpx.LookupIPFunc
-		settingsService *settings.SettingsService
+		settingsService *settingsInternal.SettingsService
 
 		remoteCache       *cache.Cache[uint64, []ComposeTemplate]
 		registryFetchMeta map[string]*registryFetchMeta
@@ -92,7 +93,7 @@ const (
 
 var errRemoteCacheInvalidated = errors.New("remote template cache invalidated")
 
-func NewTemplateService(ctx context.Context, db *database.DB, httpClient *http.Client, settingsService *settings.SettingsService) *TemplateService {
+func NewTemplateService(ctx context.Context, db *database.DB, httpClient *http.Client, settingsService *settingsInternal.SettingsService) *TemplateService {
 	revalidationCtx := context.WithoutCancel(ctx)
 	var service *TemplateService
 	service = &TemplateService{
@@ -287,7 +288,7 @@ func (s *TemplateService) GetTemplate(ctx context.Context, id string) (*ComposeT
 
 func (s *TemplateService) CreateTemplate(ctx context.Context, template *ComposeTemplate) error {
 	if err := normalization.Normalize(template); err != nil {
-		return err
+		return common.Classify(common.ErrValidation, err)
 	}
 	if template.Name == "" {
 		return common.Classify(common.ErrValidation, errors.New("template name is required"))
@@ -329,7 +330,7 @@ func (s *TemplateService) UpdateTemplate(ctx context.Context, id string, req typ
 			EnvContent:  kit.Ternary(submitted["envContent"], req.EnvContent, existing.EnvContent),
 		}
 		if err := normalization.Normalize(&updates); err != nil {
-			return err
+			return common.Classify(common.ErrValidation, err)
 		}
 		if updates.Name == "" {
 			return common.Classify(common.ErrValidation, errors.New("template name is required"))
@@ -405,7 +406,7 @@ func (s *TemplateService) DeleteTemplate(ctx context.Context, id string) error {
 }
 
 func (s *TemplateService) importedTemplateFolder(ctx context.Context, tpl *ComposeTemplate) (baseDir, folder, composePath string, err error) {
-	baseDir, err = projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	baseDir, err = paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return "", "", "", fmt.Errorf("failed to get templates directory: %w", err)
 	}
@@ -480,7 +481,7 @@ func writeImportedTemplateFiles(ctx context.Context, folderPath, composePath, co
 }
 
 func (s *TemplateService) readDefaultTemplate(ctx context.Context, fileName string) (string, error) {
-	baseDir, err := projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	baseDir, err := paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return "", fmt.Errorf("failed to get templates directory: %w", err)
 	}
@@ -519,7 +520,7 @@ func (s *TemplateService) GetSwarmStackEnvTemplate(ctx context.Context) string {
 }
 
 func (s *TemplateService) SaveComposeTemplate(ctx context.Context, content string) error {
-	baseDir, err := projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	baseDir, err := paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return fmt.Errorf("failed to get templates directory: %w", err)
 	}
@@ -536,7 +537,7 @@ func (s *TemplateService) GetEnvTemplate(ctx context.Context) string {
 }
 
 func (s *TemplateService) SaveEnvTemplate(ctx context.Context, content string) error {
-	baseDir, err := projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	baseDir, err := paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return fmt.Errorf("failed to get templates directory: %w", err)
 	}
@@ -961,7 +962,7 @@ func (s *TemplateService) DownloadTemplate(ctx context.Context, remoteTemplate *
 
 	base := cmp.Or(projects.Slugify(remoteTemplate.Name), projects.Slugify(remoteTemplate.ID[strings.LastIndex(remoteTemplate.ID, ":")+1:]), "template-"+uuid.New().String())
 
-	templatesDir, err := projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	templatesDir, err := paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return nil, fmt.Errorf("ensure templates dir: %w", err)
 	}
@@ -1125,7 +1126,7 @@ func (s *TemplateService) SyncLocalTemplatesFromFilesystem(ctx context.Context) 
 		logging.EndSpan(span, err)
 	}()
 
-	dir, err := projects.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
+	dir, err := paths.GetTemplatesDirectory(ctx, strings.TrimSpace(s.settingsService.GetStringSetting(ctx, "templatesDirectory")))
 	if err != nil {
 		return fmt.Errorf("ensure templates dir: %w", err)
 	}

@@ -40,18 +40,18 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/image"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	"getarcane.dev/arcane/v3/internal/s3"
+	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	"getarcane.dev/arcane/v3/internal/scheduler/schedule"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/rustic"
-	s3util "getarcane.dev/arcane/v3/pkg/s3"
+	"getarcane.dev/arcane/v3/pkg/s3"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
@@ -128,12 +128,16 @@ type (
 	}
 
 	Engine struct {
-		imageService *image.ImageService
+		imageService *imageInternal.ImageService
 		admission    *runs.Admission
+		db           *database.DB
 		repositories map[string]chan struct{}
+		queuedStats  map[string]*queuedStats
 		// held parks admission a manual start won until the run that won it takes it over.
 		held      map[types.SchedulerAdmissionKey]heldLease
 		Authorize func(context.Context, types.BackupRequester) error
+		ctx       context.Context
+		cancel    context.CancelFunc
 		mu        sync.Mutex
 		// backupsDisabled reports ARCANE_BACKUPS_DISABLED: every entry point short-circuits to
 		// rustic.ErrDisabled instead of touching the helper image.
@@ -194,8 +198,8 @@ type (
 	}
 
 	RemoteCheck struct {
-		S3Destinations *s3.S3DestinationService
-		Settings       *settings.SettingsService
+		S3Destinations *s3Internal.S3DestinationService
+		Settings       *settingsInternal.SettingsService
 		Reschedule     func(ctx context.Context, policy *Policy)
 		Root           string
 		Tables         []string
@@ -210,8 +214,8 @@ type (
 	VolumeRepositoryDependencies struct {
 		Docker           *dockerInternal.DockerClientService
 		Engine           *Engine
-		Settings         *settings.SettingsService
-		S3Destinations   *s3.S3DestinationService
+		Settings         *settingsInternal.SettingsService
+		S3Destinations   *s3Internal.S3DestinationService
 		RecoveryKeys     *RecoveryKeyStore
 		BackupVolumeName string
 		EncryptionKey    string
@@ -230,7 +234,7 @@ type (
 
 	DestinationRequest struct {
 		Class           error
-		S3Destinations  *s3.S3DestinationService
+		S3Destinations  *s3Internal.S3DestinationService
 		Domain          string
 		Destination     string
 		S3DestinationID string
@@ -284,6 +288,7 @@ const (
 	VolumeRoot                     = "arcane-volume-backups"
 	EnvironmentSystemRoot          = "arcane-environment-recovery"
 	rusticRepositoryMissingMessage = "No repository config file found"
+	rusticWrongPasswordMessage     = "No suitable key found"
 	DeletionBatchSize              = 500
 	dataDirectory                  = "data"
 
@@ -308,6 +313,7 @@ var (
 	ErrRemoteRepositoryMissing = errors.New("S3 backup storage is missing")
 	ErrRemoteOnlyDisabled      = errors.New("the policy's only destination is missing its S3 repository, so the policy was disabled")
 	ErrRepositoryMissing       = errors.New("the backup repository does not exist")
+	ErrWrongRepositoryPassword = errors.New("the key does not open the backup repository")
 
 	VolumeRepositoryTables = []string{"volume_backups", "project_backups"}
 )
@@ -354,13 +360,18 @@ func NewResourceRequester(ctx context.Context, requestedBy types.Actor, environm
 	}
 }
 
-func NewEngine(admission *runs.Admission, imageService *image.ImageService, authorize func(context.Context, types.BackupRequester) error, backupsDisabled bool) *Engine {
+func NewEngine(admission *runs.Admission, imageService *imageInternal.ImageService, db *database.DB, authorize func(context.Context, types.BackupRequester) error, backupsDisabled bool) *Engine {
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:forbidigo // Queued stats refreshes outlive requests and stop with the engine.
 	return &Engine{
 		imageService:    imageService,
 		admission:       admission,
+		db:              db,
 		Authorize:       authorize,
 		backupsDisabled: backupsDisabled,
+		ctx:             ctx,
+		cancel:          cancel,
 		repositories:    make(map[string]chan struct{}),
+		queuedStats:     make(map[string]*queuedStats),
 		held:            make(map[types.SchedulerAdmissionKey]heldLease),
 	}
 }
@@ -426,6 +437,11 @@ func (e *Engine) Stop(ctx context.Context) error {
 	e.mu.Lock()
 	held := e.held
 	e.held = make(map[types.SchedulerAdmissionKey]heldLease)
+	e.cancel()
+	for id, queued := range e.queuedStats {
+		queued.timer.Stop()
+		delete(e.queuedStats, id)
+	}
 	e.mu.Unlock()
 	for _, held := range held {
 		held.lease.Release(ctx)
@@ -453,6 +469,7 @@ func (e *Engine) CreateSnapshot(ctx context.Context, dockerClient *mobyClient.Cl
 	if decoded.ID == "" {
 		return Snapshot{}, errors.New("rustic did not return a snapshot ID")
 	}
+	e.queueStats(ctx, dockerClient, repository, password)
 	return Snapshot{ID: decoded.ID, Size: decoded.Summary.TotalBytesProcessed}, nil
 }
 
@@ -702,6 +719,9 @@ func (e *Engine) ListSnapshots(ctx context.Context, dockerClient *mobyClient.Cli
 	if err != nil && strings.Contains(err.Error(), rusticRepositoryMissingMessage) {
 		return nil, fmt.Errorf("%w: %w", ErrRepositoryMissing, err)
 	}
+	if err != nil && strings.Contains(err.Error(), rusticWrongPasswordMessage) {
+		return nil, fmt.Errorf("%w: %w", ErrWrongRepositoryPassword, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -789,7 +809,7 @@ func (e *Engine) ForgetSnapshots(ctx context.Context, dockerClient *mobyClient.C
 		requested = append(requested, strings.ToLower(id))
 	}
 	requested = kit.Unique(requested)
-	unlock, err := e.lockRepository(ctx, repository.ID)
+	_, unlock, err := e.lockRepository(ctx, repository.ID, true)
 	if err != nil {
 		return err
 	}
@@ -820,9 +840,13 @@ func (e *Engine) ForgetSnapshots(ctx context.Context, dockerClient *mobyClient.C
 		return nil
 	}
 	if len(listed) == 0 {
-		_, err = e.runContainer(ctx, dockerClient, repository, password, []string{"prune"})
-		return err
+		if _, err = e.runContainer(ctx, dockerClient, repository, password, []string{"prune"}); err != nil {
+			return err
+		}
+		e.queueStats(ctx, dockerClient, repository, password)
+		return nil
 	}
+	defer e.queueStats(ctx, dockerClient, repository, password)
 	batches := slices.Collect(slices.Chunk(listed, DeletionBatchSize))
 	for i, batch := range batches {
 		command := slices.Concat([]string{"forget"}, kit.Ternary(i == len(batches)-1, []string{"--prune"}, nil), []string{"--"}, batch)
@@ -837,8 +861,11 @@ func (e *Engine) ChangeRepositoryPassword(ctx context.Context, dockerClient *mob
 	if strings.TrimSpace(newPassword) == "" {
 		return errors.New("new repository password is required")
 	}
-	_, err := e.run(ctx, dockerClient, repository, currentPassword, []string{"key", "password", "--new-password", newPassword})
-	return err
+	if _, err := e.run(ctx, dockerClient, repository, currentPassword, []string{"key", "password", "--new-password", newPassword}); err != nil {
+		return err
+	}
+	e.queueStats(ctx, dockerClient, repository, newPassword)
+	return nil
 }
 
 func (e *Engine) RekeyRepository(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, newPassword string, currentPasswords ...string) (string, error) {
@@ -931,7 +958,7 @@ func (e *Engine) run(ctx context.Context, dockerClient *mobyClient.Client, repos
 	if e.backupsDisabled {
 		return "", rustic.ErrDisabled
 	}
-	unlock, err := e.lockRepository(ctx, repository.ID)
+	_, unlock, err := e.lockRepository(ctx, repository.ID, true)
 	if err != nil {
 		return "", err
 	}
@@ -1065,12 +1092,12 @@ func AcceptedBackupID(run types.SchedulerRun) string {
 	return strings.TrimPrefix(run.Outcome.Targets[index].ID, "accepted:")
 }
 
-func (e *Engine) lockRepository(ctx context.Context, id string) (func(), error) {
+func (e *Engine) lockRepository(ctx context.Context, id string, wait bool) (context.Context, func(), error) {
 	if strings.TrimSpace(id) == "" {
-		return nil, errors.New("backup repository ID is required")
+		return nil, nil, errors.New("backup repository ID is required")
 	}
 	if ctx.Value(heldRepository{engine: e, id: id}) != nil {
-		return func() {}, nil
+		return ctx, func() {}, nil
 	}
 	e.mu.Lock()
 	lock := e.repositories[id]
@@ -1081,25 +1108,32 @@ func (e *Engine) lockRepository(ctx context.Context, id string) (func(), error) 
 	e.mu.Unlock()
 	select {
 	case lock <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	default:
+		if !wait {
+			return nil, nil, ErrRepositoryBusy
+		}
+		select {
+		case lock <- struct{}{}:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		<-lock
-		return nil, err
+		return nil, nil, err
 	}
-	return func() { <-lock }, nil
+	return context.WithValue(ctx, heldRepository{engine: e, id: id}, true), sync.OnceFunc(func() { <-lock }), nil
 }
 
 func (e *Engine) HoldRepository(ctx context.Context, id string) (context.Context, func(), error) {
-	unlock, err := e.lockRepository(ctx, id)
-	if err != nil {
-		return nil, nil, err
-	}
-	return context.WithValue(ctx, heldRepository{engine: e, id: id}, true), sync.OnceFunc(unlock), nil
+	return e.lockRepository(ctx, id, true)
 }
 
-func ValidatePolicyUpdate(ctx context.Context, domain string, update types.UpdateBackupPolicy, s3Service *s3.S3DestinationService) (types.UpdateBackupPolicy, error) {
+func (e *Engine) TryHoldRepository(ctx context.Context, id string) (context.Context, func(), error) {
+	return e.lockRepository(ctx, id, false)
+}
+
+func ValidatePolicyUpdate(ctx context.Context, domain string, update types.UpdateBackupPolicy, s3Service *s3Internal.S3DestinationService) (types.UpdateBackupPolicy, error) {
 	normalized, err := schedule.Normalize(update.Schedule, domain+" backup")
 	if err != nil {
 		return update, common.Classify(common.ErrValidation, &types.FieldError{Field: "schedule", Err: err})
@@ -1130,7 +1164,7 @@ func ValidatePolicyUpdate(ctx context.Context, domain string, update types.Updat
 	}, nil
 }
 
-func RemoteSnapshotChecker(ctx context.Context, destinations *s3.S3DestinationService) func(destinationID, root, snapshotID string) *bool {
+func RemoteSnapshotChecker(ctx context.Context, destinations *s3Internal.S3DestinationService) func(destinationID, root, snapshotID string) *bool {
 	checked := make(map[string]*types.BackupRepositoryObservation)
 	deadline := time.Now().Add(10 * time.Second)
 	return func(destinationID, root, snapshotID string) *bool {
@@ -1147,7 +1181,7 @@ func RemoteSnapshotChecker(ctx context.Context, destinations *s3.S3DestinationSe
 			if err != nil {
 				return nil
 			}
-			result, err := s3util.CheckRepository(checkCtx, configuration, root, snapshotID)
+			result, err := s3.CheckRepository(checkCtx, configuration, root, snapshotID)
 			if err != nil {
 				return nil
 			}
@@ -1161,14 +1195,14 @@ func RemoteSnapshotChecker(ctx context.Context, destinations *s3.S3DestinationSe
 	}
 }
 
-func CheckRemoteRepository(ctx context.Context, destinations *s3.S3DestinationService, destinationID, root string) (types.BackupRepositoryObservation, error) {
+func CheckRemoteRepository(ctx context.Context, destinations *s3Internal.S3DestinationService, destinationID, root string) (types.BackupRepositoryObservation, error) {
 	configuration, err := destinations.Configuration(ctx, destinationID)
 	if err != nil {
 		return types.BackupRepositoryObservation{}, err
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s3util.CheckRepository(checkCtx, configuration, root, "")
+	return s3.CheckRepository(checkCtx, configuration, root, "")
 }
 
 func DisableMissingRemote(remoteErr error, localEnabled bool, s3Enabled, enabled *bool, save func(field string) (bool, error)) (bool, error) {
@@ -1433,12 +1467,12 @@ func (p *Policies) Schedule(policyID, fallback string) func(context.Context) str
 	}
 }
 
-func CheckScheduledRemote(ctx context.Context, db *database.DB, destinations *s3.S3DestinationService, req ScheduledRemoteRequest) error {
+func CheckScheduledRemote(ctx context.Context, db *database.DB, destinations *s3Internal.S3DestinationService, req ScheduledRemoteRequest) error {
 	result, err := CheckRemoteRepository(ctx, destinations, req.DestinationID, req.Root)
 	if err != nil || result.Available {
 		return err
 	}
-	if result.Reason == s3util.RepositoryReasonMissingRepository {
+	if result.Reason == s3.RepositoryReasonMissingRepository {
 		var retained int64
 		for _, table := range req.Tables {
 			var count int64
@@ -1705,6 +1739,38 @@ func (r *VolumeRepository) Remote(ctx context.Context, destinationID, instanceID
 	}, nil
 }
 
+func AllRepositories(
+	ctx context.Context,
+	destinations *s3Internal.S3DestinationService,
+	local Repository,
+	remote func(ctx context.Context, destinationID string) (Repository, error),
+) ([]Repository, error) {
+	list, err := destinations.ListAllS3Destinations(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list S3 destinations: %w", err)
+	}
+	repositories := make([]Repository, 1, 1+len(list))
+	repositories[0] = local
+	for _, destination := range list {
+		repo, remoteErr := remote(ctx, destination.ID)
+		if remoteErr != nil {
+			return nil, remoteErr
+		}
+		repositories = append(repositories, repo)
+	}
+	return repositories, nil
+}
+
+func (r *VolumeRepository) Repositories(ctx context.Context, dockerClient *mobyClient.Client, opts LocalRepositoryOptions) ([]Repository, error) {
+	local, err := r.Local(ctx, dockerClient, opts)
+	if err != nil {
+		return nil, err
+	}
+	return AllRepositories(ctx, r.deps.S3Destinations, local, func(ctx context.Context, destinationID string) (Repository, error) {
+		return r.Remote(ctx, destinationID, "")
+	})
+}
+
 func (r *VolumeRepository) Password(ctx context.Context, dockerClient *mobyClient.Client, repositories ...Repository) (string, error) {
 	key, err := r.deps.RecoveryKeys.Get(ctx, RecoveryKeyConfigID)
 	if errors.Is(err, ErrRecoveryKeyNotConfigured) {
@@ -1761,21 +1827,9 @@ func (r *VolumeRepository) Rekey(ctx context.Context, previousKey, newKey string
 	if err != nil {
 		return err
 	}
-	local, err := r.Local(ctx, dockerClient, LocalRepositoryOptions{})
+	repositories, err := r.Repositories(ctx, dockerClient, LocalRepositoryOptions{})
 	if err != nil {
 		return err
-	}
-	repositories := []Repository{local}
-	destinations, listErr := r.deps.S3Destinations.ListAllS3Destinations(ctx)
-	if listErr != nil {
-		return fmt.Errorf("failed to list S3 destinations for re-key: %w", listErr)
-	}
-	for _, destination := range destinations {
-		remote, remoteErr := r.Remote(ctx, destination.ID, "")
-		if remoteErr != nil {
-			return remoteErr
-		}
-		repositories = append(repositories, remote)
 	}
 	if rekeyErr := r.deps.Engine.RekeyRepositories(ctx, dockerClient, repositories, newKey, previousKey, r.legacyPassword); rekeyErr != nil {
 		return rekeyErr
