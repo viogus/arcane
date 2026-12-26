@@ -2,6 +2,7 @@ package gitrepo
 
 import (
 	"context"
+	"errors"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -78,6 +79,14 @@ func (h *GitRepositoryHandler) ListCredentials(ctx context.Context, _ *struct{})
 		return nil, handlerutil.APIError(err)
 	}
 	return handlerutil.OK(data), nil
+}
+
+func (h *GitRepositoryHandler) CredentialPublicKey(ctx context.Context, input *CredentialInput) (*handlerutil.Out[string], error) {
+	key, err := h.repoService.CredentialPublicKey(ctx, input.ID)
+	if err != nil {
+		return nil, handlerutil.APIError(err)
+	}
+	return handlerutil.OK(key), nil
 }
 
 func (h *GitRepositoryHandler) CreateCredential(ctx context.Context, input *CreateCredentialInput) (*handlerutil.Out[types.GitCredential], error) {
@@ -229,6 +238,9 @@ func (h *GitRepositoryHandler) TestRepository(ctx context.Context, input *GitRep
 	actor := handlerutil.CurrentActor(ctx)
 
 	if err := h.repoService.TestConnection(ctx, input.ID, input.Branch, actor); err != nil {
+		if errors.Is(err, common.ErrNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
 		return nil, huma.Error400BadRequest("Failed to test git repository connection: " + err.Error())
 	}
 
@@ -238,7 +250,10 @@ func (h *GitRepositoryHandler) TestRepository(ctx context.Context, input *GitRep
 func (h *GitRepositoryHandler) ListBranches(ctx context.Context, input *ListBranchesInput) (*handlerutil.Out[types.GitBranchesResponse], error) {
 	branches, err := h.repoService.ListBranches(ctx, input.ID)
 	if err != nil {
-		return nil, huma.Error400BadRequest("Failed to test git repository connection: " + err.Error())
+		if errors.Is(err, common.ErrNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, huma.Error400BadRequest("Failed to list git repository branches: " + err.Error())
 	}
 
 	return &handlerutil.Out[types.GitBranchesResponse]{
@@ -258,7 +273,10 @@ func (h *GitRepositoryHandler) BrowseFiles(ctx context.Context, input *BrowseFil
 
 	result, err := h.repoService.BrowseFiles(ctx, input.ID, input.Branch, input.Path)
 	if err != nil {
-		return nil, huma.Error400BadRequest("Failed to test git repository connection: " + err.Error())
+		if errors.Is(err, common.ErrNotFound) {
+			return nil, huma.Error404NotFound(err.Error())
+		}
+		return nil, huma.Error400BadRequest("Failed to browse git repository files: " + err.Error())
 	}
 
 	return &handlerutil.Out[types.GitOpsBrowseResponse]{

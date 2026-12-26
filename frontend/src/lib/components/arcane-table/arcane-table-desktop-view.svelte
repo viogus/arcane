@@ -28,7 +28,6 @@
 
 	let {
 		table,
-		rowIndex,
 		selectedIdSet,
 		initialScrollTop = 0,
 		columnsCount,
@@ -45,12 +44,12 @@
 		expandedRows,
 		onToggleRowExpanded,
 		scrollElement,
+		layoutWidth,
 		loading = false,
 		empty,
 		wrapText = false
 	}: {
 		table: ArcaneSvelteTable<TData>;
-		rowIndex: ReadonlyMap<string, { row: ArcaneRow<TData>; index: number }>;
 		selectedIdSet: ReadonlySet<string>;
 		initialScrollTop?: number;
 		columnsCount: number;
@@ -67,6 +66,7 @@
 		expandedRows?: Set<string>;
 		onToggleRowExpanded?: (rowId: string) => void;
 		scrollElement?: HTMLElement;
+		layoutWidth: number;
 		loading?: boolean;
 		empty: Snippet;
 		wrapText?: boolean;
@@ -100,12 +100,11 @@
 	const CHUNK_BUDGET_MS = 8;
 	const PLACEHOLDER_ROWS = 15;
 	let measuredRowHeight = $state<number | null>(null);
-	let tableElement = $state<HTMLTableElement | null>(null);
 	let bodyElement = $state<HTMLTableSectionElement | null>(null);
 	let scrollMargin = $state(0);
-	const flatRows = $derived(table.getRowModel().rows);
+	const rowModel = $derived(table.getRowModel());
 	const entries = $derived(
-		getTableDisplayEntries(flatRows, rowIndex, groupedRows, groupCollapsedState, hasExpand ? expandedRows : undefined)
+		getTableDisplayEntries(rowModel, groupedRows, groupCollapsedState, hasExpand ? expandedRows : undefined)
 	);
 	const shouldVirtualize = $derived(entries.length > VIRTUALIZE_THRESHOLD);
 	let mountedCount = $state(
@@ -152,7 +151,7 @@
 	if (untrack(() => mountedCount) !== Infinity) mountNextChunk();
 	onDestroy(() => cancelAnimationFrame(mountFrame));
 	// Widths in px from an auto-layout pass, locked so overflowing tables scroll instead of squashing.
-	let lockedColumns = $state<{ key: string; widths: number[] } | null>(null);
+	let lockedColumns = $state.raw<{ key: string; widths: number[] } | null>(null);
 	const columnKey = $derived(
 		table
 			.getVisibleLeafColumns()
@@ -160,30 +159,18 @@
 			.join('|') + `:${hasExpand}:${wrapText}`
 	);
 	const columnWidths = $derived(shouldVirtualize && lockedColumns?.key === columnKey ? lockedColumns.widths : null);
-	let settledWidths = $state<{ key: string; widths: Record<string, number> }>({ key: '', widths: {} });
-	let layoutWidth = $state(0);
+	let settledWidths = $state.raw<{ key: string; widths: Record<string, number> }>({ key: '', widths: {} });
 	const settleKey = $derived(`${columnKey}:${layoutWidth}`);
 	const minWidths = $derived.by(() => {
-		if (flatRows.length === 0) return {};
+		if (rowModel.rows.length === 0) return {};
 		if (settledWidths.key === settleKey) return settledWidths.widths;
 		return settledWidthsCache.get(settleKey) ?? {};
 	});
 
-	$effect(() => {
-		const container = scrollElement;
-		if (!container) return;
-		const observer = new ResizeObserver(() => {
-			layoutWidth = Math.round(container.clientWidth);
-		});
-		observer.observe(container);
-		return () => observer.disconnect();
-	});
-
-	$effect(() => {
-		const tableNode = tableElement;
+	function settleColumnWidths(tableNode: HTMLTableElement) {
 		const key = settleKey;
 		const allMounted = mountedEntries === entries;
-		if (!tableNode || columnWidths || flatRows.length === 0) return;
+		if (columnWidths || rowModel.rows.length === 0) return;
 		const frame = requestAnimationFrame(() => {
 			const previous = settledWidths.key === key ? settledWidths.widths : {};
 			const next = { ...previous };
@@ -200,7 +187,7 @@
 			if (allMounted) settledWidthsCache.set(key, next);
 		});
 		return () => cancelAnimationFrame(frame);
-	});
+	}
 	const lockedTableWidth = $derived(columnWidths?.reduce((total, width) => total + width, 0));
 	const ariaSort = { asc: 'ascending', desc: 'descending' } as const;
 	const cellPropsByColumn = $derived(
@@ -240,11 +227,10 @@
 		});
 	}
 
-	$effect(() => {
+	function trackVirtualLayout(tableNode: HTMLTableElement) {
 		const container = scrollElement;
-		const tableNode = tableElement;
 		const body = bodyElement;
-		if (!shouldVirtualize || !container || !tableNode || !body) return;
+		if (!shouldVirtualize || !container || !body) return;
 
 		const layoutKey = columnKey;
 		let width = 0;
@@ -267,11 +253,16 @@
 				columnsPending = false;
 				const nextWidth = tableNode.getBoundingClientRect().width;
 				scrollMargin =
-					body.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop - container.clientTop;
+					body.getBoundingClientRect().top -
+					container.getBoundingClientRect().top +
+					container.scrollTop -
+					container.clientTop;
 				if (nextWidth === width && !forceRemeasure) return;
 				width = nextWidth;
 				forceRemeasure = false;
-				const height = body.querySelector<HTMLTableRowElement>('tr[data-entry-kind="row"]')?.getBoundingClientRect().height;
+				const height = body
+					.querySelector<HTMLTableRowElement>('tr[data-entry-kind="row"]')
+					?.getBoundingClientRect().height;
 				if (height) measuredRowHeight = height;
 				rowVirtualizer.measure();
 			});
@@ -294,7 +285,7 @@
 			observer.disconnect();
 			document.fonts.removeEventListener('loadingdone', fontsChanged);
 		};
-	});
+	}
 
 	// Runes can't be conditional, so the virtualizer always exists and is toggled via `enabled`.
 	const rowVirtualizer = createVirtualizer<HTMLElement, HTMLTableRowElement>(() => {
@@ -338,8 +329,8 @@
 	rowMeasurement?: Attachment<HTMLTableRowElement>,
 	virtualIndex?: number
 )}
-	{@const rowId = row.id}
-	{@const isExpanded = expandedRows?.has(rowId) ?? false}
+	{const rowId = $derived(row.id)}
+	{const isExpanded = $derived(expandedRows?.has(rowId) ?? false)}
 	<Table.Row
 		{@attach rowMeasurement}
 		data-index={virtualIndex}
@@ -352,7 +343,7 @@
 		class={hasExpand ? 'cursor-pointer' : undefined}
 	>
 		{#each row.getVisibleCells() as cell, i (cell.id)}
-			{@const props = cellPropsByColumn.get(cell.column.id)}
+			{const props = $derived(cellPropsByColumn.get(cell.column.id))}
 			{#if hasExpand && i === expanderIndex}
 				<Table.Cell variant="expander" data-row-select-ignore>
 					<button
@@ -419,14 +410,14 @@
 {/snippet}
 
 {#snippet skeletonRows(count: number, rowHeight?: number)}
-	{#each Array.from({ length: count }, (_, i) => i) as r (r)}
+	{#each { length: count }, r (r)}
 		<Table.Row
 			variant="static"
 			aria-hidden="true"
 			class={rowHeight ? 'h-(--row)' : undefined}
 			style={rowHeight ? `--row: ${rowHeight}px` : undefined}
 		>
-			{#each Array.from({ length: columnsCount }, (_, i) => i) as c (c)}
+			{#each { length: columnsCount }, c (c)}
 				<Table.Cell>
 					<Skeleton class="h-4 w-full max-w-35" />
 				</Table.Cell>
@@ -440,9 +431,11 @@
 		{#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
 			<Table.Row>
 				{#each headerGroup.headers as header, i (header.id)}
-					{@const meta = header.column.columnDef.meta}
-					{@const pxWidth = typeof meta?.width === 'number' ? `${meta.width}px` : undefined}
-					{@const colWidth = columnWidths ? `${columnWidths[i + (hasExpand && i >= expanderIndex ? 1 : 0)]}px` : pxWidth}
+					{const meta = $derived(header.column.columnDef.meta)}
+					{const pxWidth = $derived(typeof meta?.width === 'number' ? `${meta.width}px` : undefined)}
+					{const colWidth = $derived(
+						columnWidths ? `${columnWidths[i + (hasExpand && i >= expanderIndex ? 1 : 0)]}px` : pxWidth
+					)}
 					{#if hasExpand && i === expanderIndex}
 						<Table.Head
 							variant="expander"
@@ -450,16 +443,20 @@
 							class={columnWidths ? 'w-(--col-width)' : undefined}
 						></Table.Head>
 					{/if}
-					{@const sorted = header.column.getIsSorted()}
-					{@const minWidthStyle = minWidths[header.column.id] ? `--col-min: ${minWidths[header.column.id]}px` : undefined}
+					{const sorted = $derived(header.column.getIsSorted())}
+					{const minWidthStyle = $derived(
+						minWidths[header.column.id] ? `--col-min: ${minWidths[header.column.id]}px` : undefined
+					)}
 					<Table.Head
 						colspan={header.colSpan}
 						aria-sort={sorted ? ariaSort[sorted] : undefined}
 						pinned={header.column.id === 'actions'}
 						variant={header.column.id === 'select' ? 'checkbox' : 'default'}
-						data-column-id={meta?.width === 'max' || header.column.id === 'select' || header.column.id === 'actions'
-							? undefined
-							: header.column.id}
+						data-column-id={
+							meta?.width === 'max' || header.column.id === 'select' || header.column.id === 'actions'
+								? undefined
+								: header.column.id
+						}
 						style={colWidth ? `--col-width: ${colWidth}` : minWidthStyle}
 						class={cn(
 							meta?.width === 'min' && 'w-0',
@@ -479,11 +476,15 @@
 	</Table.Header>
 {/snippet}
 
-{#snippet tableGroup(group: GroupedData<TData>, rowMeasurement?: Attachment<HTMLTableRowElement>, virtualIndex?: number)}
-	{@const isCollapsed = groupCollapsedState[group.groupName] ?? true}
-	{@const selectionState = getGroupSelectionState?.(group.items) ?? 'none'}
-	{@const hasSelection = selectionState !== 'none'}
-	{@const IconComponent = groupIcon?.(group.groupName)}
+{#snippet tableGroup(
+	group: GroupedData<TData>,
+	rowMeasurement?: Attachment<HTMLTableRowElement>,
+	virtualIndex?: number
+)}
+	{const isCollapsed = $derived(groupCollapsedState[group.groupName] ?? true)}
+	{const selectionState = $derived(getGroupSelectionState?.(group.items) ?? 'none')}
+	{const hasSelection = $derived(selectionState !== 'none')}
+	{const IconComponent = $derived(groupIcon?.(group.groupName))}
 
 	<Table.Row
 		{@attach rowMeasurement}
@@ -525,7 +526,7 @@
 {/snippet}
 
 {#snippet displayEntry(entry: TableDisplayEntry<TData>, virtualIndex?: number)}
-	{@const measurement = virtualIndex !== undefined ? measureRow : undefined}
+	{const measurement = $derived(virtualIndex !== undefined ? measureRow : undefined)}
 	{#if entry.kind === 'group'}
 		{@render tableGroup(entry.group, measurement, virtualIndex)}
 	{:else if entry.kind === 'detail'}
@@ -536,28 +537,35 @@
 {/snippet}
 
 {#snippet virtualRows()}
-	{@const vItems = rowVirtualizer.virtualItems}
-	{@const first = vItems[0]}
-	{@const last = vItems[vItems.length - 1]}
-	{@const padTop = first ? Math.max(0, first.start - scrollMargin) : 0}
-	{@const padBottom = last ? Math.max(0, rowVirtualizer.totalSize - (last.end - scrollMargin)) : rowVirtualizer.totalSize}
+	{const vItems = $derived(rowVirtualizer.virtualItems)}
+	{const first = $derived(vItems[0])}
+	{const last = $derived(vItems[vItems.length - 1])}
+	{const padTop = $derived(first ? Math.max(0, first.start - scrollMargin) : 0)}
+	{const padBottom = $derived(
+		last ? Math.max(0, rowVirtualizer.totalSize - (last.end - scrollMargin)) : rowVirtualizer.totalSize
+	)}
 	{#if padTop > 0}
-		<tr aria-hidden="true"><td colspan={columnsCount} class="h-(--pad) border-0 p-0" style="--pad: {padTop}px"></td></tr>
+		<tr aria-hidden="true">
+			<td colspan={columnsCount} class="h-(--pad) border-0 p-0" style:--pad="{padTop}px"></td>
+		</tr>
 	{/if}
 	{#each vItems as vItem (vItem.key)}
-		{@const entry = entries[vItem.index]}
+		{const entry = $derived(entries[vItem.index])}
 		{#if entry}
 			{@render displayEntry(entry, vItem.index)}
 		{/if}
 	{/each}
 	{#if padBottom > 0}
-		<tr aria-hidden="true"><td colspan={columnsCount} class="h-(--pad) border-0 p-0" style="--pad: {padBottom}px"></td></tr>
+		<tr aria-hidden="true">
+			<td colspan={columnsCount} class="h-(--pad) border-0 p-0" style:--pad="{padBottom}px"></td>
+		</tr>
 	{/if}
 {/snippet}
 
 <div class={cn('h-full w-full', unstyled && '[&_td]:bg-transparent!')}>
 	<Table.Root
-		bind:ref={tableElement}
+		{@attach settleColumnWidths}
+		{@attach trackVirtualLayout}
 		class={cn(columnWidths && 'table-fixed', lockedTableWidth && 'min-w-(--table-width)')}
 		style={lockedTableWidth ? `--table-width: ${lockedTableWidth}px` : undefined}
 	>
@@ -577,7 +585,7 @@
 				{@render skeletonRows(placeholderRows, measuredRowHeight ?? ROW_ESTIMATE_PX)}
 				{#if pendingHeight > 0}
 					<tr aria-hidden="true">
-						<td colspan={columnsCount} class="h-(--pad) border-0 p-0" style="--pad: {pendingHeight}px"></td>
+						<td colspan={columnsCount} class="h-(--pad) border-0 p-0" style:--pad="{pendingHeight}px"></td>
 					</tr>
 				{/if}
 			{/if}

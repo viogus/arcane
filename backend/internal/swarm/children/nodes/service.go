@@ -9,19 +9,22 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	mobySwarm "github.com/moby/moby/api/types/swarm"
-	mobyClient "github.com/moby/moby/client"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/concurrency"
+	"kit.getarcane.app/semver"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
@@ -85,7 +88,8 @@ type (
 )
 
 const (
-	swarmNodeIdentityProbeConcurrency = 5
+	swarmNodeIdentityProbeConcurrency = 32
+	swarmJoinConcurrency              = 5
 	swarmNodeIdentityCacheTTL         = 30 * time.Second
 )
 
@@ -166,7 +170,7 @@ func (s *Service) inspectNode(ctx context.Context, environmentID, nodeID string)
 			Data    types.SwarmNode `json:"data"`
 			Success bool            `json:"success"`
 		}
-		remotePath := "/api/agents/0/swarm/nodes/" + nodeID
+		remotePath := "/api/agents/0/swarm/nodes/" + url.PathEscape(nodeID)
 		if err := s.environmentService.ProxyJSONRequest(ctx, environmentID, http.MethodGet, remotePath, nil, &remote); err != nil {
 			return nil, fmt.Errorf("failed to inspect remote swarm node: %w", err)
 		}
@@ -296,8 +300,10 @@ func (s *Service) enrollNodeAgent(ctx context.Context, p EnrollNodeAgentParams) 
 		return nil, err
 	}
 	s.applyNodeAgentCoverage(p.ParentEnvironmentID, node, coverage)
+	parentIdentity := kit.FromPtr(coverage.runtimeByEnvID[p.ParentEnvironmentID].identity)
+	parentRunsOnNode := parentIdentity.SwarmActive && strings.TrimSpace(parentIdentity.SwarmNodeID) == node.ID
 	switch {
-	case node.Agent.State == types.NodeAgentStateConnected, node.Agent.State == types.NodeAgentStateMismatched:
+	case parentRunsOnNode, node.Agent.State == types.NodeAgentStateConnected, node.Agent.State == types.NodeAgentStateMismatched:
 		return nil, common.Classify(common.ErrConflict, errors.New("this swarm node is already covered by a connected Arcane agent"))
 	case node.Agent.State == types.NodeAgentStateAmbiguous, len(node.Agent.Candidates) > 0:
 		return nil, common.Classify(common.ErrConflict, errors.New("this swarm node is already covered by an unbound Arcane agent; reconcile node agents to bind it"))
@@ -426,7 +432,7 @@ func (s *Service) buildNodeAgentCoverage(ctx context.Context, environmentID stri
 	candidatesByNodeID := make(map[string][]environmentInternal.Environment)
 	for _, env := range candidateEnvs {
 		runtime := runtimeByEnvID[env.ID]
-		if runtime.identity == nil || !runtime.identity.SwarmActive {
+		if env.ID == environmentID || runtime.identity == nil || !runtime.identity.SwarmActive {
 			continue
 		}
 		nodeID := strings.TrimSpace(runtime.identity.SwarmNodeID)
@@ -445,8 +451,8 @@ func (s *Service) buildNodeAgentCoverage(ctx context.Context, environmentID stri
 		if identityErr == nil {
 			coverage.localIdentity = identity
 		}
-		coverage.localEnvironmentName = s.environmentService.ResolveEnvironmentName(ctx, environmentInternal.LocalEnvironmentID)
 	}
+	coverage.localEnvironmentName = s.environmentService.ResolveEnvironmentName(ctx, environmentID)
 	return coverage, nil
 }
 
@@ -471,6 +477,22 @@ func (s *Service) applyNodeAgentCoverage(environmentID string, item *types.Swarm
 	if len(boundEnvs) > 0 {
 		localEnvironment := boundEnvs[max(0, slices.IndexFunc(boundEnvs, func(env environmentInternal.Environment) bool { return !env.Hidden }))]
 		item.Agent = s.buildNodeAgentStatus(nodeID, &localEnvironment, coverage.runtimeByEnvID[localEnvironment.ID])
+		return
+	}
+
+	if environmentID != environmentInternal.LocalEnvironmentID && kit.FromPtr(item.Agent.BindingKind) == types.NodeAgentBindingKindLocal {
+		item.Agent = types.NodeAgentStatus{ //exhaustruct:enforce
+			State:            item.Agent.State,
+			BindingKind:      item.Agent.BindingKind,
+			EnvironmentID:    new(environmentID),
+			EnvironmentName:  new(coverage.localEnvironmentName),
+			EnvironmentType:  new("agent"),
+			Connected:        item.Agent.Connected,
+			LastHeartbeat:    item.Agent.LastHeartbeat,
+			ReportedNodeID:   item.Agent.ReportedNodeID,
+			ReportedHostname: item.Agent.ReportedHostname,
+			Candidates:       item.Agent.Candidates,
+		}
 		return
 	}
 
@@ -543,7 +565,7 @@ func (s *Service) JoinEnvironments(ctx context.Context, managerEnvironmentID str
 	}
 
 	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(swarmNodeIdentityProbeConcurrency)
+	group.SetLimit(swarmJoinConcurrency)
 	for index, target := range request.Targets {
 		if target.Role != types.SwarmJoinEnvironmentRoleWorker {
 			continue
@@ -820,6 +842,7 @@ func (s *Service) buildNodePaginationConfig() pagination.Config[types.SwarmNode]
 			{Key: "role", Fn: func(a, b types.SwarmNode) int { return strings.Compare(a.Role, b.Role) }},
 			{Key: "status", Fn: func(a, b types.SwarmNode) int { return strings.Compare(a.Status, b.Status) }},
 			{Key: "availability", Fn: func(a, b types.SwarmNode) int { return strings.Compare(a.Availability, b.Availability) }},
+			{Key: "engineVersion", Fn: func(a, b types.SwarmNode) int { return semver.Compare(a.EngineVersion, b.EngineVersion) }},
 			{Key: "created", Fn: func(a, b types.SwarmNode) int { return a.CreatedAt.Compare(b.CreatedAt) }},
 			{Key: "updated", Fn: func(a, b types.SwarmNode) int { return a.UpdatedAt.Compare(b.UpdatedAt) }},
 		},

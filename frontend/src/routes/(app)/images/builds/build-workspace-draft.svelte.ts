@@ -1,5 +1,5 @@
 import { toast } from 'svelte-sonner';
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 import { m } from '#lib/paraglide/messages.js';
 import { buildWorkspaceService } from '#lib/services/build-workspace-service.js';
@@ -33,13 +33,13 @@ type BuildWorkspaceDraftOptions = {
 };
 
 export class BuildWorkspaceDraft {
-	changes = $state<WorkspaceFileChange[]>([]);
+	changes = $state.raw<WorkspaceFileChange[]>([]);
 	contents = $state<Record<string, string>>({});
-	loadedContents = $state<Record<string, string>>({});
-	metadata = $state<Record<string, WorkspaceFileContent>>({});
-	loadErrors = $state<Record<string, string>>({});
-	loading = $state<Record<string, boolean>>({});
-	openTabs = $state<string[]>([]);
+	loadedContents = $state.raw<Record<string, string>>({});
+	metadata = $state.raw<Record<string, WorkspaceFileContent>>({});
+	loadErrors = $state.raw<Record<string, string>>({});
+	loading = $state.raw<Record<string, boolean>>({});
+	openTabs = $state.raw<string[]>([]);
 	selectedKey = $state('');
 	contextPath = $state('');
 	saving = $state(false);
@@ -60,9 +60,11 @@ export class BuildWorkspaceDraft {
 			return { ...entry, locked: isWorkspaceEntryLocked(entry) };
 		})
 	);
-	paths = $derived(new Set(this.entries.map((entry) => entry.relativePath)));
+	paths = $derived(new SvelteSet(this.entries.map((entry) => entry.relativePath)));
 	changedPaths = $derived(
-		Object.keys(this.contents).filter((relativePath) => this.contents[relativePath] !== this.loadedContents[relativePath])
+		Object.keys(this.contents).filter(
+			(relativePath) => this.contents[relativePath] !== this.loadedContents[relativePath]
+		)
 	);
 	hasChanges = $derived(this.changes.length > 0 || this.changedPaths.length > 0);
 	fileTabs = $derived(
@@ -96,7 +98,8 @@ export class BuildWorkspaceDraft {
 	loadSelected() {
 		if (!this.activeTab.startsWith('file:')) return;
 		const relativePath = this.activeTab.slice(5);
-		if (this.metadata[relativePath] || this.loading[relativePath] || this.loadErrors[relativePath] !== undefined) return;
+		if (this.metadata[relativePath] || this.loading[relativePath] || this.loadErrors[relativePath] !== undefined)
+			return;
 		void this.#load(relativePath);
 	}
 
@@ -169,7 +172,7 @@ export class BuildWorkspaceDraft {
 	upload = async (parentPath: string, files: File[]): Promise<string | void> => {
 		if (files.some((file) => !validateWorkspaceFileName(file.name))) return m.workspace_file_invalid_name();
 		const baseline = this.#options.workspace()?.files ?? [];
-		const baselinePaths = new Set(baseline.map((file) => file.relativePath));
+		const baselinePaths = new SvelteSet(baseline.map((file) => file.relativePath));
 		if (
 			files.some((file) => {
 				const relativePath = joinWorkspaceFilePath(parentPath, file.name);
@@ -178,16 +181,35 @@ export class BuildWorkspaceDraft {
 		) {
 			return m.workspace_file_duplicate_name();
 		}
-		const baselineFolders = new Set(baseline.filter((file) => file.isDirectory).map((file) => file.relativePath));
-		const createdFolders = new Set(
+		const baselineFolders = new SvelteSet(baseline.filter((file) => file.isDirectory).map((file) => file.relativePath));
+		const createdFolders = new SvelteSet(
 			this.changes.filter((change) => change.operation === 'create_folder').map((change) => change.relativePath)
 		);
 		for (let folder = parentPath; folder; folder = workspaceFileParentPath(folder)) {
 			if (!baselineFolders.has(folder) && !createdFolders.has(folder)) return m.workspace_upload_save_pending_first();
 		}
+		let fileTreeRevision = this.#options.workspace()?.fileTreeRevision ?? '';
 		for (const file of files) {
-			const result = await tryCatch(buildWorkspaceService.uploadFile(parentPath, file, this.environmentId));
+			const request =
+				file.size === 0
+					? buildWorkspaceService.updateWorkspace(
+							{
+								fileTreeRevision,
+								fileChanges: [
+									{
+										operation: 'create_file',
+										relativePath: joinWorkspaceFilePath(parentPath, file.name),
+										uploadIndex: 0
+									}
+								]
+							},
+							[file],
+							this.environmentId
+						)
+					: buildWorkspaceService.uploadFile(parentPath, file, this.environmentId);
+			const result = await tryCatch(request);
 			if (result.error !== null) return extractApiErrorMessage(result.error);
+			fileTreeRevision = result.data.fileTreeRevision;
 			this.changes = this.changes.filter(
 				(change) => change.operation !== 'create_folder' || !workspaceFilePathMatches(parentPath, change.relativePath)
 			);
@@ -236,7 +258,8 @@ export class BuildWorkspaceDraft {
 		const serverPath = workspaceFileServerPath(this.changes, relativePath);
 		if (serverPath === null) return;
 		const result = await tryCatch(buildWorkspaceService.downloadWorkspaceFile(serverPath, this.environmentId));
-		if (result.error !== null) toast.error(m.common_download_error(), { description: extractApiErrorMessage(result.error) });
+		if (result.error !== null)
+			toast.error(m.common_download_error(), { description: extractApiErrorMessage(result.error) });
 	};
 
 	save = async (): Promise<boolean> => {

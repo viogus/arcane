@@ -55,11 +55,13 @@ var (
 		"jobs":             {minW: 3, minH: 3, maxH: 12},
 		"reclaimable":      {minW: 3, minH: 3, maxH: 12},
 		"memory":           {minW: 3, minH: 3, maxH: 12},
+		"network":          {minW: 3, minH: 3, maxH: 12},
 		"resourceQuery":    {minW: 2, minH: 2, maxH: 12, multi: true},
 		"resource":         {minW: 3, minH: 2, maxH: 6, multi: true},
 		"containerStats":   {minW: 4, minH: 5, maxH: 12, multi: true},
 		"containerLogs":    {minW: 4, minH: 4, maxH: 12, multi: true},
 		"environment":      {minW: 3, minH: 3, maxH: 6, multi: true},
+		"plugin":           {minW: 3, minH: 3, maxH: 12, multi: true},
 	}
 	dashboardResourceKinds = []string{"containers", "projects", "images", "volumes", "networks"}
 )
@@ -196,6 +198,7 @@ func mergeUserPreferences(base, patch types.UserPreferences) types.UserPreferenc
 		ActivityCenterLayout:        cmp.Or(patch.ActivityCenterLayout, base.ActivityCenterLayout),
 		TopologyDefaultNetworks:     cmp.Or(patch.TopologyDefaultNetworks, base.TopologyDefaultNetworks),
 		SplitPaneSizes:              mergeMapPtr(base.SplitPaneSizes, patch.SplitPaneSizes),
+		SidebarLayout:               cmp.Or(patch.SidebarLayout, base.SidebarLayout),
 	}
 }
 
@@ -258,6 +261,10 @@ func cloneUser(u User) User {
 		OidcAccessTokenExpiresAt: u.OidcAccessTokenExpiresAt,
 		BackdropHash:             u.BackdropHash,
 		LdapID:                   u.LdapID,
+		ScimExternalID:           u.ScimExternalID,
+		ScimEmailType:            u.ScimEmailType,
+		ScimGivenName:            u.ScimGivenName,
+		ScimFamilyName:           u.ScimFamilyName,
 		Username:                 u.Username,
 		PasswordHash:             u.PasswordHash,
 		TimeFormat:               u.TimeFormat,

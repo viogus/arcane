@@ -22,15 +22,15 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	mobyBuildkitProgressUI "github.com/moby/buildkit/util/progress/progressui"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/samber/mo"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
@@ -304,7 +304,7 @@ func (s *Service) startPatch(
 				PatchedRef:      patchedRef,
 				Mode:            string(mode),
 				Status:          string(types.PatchStatusPatching),
-				ActivityID:      mo.EmptyableToOption(activityID).ToPointer(),
+				ActivityID:      kit.NonZeroPtr(activityID),
 			}
 			return created, s.db.WithContext(ctx).Create(created).Error
 		}
@@ -321,7 +321,7 @@ func (s *Service) startPatch(
 			Status:          string(types.PatchStatusPatching),
 			PackagesUpdated: existing.PackagesUpdated,
 			Error:           nil,
-			ActivityID:      mo.EmptyableToOption(activityID).ToPointer(),
+			ActivityID:      kit.NonZeroPtr(activityID),
 			DurationMs:      existing.DurationMs,
 		}
 		return retried, s.db.WithContext(ctx).Model(retried).Select("status", "error", "activity_id").Updates(retried).Error
@@ -514,6 +514,9 @@ func (opts patchRequest) packagesUpdated(ctx context.Context, path string) *int 
 // multi-platform tags) and otherwise re-scans it to show whether the patch worked.
 func (s *Service) verifyPatchedImage(ctx context.Context, record *ImagePatchRecord, activityID string) {
 	if patchedInspect, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		if common.HasDotSegment(record.PatchedRef) {
+			return mobyClient.ImageInspectResult{}, common.ErrDotSegmentReference
+		}
 		return dockerClient.ImageInspect(ctx, record.PatchedRef)
 	}); inspectErr != nil {
 		slog.WarnContext(ctx, "patched image tag not found after patching", "patchedRef", record.PatchedRef, "error", inspectErr)
@@ -845,7 +848,7 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 		Distinct().
 		Select("original_image_id").
 		Where("environment_id = ?", envID)
-	q := s.currentSourceScans(ctx).Omit("vulnerabilities").
+	q := s.currentSourceScans(ctx).Select("id", "image_name", "fixable_count", "total_count", "scan_time").
 		Where("(fixable_count > 0 OR id IN (?))", patchedImageIDs)
 	if len(excludedNames) > 0 {
 		q = q.Where("image_name NOT IN ?", excludedNames)
@@ -927,10 +930,10 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 // image so the original's row can show whether the patch worked.
 func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageIDs []string) (map[string]*ImagePatchRecord, map[string]*types.PatchScanSummary, error) {
 	var patchRows []ImagePatchRecord
-	if err := s.db.WithContext(ctx).
-		Where("environment_id = ? AND original_image_id IN ?", envID, imageIDs).
-		Order("original_image_id, created_at DESC, id").
-		Find(&patchRows).Error; err != nil {
+	latest := s.db.Model(&ImagePatchRecord{}).
+		Select("*, ROW_NUMBER() OVER (PARTITION BY original_image_id ORDER BY created_at DESC, id) AS position").
+		Where("environment_id = ? AND original_image_id IN ?", envID, imageIDs)
+	if err := s.db.WithContext(ctx).Table("(?) AS history", latest).Where("position = 1").Find(&patchRows).Error; err != nil {
 		return nil, nil, fmt.Errorf("failed to load latest image patches: %w", err)
 	}
 	lastPatchByImageID := make(map[string]*ImagePatchRecord, len(imageIDs))
@@ -938,9 +941,6 @@ func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageI
 	var patchedNames []string
 	for i := range patchRows {
 		row := &patchRows[i]
-		if _, seen := lastPatchByImageID[row.OriginalImageID]; seen {
-			continue
-		}
 		lastPatchByImageID[row.OriginalImageID] = row
 		if row.Status != string(types.PatchStatusCompleted) {
 			continue
@@ -999,9 +999,15 @@ func (s *Service) Targets(ctx context.Context, envID string) ([]Target, error) {
 	if storeErr := s.requireContainerdImageStore(ctx); storeErr != nil {
 		return nil, storeErr
 	}
-	var scans []vulnerabilityInternal.VulnerabilityScanRecord
+	recentPatch := s.db.Model(&ImagePatchRecord{}).
+		Select("1").
+		Where("environment_id = ? AND original_image_id = vulnerability_scans.id", envID).
+		Where("status IN ? AND created_at >= vulnerability_scans.scan_time", []types.PatchStatus{types.PatchStatusCompleted, types.PatchStatusPatching})
+	var scans []struct{ ID, ImageName string }
 	if scansErr := s.currentSourceScans(ctx).
+		Select("id", "image_name").
 		Where("fixable_count > 0").
+		Where("NOT EXISTS (?)", recentPatch).
 		Find(&scans).Error; scansErr != nil {
 		return nil, fmt.Errorf("failed to list vulnerability scans: %w", scansErr)
 	}
@@ -1011,18 +1017,8 @@ func (s *Service) Targets(ctx context.Context, envID string) ([]Target, error) {
 	}
 
 	targets := make([]Target, 0, len(scans))
-	for i := range scans {
-		scan := &scans[i]
+	for _, scan := range scans {
 		if _, isPatchOutput := patchedRefs[scan.ImageName]; isPatchOutput {
-			continue
-		}
-		// Skip images already patched, or being patched, since their latest scan.
-		var recent int64
-		if countErr := s.db.WithContext(ctx).
-			Model(&ImagePatchRecord{}).
-			Where("environment_id = ? AND original_image_id = ? AND status IN ? AND created_at >= ?",
-				envID, scan.ID, []string{string(types.PatchStatusCompleted), string(types.PatchStatusPatching)}, scan.ScanTime).
-			Count(&recent).Error; countErr == nil && recent > 0 {
 			continue
 		}
 		targets = append(targets, Target{ImageID: scan.ID, ImageName: scan.ImageName})
@@ -1071,7 +1067,7 @@ func (s *Service) completePatchActivity(ctx context.Context, activityID string, 
 		case errors.Is(context.Cause(ctx), activity.ErrCanceled):
 			return types.ActivityStatusCancelled, "Image patch cancelled", nil
 		default:
-			return types.ActivityStatusFailed, cmp.Or(errMessage, "Image patch failed"), mo.EmptyableToOption(errMessage).ToPointer()
+			return types.ActivityStatusFailed, cmp.Or(errMessage, "Image patch failed"), kit.NonZeroPtr(errMessage)
 		}
 	}()
 

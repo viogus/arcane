@@ -19,16 +19,18 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/distribution/reference"
 	"github.com/italypaleale/francis/builtin/workflow"
+	"go.uber.org/fx"
+	"golang.org/x/sync/errgroup"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyImage "github.com/moby/moby/api/types/image"
 	mobyClient "github.com/moby/moby/client"
-	"go.uber.org/fx"
-	"golang.org/x/sync/errgroup"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker"
+	"kit.getarcane.app/docker/compat"
 	"kit.getarcane.app/updater/pkg/utils/tagpolicy"
 	"kit.getarcane.app/updater/refs"
 
@@ -55,7 +57,9 @@ import (
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/registry"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -74,6 +78,7 @@ type (
 		vulnerabilityService *vulnerabilityInternal.VulnerabilityService
 		eventService         *eventInternal.EventService
 		buildService         *buildInternal.BuildService
+		config               *config.Config
 
 		settingsService *settingsInternal.SettingsService
 		patch           *patch.Service
@@ -107,6 +112,11 @@ type (
 		Config               *config.Config
 	}
 
+	RemoveOptions struct {
+		Force       bool
+		AfterUpdate bool
+	}
+
 	PullRequest struct {
 		Ref string
 		// Tag, when set, is the reference Ref is tagged as after the pull; it is the one reconciled.
@@ -114,6 +124,7 @@ type (
 		Progress    io.Writer
 		User        types.Actor
 		Credentials []types.ContainerRegistryCredential
+		Pulled      bool
 	}
 
 	uploadLimitReader struct {
@@ -139,6 +150,7 @@ func NewImageService(p ImageServiceParams) *ImageService {
 		eventService:         p.EventService,
 		settingsService:      p.SettingsService,
 		buildService:         p.BuildService,
+		config:               p.Config,
 		patch: patch.NewService(patch.ServiceParams{
 			DB:                   p.DB,
 			DockerService:        p.DockerService,
@@ -303,9 +315,7 @@ func (s *ImageService) GetImageDetail(ctx context.Context, id string) (*types.Im
 	g.Go(func() (workerErr error) {
 		defer concurrency.RecoverToError(&workerErr, "image worker")
 
-		inspectResult, inspectImageErr := s.dockerService.Call(gctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-			return dockerClient.ImageInspect(ctx, id)
-		})
+		inspectResult, inspectImageErr := s.inspectImage(gctx, id)
 		if inspectImageErr != nil {
 			return fmt.Errorf("inspect not found: %w", inspectImageErr)
 		}
@@ -390,10 +400,53 @@ func (s *ImageService) GetImageDetail(ctx context.Context, id string) (*types.Im
 	return &out, nil
 }
 
-func (s *ImageService) RemoveImage(ctx context.Context, id string, force bool, user types.Actor) error {
-	imageDetails, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-		return dockerClient.ImageInspect(ctx, id)
-	})
+// PruneAfterUpdate matches replacements by container name, never by a mutable image tag.
+func (s *ImageService) PruneAfterUpdate(ctx context.Context, previousByName map[string]string, user types.Actor) {
+	if len(previousByName) == 0 {
+		return
+	}
+	if _, ok := middleware.PermissionsFromContext(ctx); !ok && (user.ID != "" || user.Username != types.SystemUser.Username) {
+		return
+	}
+	containers, err := s.dockerService.ListContainers(ctx, true)
+	if err != nil {
+		slog.WarnContext(ctx, "could not check image usage after update", "error", err)
+		return
+	}
+	inUse := dockerInternal.InUseImageIDs(containers)
+	candidates := make(map[string]struct{})
+	for _, c := range containers {
+		oldID := previousByName[docker.ContainerNameFromNames(c.Names)]
+		if oldID == "" || c.State != mobyContainer.StateRunning || c.ImageID == "" || c.ImageID == oldID {
+			continue
+		}
+		if _, used := inUse[oldID]; !used {
+			candidates[oldID] = struct{}{}
+		}
+	}
+	for id := range candidates {
+		if accessErr := s.CheckImageAccess(ctx, envcontext.EnvironmentIDOrDefault(ctx), authz.PermImagesDelete, id); accessErr != nil {
+			continue
+		}
+		if removeErr := s.RemoveImage(ctx, id, RemoveOptions{AfterUpdate: true}, user); removeErr != nil {
+			slog.WarnContext(ctx, "could not remove unused image after update", "imageId", id, "error", removeErr)
+		}
+	}
+}
+
+func (s *ImageService) RemoveImage(ctx context.Context, id string, options RemoveOptions, user types.Actor) error {
+	imageDetails, inspectErr := s.inspectImage(ctx, id)
+	if options.AfterUpdate {
+		if inspectErr != nil {
+			return fmt.Errorf("inspect previous image: %w", inspectErr)
+		}
+		if slices.ContainsFunc(imageDetails.RepoTags, func(tag string) bool {
+			return strings.Contains(tag, ":arcane-rollback-") || strings.HasPrefix(tag, "arcane-rollback:") || strings.HasPrefix(tag, "arcane-rebuild-hold:")
+		}) {
+			return nil
+		}
+	}
+	force := options.Force && !options.AfterUpdate
 	imageName := func() string {
 		if inspectErr == nil && len(imageDetails.RepoTags) > 0 {
 			return imageDetails.RepoTags[0]
@@ -417,7 +470,7 @@ func (s *ImageService) RemoveImage(ctx context.Context, id string, force bool, u
 	removed, err := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageRemoveResult, error) {
 		return dockerClient.ImageRemove(ctx, id, mobyClient.ImageRemoveOptions{
 			Force:         force,
-			PruneChildren: true,
+			PruneChildren: !options.AfterUpdate,
 		})
 	})
 	if err != nil {
@@ -434,7 +487,7 @@ func (s *ImageService) RemoveImage(ctx context.Context, id string, force bool, u
 		return fmt.Errorf("failed to remove image: %w", err)
 	}
 
-	s.cleanupRemovedImages(ctx, removed.Items, id)
+	s.CleanupRemovedImages(ctx, removed.Items, id)
 
 	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 		Type:          eventInternal.EventTypeImageDelete,
@@ -456,7 +509,7 @@ func (s *ImageService) RemoveImage(ctx context.Context, id string, force bool, u
 	return nil
 }
 
-func (s *ImageService) cleanupRemovedImages(ctx context.Context, deleted []mobyImage.DeleteResponse, extraIDs ...string) {
+func (s *ImageService) CleanupRemovedImages(ctx context.Context, deleted []mobyImage.DeleteResponse, extraIDs ...string) {
 	idsToDelete := make([]string, 0, len(deleted)+len(extraIDs))
 	for _, img := range deleted {
 		if deletedID := cmp.Or(img.Deleted, img.Untagged); deletedID != "" {
@@ -498,15 +551,9 @@ func (s *ImageService) PullImage(ctx context.Context, imageName string, progress
 	defer s.eventService.BeginDockerResourceSuppressionWindow("image", "", imageName)()
 	var streamErr, rejectedErr error
 	for pullOptions := range s.PullOptionsWithAuth(ctx, imageName, externalCreds) {
-		var reader mobyClient.ImagePullResponse
-		reader, err = dockerClient.ImagePull(ctx, imageName, pullOptions)
-		streamErr = nil
-		if err == nil {
-			logWriter := docker.NewLogLineWriter(progressWriter)
-			streamErr = docker.RenderJSONMessageStream(reader, logWriter)
-			_ = logWriter.Close()
-			_ = reader.Close()
-		}
+		logWriter := docker.NewLogLineWriter(progressWriter)
+		err, streamErr = imageref.Pull(ctx, dockerClient, imageName, pullOptions, logWriter)
+		_ = logWriter.Close()
 		attemptErr := errors.Join(err, streamErr)
 		if !ShouldRetryAnonymousPull(pullOptions, attemptErr) {
 			if attemptErr != nil && pullOptions.RegistryAuth == "" && rejectedErr != nil {
@@ -582,21 +629,14 @@ func (s *ImageService) PullImage(ctx context.Context, imageName string, progress
 	return nil
 }
 
-func (s *ImageService) ImageLastTagTime(ctx context.Context, imageName string) (time.Time, error) {
-	inspect, err := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-		return dockerClient.ImageInspect(ctx, imageName)
-	})
-	if err != nil {
-		return time.Time{}, fmt.Errorf("failed to inspect image %s: %w", imageName, err)
-	}
-	return inspect.Metadata.LastTagTime, nil
-}
-
 func (s *ImageService) Pull(ctx context.Context, req PullRequest) error {
 	pullCtx, cancel := context.WithTimeout(ctx, timeouts.GetDuration(s.settingsService.GetSettingsConfig().DockerImagePullTimeout.AsInt(), timeouts.DefaultDockerImagePull))
 	defer cancel()
 
 	pull := func(ctx context.Context) error {
+		if req.Pulled {
+			return nil
+		}
 		return s.PullImage(ctx, req.Ref, req.Progress, req.User, req.Credentials)
 	}
 	pullErr := func() error {
@@ -856,26 +896,32 @@ func (s *ImageService) RequireLocalImage(ctx context.Context, ref, expectedID st
 	return nil
 }
 
-func (s *ImageService) LocalImageID(ctx context.Context, imageName string) (string, error) {
-	inspect, err := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+func (s *ImageService) inspectImage(ctx context.Context, imageName string) (mobyClient.ImageInspectResult, error) {
+	if common.HasDotSegment(imageName) {
+		return mobyClient.ImageInspectResult{}, common.ErrDotSegmentReference
+	}
+	return s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return dockerClient.ImageInspect(ctx, imageName)
 	})
+}
+
+func (s *ImageService) LocalImageID(ctx context.Context, imageName string) (string, error) {
+	inspect, err := s.inspectImage(ctx, imageName)
 	if err != nil {
 		return "", err
 	}
 	return inspect.ID, nil
 }
 
-func (s *ImageService) ImageExistsLocally(ctx context.Context, imageName string) (bool, error) {
-	_, err := s.LocalImageID(ctx, imageName)
-	if err == nil {
-		return true, nil
-	}
-
+func (s *ImageService) InspectLocalImage(ctx context.Context, imageName string) (bool, time.Time, error) {
+	inspect, err := s.inspectImage(ctx, imageName)
 	if errdefs.IsNotFound(err) {
-		return false, nil
+		return false, time.Time{}, nil
 	}
-	return false, fmt.Errorf("failed to inspect image %s: %w", imageName, err)
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("failed to inspect image %s: %w", imageName, err)
+	}
+	return true, inspect.Metadata.LastTagTime, nil
 }
 
 func (s *ImageService) PullOptionsWithAuth(ctx context.Context, imageRef string, externalCreds []types.ContainerRegistryCredential) iter.Seq[mobyClient.ImagePullOptions] {
@@ -924,38 +970,124 @@ func ShouldRetryAnonymousPull(pullOptions mobyClient.ImagePullOptions, pullErr e
 	}, func(indicator string) bool { return strings.Contains(strings.ToLower(pullErr.Error()), indicator) })
 }
 
+func IsHelperImage(tags []string) bool {
+	return slices.Contains(tags, rustic.DefaultImage) || slices.ContainsFunc(tags, volumes.IsToolsImage)
+}
+
+func agedImageTags(ctx context.Context, dockerClient *mobyClient.Client, until string) (map[string]int, map[string][]string, error) {
+	aged, err := dockerClient.ImageList(ctx, mobyClient.ImageListOptions{Filters: make(mobyClient.Filters).Add("until", until)})
+	if err != nil {
+		return nil, nil, err
+	}
+	agedCounts := make(map[string]int, len(aged.Items))
+	agedTags := make(map[string][]string, len(aged.Items))
+	for _, img := range aged.Items {
+		agedCounts[img.ID] = len(img.RepoTags)
+		for _, ref := range img.RepoTags {
+			if !strings.Contains(ref, "@") {
+				agedTags[img.ID] = append(agedTags[img.ID], ref)
+			}
+		}
+	}
+	return agedCounts, agedTags, nil
+}
+
+func removeImageRefs(ctx context.Context, dockerClient *mobyClient.Client, names []string) ([]mobyImage.DeleteResponse, error) {
+	var deleted []mobyImage.DeleteResponse
+	for _, ref := range names {
+		removed, err := dockerClient.ImageRemove(ctx, ref, mobyClient.ImageRemoveOptions{PruneChildren: true})
+		if errdefs.IsConflict(err) || errdefs.IsNotFound(err) {
+			slog.WarnContext(ctx, "could not remove image during prune", "image", ref, "error", err)
+			break
+		}
+		if err != nil {
+			return deleted, err
+		}
+		deleted = append(deleted, removed.Items...)
+	}
+	return deleted, nil
+}
+
 func (s *ImageService) PruneImages(ctx context.Context, options types.PruneImagesOptions) (*mobyImage.PruneReport, error) {
-	filterArgs, err := func() (mobyClient.Filters, error) {
+	dockerClient, err := s.dockerService.GetClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prune images: %w", err)
+	}
+	serverUntil := options.Mode == types.PruneImageModeOlderThan && compat.IsDockerAPIVersionAtLeast(dockerClient.ClientVersion(), "1.44")
+	cutoff, err := func() (time.Time, error) {
 		switch options.Mode {
 		case types.PruneImageModeNone:
-			return nil, errors.New("image prune mode none is not allowed")
-		case types.PruneImageModeDangling:
-			return make(mobyClient.Filters).Add("dangling", "true"), nil
-		case types.PruneImageModeAll:
-			return make(mobyClient.Filters).Add("dangling", "false"), nil
+			return time.Time{}, errors.New("image prune mode none is not allowed")
+		case types.PruneImageModeDangling, types.PruneImageModeAll:
+			return time.Time{}, nil
 		case types.PruneImageModeOlderThan:
 			if strings.TrimSpace(options.Until) == "" {
-				return nil, errors.New("image prune mode olderThan requires until")
+				return time.Time{}, errors.New("image prune mode olderThan requires until")
 			}
-			return make(mobyClient.Filters).Add("dangling", "false").Add("until", options.Until), nil
+			if serverUntil {
+				return time.Time{}, nil
+			}
+			return dockerInternal.PruneCutoff(options.Until, s.config.GetLocation())
 		default:
-			return nil, fmt.Errorf("unsupported image prune mode: %s", options.Mode)
+			return time.Time{}, fmt.Errorf("unsupported image prune mode: %s", options.Mode)
 		}
 	}()
 	if err != nil {
 		return nil, err
 	}
 
-	dockerClient, err := s.dockerService.GetClient(ctx)
+	listed, err := dockerClient.ImageList(ctx, mobyClient.ImageListOptions{SharedSize: s.settingsService.IsFeatureEnabled(ctx, types.FeatureDockerDiskUsage)})
 	if err != nil {
 		return nil, fmt.Errorf("failed to prune images: %w", err)
 	}
-	report, err := dockerClient.ImagePrune(ctx, mobyClient.ImagePruneOptions{Filters: filterArgs})
+	var agedCounts map[string]int
+	var agedTags map[string][]string
+	if serverUntil {
+		agedCounts, agedTags, err = agedImageTags(ctx, dockerClient, options.Until)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prune images: %w", err)
+		}
+	}
+	containers, err := s.dockerService.ListContainers(ctx, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prune images: %w", err)
+	}
+	inUse := dockerInternal.InUseImageIDs(containers)
+	var report mobyImage.PruneReport
+	for _, img := range listed.Items {
+		var tags []string
+		for _, tag := range img.RepoTags {
+			if tag != "<none>:<none>" {
+				tags = append(tags, tag)
+			}
+		}
+		agedCount, aged := agedCounts[img.ID]
+		if _, used := inUse[img.ID]; used || IsHelperImage(tags) ||
+			(options.Mode == types.PruneImageModeDangling && len(tags) > 0) || (serverUntil && !aged) ||
+			(!cutoff.IsZero() && !time.Unix(img.Created, 0).Before(cutoff)) {
+			continue
+		}
+		removeRefs := kit.Ternary(len(tags) > 1, tags, []string{img.ID})
+		if serverUntil && agedCount < len(tags) {
+			removeRefs = agedTags[img.ID]
+		}
+		removed, removeErr := removeImageRefs(ctx, dockerClient, removeRefs)
+		report.ImagesDeleted = append(report.ImagesDeleted, removed...)
+		for _, deleted := range removed {
+			if deleted.Deleted == img.ID {
+				report.SpaceReclaimed += uint64(img.Size - max(img.SharedSize, 0))
+			}
+		}
+		if removeErr != nil {
+			err = fmt.Errorf("failed to prune images: %w", removeErr)
+			break
+		}
 	}
 
-	s.cleanupRemovedImages(ctx, report.Report.ImagesDeleted)
+	s.CleanupRemovedImages(ctx, report.ImagesDeleted)
+	if err != nil {
+		return nil, err
+	}
 
 	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 		Type:          eventInternal.EventTypeImageDelete,
@@ -968,14 +1100,14 @@ func (s *ImageService) PruneImages(ctx context.Context, options types.PruneImage
 			"action":         "prune",
 			"mode":           options.Mode,
 			"until":          options.Until,
-			"imagesDeleted":  len(report.Report.ImagesDeleted),
-			"spaceReclaimed": report.Report.SpaceReclaimed,
+			"imagesDeleted":  len(report.ImagesDeleted),
+			"spaceReclaimed": report.SpaceReclaimed,
 		},
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log image prune action", "err", logErr)
 	}
 
-	return &report.Report, nil
+	return &report, nil
 }
 
 func (s *ImageService) GetUpdateInfoByImageIDs(ctx context.Context, imageIDs []string) (map[string]*types.ImageUpdateInfo, error) {
@@ -1008,6 +1140,7 @@ func (s *ImageService) GetUpdateInfoByContainers(ctx context.Context, containers
 	digestImageRefs := make(map[string]string, len(containers))
 	tagContainerIDs := make([]string, 0, len(containers))
 	policies := make(map[string]string, len(containers))
+	ctx = buildInternal.WithSourceBuildCache(ctx)
 	for _, cnt := range containers {
 		if cnt.ID == "" || imageref.IsUpdateCheckDisabled(cnt.Labels) {
 			continue
@@ -1153,9 +1286,7 @@ func (s *ImageService) CheckImageAccess(ctx context.Context, envID, perm, imageR
 	if !ok || ps.AllowsResource(perm, envID, authz.ResourceTypeImage, imageRef) {
 		return nil
 	}
-	inspected, err := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-		return dockerClient.ImageInspect(ctx, imageRef)
-	})
+	inspected, err := s.inspectImage(ctx, imageRef)
 	if err != nil {
 		return huma.Error403Forbidden("permission denied: " + perm)
 	}
@@ -1171,9 +1302,8 @@ func (s *ImageService) CheckImageAccess(ctx context.Context, envID, perm, imageR
 
 func (s *ImageService) ListImagesPaginated(ctx context.Context, params pagination.QueryParams) ([]types.ImageSummary, pagination.Response, error) {
 	var (
-		dockerImages  []mobyImage.Summary
-		containers    []mobyContainer.Summary
-		updateRecords []imageupdateInternal.ImageUpdateRecord
+		dockerImages []mobyImage.Summary
+		containers   []mobyContainer.Summary
 	)
 
 	g, groupCtx := errgroup.WithContext(ctx)
@@ -1226,12 +1356,6 @@ func (s *ImageService) ListImagesPaginated(ctx context.Context, params paginatio
 		imageIDs = append(imageIDs, img.ID)
 	}
 
-	if len(imageIDs) > 0 {
-		if err := s.db.WithContext(ctx).Where("environment_id = ? AND (id IN ? OR image_id IN ?)", envID, imageIDs, imageIDs).Find(&updateRecords).Error; err != nil {
-			return nil, pagination.Response{}, fmt.Errorf("failed to fetch image update records: %w", err)
-		}
-	}
-
 	vulnerabilityMap, err := func() (map[string]*types.VulnerabilityScanSummary, error) {
 		if len(imageIDs) == 0 {
 			return nil, nil
@@ -1242,13 +1366,37 @@ func (s *ImageService) ListImagesPaginated(ctx context.Context, params paginatio
 		return nil, pagination.Response{}, err
 	}
 
+	pageFirst := params.Limit > 0 && strings.TrimSpace(params.Filters["updates"]) == ""
+	var updates map[string]*imageupdateInternal.ImageUpdateRecord
+	if !pageFirst {
+		updates, err = s.loadImageUpdateMap(ctx, imageIDs)
+		if err != nil {
+			return nil, pagination.Response{}, err
+		}
+	}
+
 	result := s.getImagePaginationConfig().SearchOrderAndPaginate(MapDockerImagesToDTOs(
 		dockerImages,
 		containers,
 		BuildVolumeUsageMap(containers, s.BuildProjectIDMap(ctx, containers)),
-		buildUpdateMap(updateRecords),
+		updates,
 		vulnerabilityMap,
 	), params)
+	if pageFirst {
+		pageIDs := imageIDs[:len(result.Items)]
+		for i := range result.Items {
+			pageIDs[i] = result.Items[i].ID
+		}
+		updates, err = s.loadImageUpdateMap(ctx, pageIDs)
+		if err != nil {
+			return nil, pagination.Response{}, err
+		}
+		for i := range result.Items {
+			if record := updates[result.Items[i].ID]; record != nil {
+				result.Items[i].UpdateInfo = record.UpdateInfo() // keep: enriches the paginated rows in place
+			}
+		}
+	}
 
 	return result.Items, pagination.BuildResponse(result.TotalCount, result.TotalAvailable, params), nil
 }
@@ -1407,6 +1555,18 @@ func BuildVolumeUsageMap(containers []mobyContainer.Summary, projectIDByName map
 	return usageMap
 }
 
+func (s *ImageService) loadImageUpdateMap(ctx context.Context, imageIDs []string) (map[string]*imageupdateInternal.ImageUpdateRecord, error) {
+	if len(imageIDs) == 0 {
+		return nil, nil
+	}
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
+	var records []imageupdateInternal.ImageUpdateRecord
+	if err := s.db.WithContext(ctx).Where("environment_id = ? AND (id IN ? OR image_id IN ?)", envID, imageIDs, imageIDs).Find(&records).Error; err != nil {
+		return nil, fmt.Errorf("failed to fetch image update records: %w", err)
+	}
+	return buildUpdateMap(records), nil
+}
+
 func buildUpdateMap(records []imageupdateInternal.ImageUpdateRecord) map[string]*imageupdateInternal.ImageUpdateRecord {
 	updateMap := make(map[string]*imageupdateInternal.ImageUpdateRecord, len(records))
 	for i := range records {
@@ -1422,7 +1582,18 @@ func buildUpdateMap(records []imageupdateInternal.ImageUpdateRecord) map[string]
 	}
 	for i := range records {
 		record := &records[i]
-		if record.ImageID == "" || !record.HasUpdate {
+		if record.ImageID == "" {
+			continue
+		}
+		existing := updateMap[record.ImageID]
+		if existing == nil || !existing.HasUpdate {
+			// A clean digest check must not hide a tag candidate or a failed tag lookup.
+			if record.IsTagUpdate() && (record.HasUpdate || kit.FromPtr(record.LastError) != "") {
+				updateMap[record.ImageID] = record
+				continue
+			}
+		}
+		if !record.HasUpdate {
 			continue
 		}
 		// A shared image can have several container policies and target tags.
@@ -1431,7 +1602,7 @@ func buildUpdateMap(records []imageupdateInternal.ImageUpdateRecord) map[string]
 			HasUpdate:     true,
 			BlockedReason: kit.Ternary(unblocked[record.ImageID], nil, record.BlockedReason),
 			CheckTime: func() time.Time {
-				if existing := updateMap[record.ImageID]; existing != nil && existing.CheckTime.After(record.CheckTime) {
+				if existing != nil && existing.CheckTime.After(record.CheckTime) {
 					return existing.CheckTime
 				}
 				return record.CheckTime

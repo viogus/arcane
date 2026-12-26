@@ -4,9 +4,11 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"time"
+
+	"go.uber.org/fx"
 
 	mobyClient "github.com/moby/moby/client"
-	"go.uber.org/fx"
 
 	kit "kit.getarcane.app"
 
@@ -34,6 +36,7 @@ import (
 	metricsInternal "getarcane.dev/arcane/v3/internal/metrics"
 	networkInternal "getarcane.dev/arcane/v3/internal/network"
 	notificationInternal "getarcane.dev/arcane/v3/internal/notification"
+	pluginInternal "getarcane.dev/arcane/v3/internal/plugin"
 	podmanInternal "getarcane.dev/arcane/v3/internal/podman"
 	portInternal "getarcane.dev/arcane/v3/internal/port"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
@@ -130,6 +133,7 @@ var (
 			healthInternal.NewService,
 			fx.Annotate(authInternal.NewTokenCache, fx.OnStop((*authInternal.TokenCache).Stop)),
 			authInternal.NewAuthService,
+			pluginInternal.NewService,
 			ldapInternal.NewLdapService,
 			settingsInternal.NewSettingsSearchService,
 			fx.Annotate(settingsInternal.NewSettingsService, fx.OnStop(func(ctx context.Context, service *settingsInternal.SettingsService) error { return service.Stop(ctx) })),
@@ -143,6 +147,7 @@ var (
 				localSettings *settingsInternal.SettingsService,
 				localEvent *eventInternal.EventService,
 				localImage *imageInternal.ImageService,
+				imageUpdates *imageupdateInternal.ImageUpdateService,
 				localDocker *dockerInternal.DockerClientService,
 				localBuild *buildInternal.BuildService,
 				lifecycleService *projectInternal.LifecycleService,
@@ -150,12 +155,14 @@ var (
 				localRegistry *registryInternal.ContainerRegistryService,
 				localUploads *uploadInternal.UploadService,
 				cfg *config.Config,
+				policies *backupInternal.Policies,
 			) *projectInternal.ProjectService {
 				return projectInternal.NewProjectService(projectInternal.ProjectServiceParams{
 					DB:                       db,
 					SettingsService:          localSettings,
 					EventService:             localEvent,
 					ImageService:             localImage,
+					ImageUpdateService:       imageUpdates,
 					DockerService:            localDocker,
 					BuildService:             localBuild,
 					LifecycleService:         lifecycleService,
@@ -163,6 +170,7 @@ var (
 					Uploads:                  localUploads,
 					Config:                   cfg,
 					KVService:                localKv,
+					Policies:                 policies,
 				})
 			},
 			provideBackupEngine,
@@ -178,6 +186,7 @@ var (
 				settingsService *settingsInternal.SettingsService,
 			) *versionInternal.VersionService {
 				return versionInternal.NewVersionService(versionInternal.VersionServiceParams{
+					SignInProvider:           &cfg.SignInProvider,
 					HTTPClient:               httpClient,
 					AppVersion:               config.Version,
 					Revision:                 config.Revision,
@@ -215,6 +224,9 @@ var (
 			func(localDocker *dockerInternal.DockerClientService, notificationService *notificationInternal.NotificationService) *podmanInternal.Service {
 				return podmanInternal.NewService(podmanInternal.Config{
 					Engine: localDocker.Engine,
+					ProbeTimeout: func() time.Duration {
+						return localDocker.CallTimeout(dockerInternal.TimeoutDockerAPI)
+					},
 					ContainerLabels: func(ctx context.Context, containerRef string) (map[string]string, error) {
 						inspect, err := localDocker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
 							return dockerClient.ContainerInspect(ctx, containerRef, mobyClient.ContainerInspectOptions{})

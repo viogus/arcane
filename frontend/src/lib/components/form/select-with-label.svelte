@@ -43,8 +43,9 @@
 	const uid = $props.id();
 	const selected = $derived(options.find((o) => o.value === value));
 	const describedBy = $derived(
-		[ariaDescribedby, description && !hideLabel && `${uid}-description`, error && `${uid}-error`].filter(Boolean).join(' ') ||
-			undefined
+		[ariaDescribedby, description && !hideLabel && `${uid}-description`, error && `${uid}-error`]
+			.filter(Boolean)
+			.join(' ') || undefined
 	);
 </script>
 
@@ -55,7 +56,7 @@
 				<span class="flex items-center gap-2 font-medium">
 					{option.label}
 					{#if option.badge}
-						<Badge variant="purple" size="xs" class="relative -top-px">{option.badge}</Badge>
+						<Badge variant="purple" size="xs">{option.badge}</Badge>
 					{/if}
 				</span>
 				{#if option.description}
@@ -94,7 +95,7 @@
 			<span class="flex items-center gap-2">
 				{selected?.label ?? placeholder}
 				{#if selected?.badge}
-					<Badge variant="purple" size="xs" class="relative -top-px">{selected.badge}</Badge>
+					<Badge variant="purple" size="xs">{selected.badge}</Badge>
 				{/if}
 			</span>
 		</Select.Trigger>

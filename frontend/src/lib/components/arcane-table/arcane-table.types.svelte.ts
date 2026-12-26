@@ -21,7 +21,6 @@ export type FieldSpec = {
 
 export type MobileFieldVisibility = Record<string, boolean>;
 export type SortDirection = 'asc' | 'desc';
-export type SortPreference = [string, SortDirection];
 export type SortState = { column: string; direction: SortDirection };
 export type TableViewMode = 'list' | 'grid';
 
@@ -51,18 +50,14 @@ export type ColumnSpec<T extends RowData> = {
 	cardLabel?: boolean;
 };
 
-export function encodeHidden(visibility: ColumnVisibilityState): string[] {
-	const hidden: string[] = [];
-	for (const [id, visible] of Object.entries(visibility)) {
-		if (visible === false) hidden.push(id);
-	}
-	return hidden;
+/** Column IDs whose saved visibility is `visible`; shown IDs matter for columns hidden by default. */
+export function encodeVisibility(visibility: ColumnVisibilityState, visible: boolean): string[] {
+	return Object.entries(visibility).flatMap(([id, value]) => (value === visible ? [id] : []));
 }
 
-export function applyHiddenPatch(target: ColumnVisibilityState, hidden?: string[]) {
-	if (!hidden?.length) return;
-	for (const id of hidden) {
-		target[id] = false;
+export function applyVisibilityPatch(target: ColumnVisibilityState, ids: string[], visible: boolean) {
+	for (const id of ids) {
+		target[id] = visible;
 	}
 }
 
@@ -92,7 +87,10 @@ export function decodeSort(value: unknown): SortState | undefined {
 	return { column: candidate.column, direction: candidate.direction };
 }
 
-export function buildMobileVisibility(fields: FieldSpec[], persisted?: Record<string, boolean>): Record<string, boolean> {
+export function buildMobileVisibility(
+	fields: FieldSpec[],
+	persisted?: Record<string, boolean>
+): Record<string, boolean> {
 	const visibility: Record<string, boolean> = {};
 	for (const field of fields) {
 		visibility[field.id] = field.defaultVisible ?? true;
@@ -148,7 +146,8 @@ export interface MobileRowSelection {
 	toggle: (id: string, selected: boolean, modifiers?: SelectionModifiers) => void;
 }
 
-export const [getMobileRowSelection, setMobileRowSelection, hasMobileRowSelection] = createContext<MobileRowSelection>();
+export const [getMobileRowSelection, setMobileRowSelection, hasMobileRowSelection] =
+	createContext<MobileRowSelection>();
 
 export function shouldIgnoreTableRowClick(event: MouseEvent): boolean {
 	const target = event.target as HTMLElement | null;

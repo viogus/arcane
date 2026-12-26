@@ -15,7 +15,10 @@ import {
 	pathMatchesAccessSurface
 } from '#lib/utils/access-policy.js';
 
-export function normalizeAuthenticationError(error: unknown, fallback: string): { kind: 'proxy' | 'other'; message: string } {
+export function normalizeAuthenticationError(
+	error: unknown,
+	fallback: string
+): { kind: 'proxy' | 'other'; message: string } {
 	if (error instanceof APIError) {
 		const responseData: unknown = error.response?.data;
 		const responseText = typeof responseData === 'string' ? responseData : '';
@@ -47,6 +50,18 @@ export function hasPermission(perm: string, envId: string): boolean {
 	return userStore.hasPermission(perm, envId);
 }
 
+export function scopedStreamNeedsAgentUpgrade(envId: string, perm: string): boolean {
+	const capabilities = environmentStore.available.find((env) => env.id === envId)?.agentCapabilities;
+	const byEnv = userStore.current?.permissionsByEnv;
+	const environmentWide = [...(byEnv?.[GLOBAL_SCOPE] ?? []), ...(byEnv?.[envId] ?? [])];
+	return (
+		!!capabilities &&
+		!capabilities.includes('scoped-websockets-v1') &&
+		!environmentWide.includes(SUDO_PERMISSION) &&
+		!environmentWide.includes(perm)
+	);
+}
+
 export function hasAnyPermission(perms: string[], envId: string): boolean {
 	return userStore.hasAnyPermission(perms, envId);
 }
@@ -67,6 +82,7 @@ const PROTECTED_PREFIXES = [
 	'/volumes',
 	'/networks',
 	'/podman',
+	'/plugins',
 	'/ports',
 	'/settings',
 	'/swarm',
@@ -97,7 +113,8 @@ export function userHasPermission(
 	if (!permission.endsWith(':create') && !permission.endsWith(':prune') && user.resourcePermissionsByEnv?.[envId]) {
 		return user.resourcePermissionsByEnv[envId].some(
 			(grant) =>
-				(!resource || (grant.type === resource.type && grant.id === resource.id)) && grant.permissions.includes(permission)
+				(!resource || (grant.type === resource.type && grant.id === resource.id)) &&
+				grant.permissions.includes(permission)
 		);
 	}
 	return false;
@@ -136,7 +153,11 @@ export function canReachAccessSurfaceUrl(
 	user: User | null | undefined
 ): boolean {
 	if (!user) return false;
-	return canReachShownAccessSurface(accessManifest, accessManifest?.accessSurfaces?.find((entry) => entry.url === url)?.id, user);
+	return canReachShownAccessSurface(
+		accessManifest,
+		accessManifest?.accessSurfaces?.find((entry) => entry.url === url)?.id,
+		user
+	);
 }
 
 export function isInAppPath(value: string | null | undefined): value is ResolvedPathname {

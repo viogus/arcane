@@ -27,7 +27,9 @@
 	const largestTotal = $derived(
 		Math.max(
 			1,
-			...environments.flatMap(({ data }) => data.repositories.map((repository) => backupStorageMetrics(repository).totalBytes))
+			...environments.flatMap(({ data }) =>
+				data.repositories.map((repository) => backupStorageMetrics(repository).totalBytes)
+			)
 		)
 	);
 </script>
@@ -42,12 +44,16 @@
 	</div>
 {/snippet}
 
-<ResponsiveDialog bind:open variant="sheet" title={m.storage_by_repository()} description={m.storage_by_repository_description()}>
+<ResponsiveDialog
+	bind:open
+	variant="sheet"
+	title={m.storage_by_repository()}
+	description={m.storage_by_repository_description()}
+>
 	<div class="space-y-5 pt-1 pb-6">
 		<div class="flex items-center gap-2">
 			<ArcaneButton
 				action="refresh"
-				size="sm"
 				loading={refreshing}
 				onclick={onRefresh}
 				data-testid="backup-storage-breakdown-refresh"
@@ -58,7 +64,7 @@
 		</div>
 
 		{#each environments as { environment, data } (environment.id)}
-			{@const totals = backupStorageMetrics(backupStorageTotals(data.repositories))}
+			{const totals = $derived(backupStorageMetrics(backupStorageTotals(data.repositories)))}
 			<section>
 				{@render environmentHeader(
 					environment,
@@ -67,9 +73,9 @@
 				)}
 				<div class="divide-y divide-border/50 overflow-hidden rounded-lg border border-border/60">
 					{#each data.repositories as repository (repository.id)}
-						{@const local = repository.destination === 'local'}
-						{@const Icon = local ? LocalFolderComputerIcon : CloudStorageIcon}
-						{@const metrics = backupStorageMetrics(repository)}
+						{const local = $derived(repository.destination === 'local')}
+						{const Icon = $derived(local ? LocalFolderComputerIcon : CloudStorageIcon)}
+						{const metrics = $derived(backupStorageMetrics(repository))}
 						<div class="flex gap-2.5 p-3">
 							<span
 								class={cn(
@@ -81,13 +87,17 @@
 							</span>
 							<div class="min-w-0 flex-1 space-y-1.5">
 								<div class="flex min-w-0 items-center gap-1.5">
-									<span class="min-w-0 truncate text-sm font-medium">{local ? m.local() : backupDestinationName(repository)}</span
-									>
+									<span class="min-w-0 truncate text-sm font-medium">
+										{local ? m.local() : backupDestinationName(repository)}
+									</span>
 									<Badge variant="outline" size="xs" class="shrink-0">
 										{repository.kind === 'system' ? m.system() : m.volumes_and_projects()}
 									</Badge>
 								</div>
-								<div class="w-(--total-share)" style:--total-share="{Math.max((metrics.totalBytes / largestTotal) * 100, 8)}%">
+								<div
+									class="w-(--total-share)"
+									style:--total-share="{Math.max((metrics.totalBytes / largestTotal) * 100, 8)}%"
+								>
 									<BackupStorageBar segments={metrics} size="slim" />
 								</div>
 								<p class="text-xs-plus tabular-nums">

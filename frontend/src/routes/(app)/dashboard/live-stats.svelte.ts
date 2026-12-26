@@ -1,3 +1,5 @@
+import { SvelteMap } from 'svelte/reactivity';
+
 import type { Environment } from '#lib/types/environment.js';
 import type { SystemStats } from '#lib/types/system.js';
 import type { DashboardLiveStatsStatus } from '#lib/types/ui/dashboard.js';
@@ -20,6 +22,7 @@ export type EnvironmentLiveStatsState = {
 };
 
 const LIVE_STATS_DEADLINE_MS = 10_000;
+const pressureByStats = new WeakMap<SystemStats, DiskPressure | null>();
 
 export function canLoadLiveStats(environment: Environment): boolean {
 	return shouldLoadEnvironment(environment) && hasPermission('system:read', environment.id);
@@ -62,13 +65,19 @@ export class DashboardLiveStats {
 		return this.#byEnvironmentId[environmentId] ?? null;
 	}
 
-	#diskPressure: ReadonlyMap<string, DiskPressure> = new Map();
+	#diskPressure: ReadonlyMap<string, DiskPressure> = new SvelteMap();
 
 	readonly diskPressureByEnvironment = $derived.by((): ReadonlyMap<string, DiskPressure> => {
 		const previous = this.#diskPressure;
-		const next = new Map(
+		const next = new SvelteMap(
 			Object.entries(this.#byEnvironmentId).flatMap(([environmentId, state]) => {
-				const pressure = diskPressure(state.stats);
+				const stats = state.stats;
+				if (!stats) return [];
+				let pressure = pressureByStats.get(stats);
+				if (pressure === undefined) {
+					pressure = diskPressure(stats);
+					pressureByStats.set(stats, pressure);
+				}
 				return pressure ? [[environmentId, pressure] as const] : [];
 			})
 		);
@@ -76,7 +85,8 @@ export class DashboardLiveStats {
 			next.size === previous.size &&
 			[...next].every(
 				([environmentId, pressure]) =>
-					previous.get(environmentId)?.percent === pressure.percent && previous.get(environmentId)?.detail === pressure.detail
+					previous.get(environmentId)?.percent === pressure.percent &&
+					previous.get(environmentId)?.detail === pressure.detail
 			);
 		if (unchanged) return previous;
 		this.#diskPressure = next;
@@ -163,10 +173,19 @@ export class DashboardLiveStats {
 					// Older agents send no sample time, so the arrival of a new reading stands in for it.
 					const sampledAt = (stats.sampledAt ? instantEpochMilliseconds(stats.sampledAt) : null) ?? Date.now();
 					const seconds = (sampledAt - liveStatsState.sampledAt) / 1000;
-					if (previous && seconds > 0) {
+					const { networkRxBytes: rx, networkTxBytes: tx } = stats;
+					const previousRx = previous?.networkRxBytes;
+					const previousTx = previous?.networkTxBytes;
+					if (
+						seconds > 0 &&
+						rx !== undefined &&
+						tx !== undefined &&
+						previousRx !== undefined &&
+						previousTx !== undefined
+					) {
 						liveStatsState.networkRate = {
-							rx: Math.max(0, (stats.networkRxBytes - previous.networkRxBytes) / seconds),
-							tx: Math.max(0, (stats.networkTxBytes - previous.networkTxBytes) / seconds)
+							rx: Math.max(0, (rx - previousRx) / seconds),
+							tx: Math.max(0, (tx - previousTx) / seconds)
 						};
 					}
 					liveStatsState.sampledAt = sampledAt;

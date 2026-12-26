@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 
@@ -52,7 +51,7 @@
 		await queryClient.invalidateQueries({ queryKey: queryKeys.podman.quadletsPrefix(scope) });
 	}
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 
 	const rows = $derived({
 		...quadlets,
@@ -82,8 +81,10 @@
 			class="font-medium hover:underline"
 			href={resolve(`/(app)/podman/quadlets/[name]?env=${encodeURIComponent(item.environmentId)}`, {
 				name: encodeURIComponent(item.name)
-			})}>{item.name}</a
+			})}
 		>
+			{item.name}
+		</a>
 		{#if item.template}
 			<Badge variant="gray" size="sm">{m.podman_quadlet_template()}</Badge>
 		{/if}
@@ -95,7 +96,9 @@
 {/snippet}
 
 {#snippet StatusCell({ item }: { item: QuadletRow })}
-	<Badge variant={podmanStateVariant(item.status)} minWidth="20" title={item.status}>{quadletStatusLabel(item.status)}</Badge>
+	<Badge variant={podmanStateVariant(item.status)} minWidth="20" title={item.status}>
+		{quadletStatusLabel(item.status)}
+	</Badge>
 {/snippet}
 
 {#snippet UnitCell({ item }: { item: QuadletRow })}
@@ -106,14 +109,22 @@
 	{item.app || '-'}
 {/snippet}
 
-{#snippet QuadletMobileCard({ item, mobileFieldVisibility }: { item: QuadletRow; mobileFieldVisibility: MobileFieldVisibility })}
+{#snippet QuadletMobileCard({
+	item,
+	mobileFieldVisibility
+}: {
+	item: QuadletRow;
+	mobileFieldVisibility: MobileFieldVisibility;
+})}
 	<UniversalMobileCard
 		{item}
 		icon={{ component: FileTextIcon, variant: podmanStateVariant(item.status) === 'green' ? 'emerald' : 'gray' }}
 		title={(item: QuadletRow) => item.name}
-		badges={(mobileFieldVisibility['status'] ?? true)
-			? [(item: QuadletRow) => ({ variant: podmanStateVariant(item.status), text: quadletStatusLabel(item.status) })]
-			: []}
+		badges={
+			(mobileFieldVisibility['status'] ?? true)
+				? [(item: QuadletRow) => ({ variant: podmanStateVariant(item.status), text: quadletStatusLabel(item.status) })]
+				: []
+		}
 		fields={[
 			{
 				label: m.common_type(),
@@ -141,28 +152,28 @@
 		href={() =>
 			resolve(`/(app)/podman/quadlets/[name]?env=${encodeURIComponent(item.environmentId)}`, {
 				name: encodeURIComponent(item.name)
-			})}
+			})
+		}
 	/>
 {/snippet}
 
 {#snippet RowActions({ item }: { item: QuadletRow })}
 	<RowActionsMenu name={item.name}>
 		<DropdownMenu.Item
-			onclick={() =>
-				goto(
-					resolve(`/(app)/podman/quadlets/[name]?env=${encodeURIComponent(item.environmentId)}`, {
-						name: encodeURIComponent(item.name)
-					})
-				)}
+			href={resolve(`/(app)/podman/quadlets/[name]?env=${encodeURIComponent(item.environmentId)}`, {
+				name: encodeURIComponent(item.name)
+			})}
 		>
 			<InspectIcon class="size-4" />
 			{m.common_inspect()}
 		</DropdownMenu.Item>
-		{@const allowedActions = item.template
-			? []
-			: quadletActions.filter((action) => hasPermission(quadletActionPermissions[action], item.environmentId))}
+		{const allowedActions = $derived(
+			item.template
+				? []
+				: quadletActions.filter((action) => hasPermission(quadletActionPermissions[action], item.environmentId))
+		)}
 		{#if allowedActions.length > 0}
-			{@const status = podmanStatuses[item.environmentId]}
+			{const status = $derived(podmanStatuses[item.environmentId])}
 			<DropdownMenu.Separator />
 			{#each allowedActions as action (action)}
 				<DropdownMenu.Item

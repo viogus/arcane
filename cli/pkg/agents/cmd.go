@@ -1,11 +1,15 @@
 package agents
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
+
+	kit "kit.getarcane.app"
 
 	"getarcane.dev/cli/v3/internal/cmdutil"
 	"getarcane.dev/cli/v3/internal/output"
@@ -58,7 +62,7 @@ func newListCmd() *cobra.Command {
 					return []string{
 						env.ID,
 						env.Name,
-						env.ApiUrl,
+						cmp.Or(env.ApiUrl, strings.TrimSpace(kit.FromPtr(env.DockerHost))),
 						env.Status,
 						strconv.FormatBool(env.Enabled),
 					}
@@ -121,7 +125,11 @@ func newGetCmd() *cobra.Command {
 					output.Header("Agent Details")
 					output.KeyValue("ID", data.ID)
 					output.KeyValue("Name", data.Name)
-					output.KeyValue("API URL", data.ApiUrl)
+					if dockerHost := strings.TrimSpace(kit.FromPtr(data.DockerHost)); dockerHost != "" {
+						output.KeyValue("Docker Host", dockerHost)
+					} else {
+						output.KeyValue("API URL", data.ApiUrl)
+					}
 					output.KeyValue("Status", data.Status)
 					output.KeyValue("Enabled", data.Enabled)
 					return nil
@@ -228,7 +236,11 @@ func newUpdateCmd() *cobra.Command {
 					output.Success("Agent updated successfully")
 					output.KeyValue("ID", data.ID)
 					output.KeyValue("Name", data.Name)
-					output.KeyValue("API URL", data.ApiUrl)
+					if dockerHost := strings.TrimSpace(kit.FromPtr(data.DockerHost)); dockerHost != "" {
+						output.KeyValue("Docker Host", dockerHost)
+					} else {
+						output.KeyValue("API URL", data.ApiUrl)
+					}
 					output.KeyValue("Enabled", data.Enabled)
 					return nil
 				},
@@ -268,7 +280,11 @@ func newCreateCmd() *cobra.Command {
 					output.Success("Agent created successfully")
 					output.KeyValue("ID", data.ID)
 					output.KeyValue("Name", data.Name)
-					output.KeyValue("API URL", data.ApiUrl)
+					if dockerHost := strings.TrimSpace(kit.FromPtr(data.DockerHost)); dockerHost != "" {
+						output.KeyValue("Docker Host", dockerHost)
+					} else {
+						output.KeyValue("API URL", data.ApiUrl)
+					}
 					output.KeyValue("Enabled", data.Enabled)
 
 					snippets, snippetsErr := c.PostJSON[types.DeploymentSnippet](cmd.Context(), clitypes.EnvironmentDeployment(data.ID), nil)

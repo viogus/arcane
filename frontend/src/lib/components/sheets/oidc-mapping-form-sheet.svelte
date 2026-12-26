@@ -10,11 +10,7 @@
 	import type { Environment } from '#lib/types/environment.js';
 	import type { OidcRoleMapping, Role } from '#lib/types/role.js';
 	import type { OidcRoleMappingWritable } from '#lib/types/ui/role.js';
-	import {
-		buildGlobalEnvironmentOptions,
-		createRoleEnvironmentLabelers,
-		GLOBAL_ENVIRONMENT_OPTION_ID
-	} from '#lib/utils/options.js';
+	import { GLOBAL_ENVIRONMENT_OPTION_ID } from '#lib/utils/options.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
 	type Props = {
@@ -30,11 +26,8 @@
 
 	const isEditMode = $derived(!!mappingToEdit);
 
-	const envOptions = $derived(buildGlobalEnvironmentOptions(environments, m.global_org_wide()));
-	const selectedLabel = $derived(createRoleEnvironmentLabelers(roles, envOptions, m.common_select_option()));
-
 	const formSchema = z.object({
-		claimValue: z.string().min(1, m.oidc_mappings_claim_required()),
+		claimValue: z.string().trim().min(1, m.oidc_mappings_claim_required()),
 		roleId: z.string().min(1, m.oidc_mappings_role_required()),
 		environmentId: z.string()
 	});
@@ -47,7 +40,10 @@
 		};
 	}
 
-	const form = createForm<typeof formSchema>(formSchema, untrack(formValues));
+	const form = $derived.by(() => {
+		void open;
+		return createForm(formSchema, untrack(formValues));
+	});
 
 	function handleSubmit() {
 		const data = form.validate();
@@ -58,24 +54,16 @@
 			environmentId: data.environmentId === GLOBAL_ENVIRONMENT_OPTION_ID ? null : data.environmentId
 		});
 	}
-
-	function handleOpenChange(newOpenState: boolean) {
-		open = newOpenState;
-		if (!newOpenState) {
-			form.reset(formValues());
-		}
-	}
 </script>
 
 <ResponsiveDialog.Root
 	bind:open
-	onOpenChange={handleOpenChange}
 	variant="sheet"
 	title={isEditMode ? m.oidc_mappings_edit_title() : m.oidc_mappings_create_title()}
 	description={m.oidc_mappings_subtitle()}
 	contentClass="sm:max-w-125"
 >
-	<form onsubmit={preventDefault(handleSubmit)} novalidate class="grid gap-4 py-6">
+	<form id="oidc-mapping-form" onsubmit={preventDefault(handleSubmit)} novalidate class="grid gap-4 py-6">
 		<FormInput
 			label={m.claim_value()}
 			type="text"
@@ -86,30 +74,23 @@
 
 		<RoleScopeSelects
 			idPrefix="oidc-mapping"
-			roleLabel={m.common_role()}
 			scopeLabel={m.oidc_mappings_scope_label()}
 			{roles}
-			{envOptions}
-			bind:roleValue={form.inputs.roleId.value}
-			bind:environmentValue={form.inputs.environmentId.value}
-			roleError={form.inputs.roleId.error}
-			roleSelectedLabel={selectedLabel.role}
-			envSelectedLabel={selectedLabel.environment}
+			globalLabel={m.global_org_wide()}
+			{environments}
+			bind:role={form.inputs.roleId}
+			bind:environment={form.inputs.environmentId}
 			disabled={isLoading}
 		/>
-		<!-- fallow-ignore-next-line code-duplication -- per-sheet footer wrapper ({#snippet footer} -> shared SheetFooterActions); ResponsiveDialog requires a footer snippet in each sheet -->
 	</form>
 
 	{#snippet footer()}
 		<SheetFooterActions
 			bind:open
-			onCancel={() => handleOpenChange(false)}
-			cancelDisabled={isLoading}
-			submitAction={isEditMode ? 'save' : 'create'}
-			submitDisabled={isLoading}
-			submitLoading={isLoading}
-			onSubmit={handleSubmit}
-			submitLabel={isEditMode ? m.common_save() : m.common_create()}
+			loading={isLoading}
+			editing={isEditMode}
+			submitLabel={isEditMode ? m.common_save_changes() : undefined}
+			submitForm="oidc-mapping-form"
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

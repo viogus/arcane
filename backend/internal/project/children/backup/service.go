@@ -20,10 +20,11 @@ import (
 
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/builtin/workflow"
+	"gorm.io/gorm"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
@@ -62,6 +63,7 @@ type (
 		Policies           *backupInternal.Policies
 		S3Destinations     *s3Internal.S3DestinationService
 		Settings           *settingsInternal.SettingsService
+		PullImage          volumes.PullImage
 		LockVolumes        func(ctx context.Context, names []string) (func(), error)
 		Project            func(ctx context.Context, projectID string, opts types.ProjectDetailsOptions) (types.Project, error)
 		StopProject        func(ctx context.Context, projectID string, services []string, user types.Actor) error
@@ -207,6 +209,7 @@ func NewService(deps Dependencies) *Service {
 	*s = Service{
 		deps: deps,
 		policies: policies.NewService(policies.Dependencies{
+			DB:             deps.DB,
 			Engine:         deps.Engine,
 			Policies:       deps.Policies,
 			S3Destinations: deps.S3Destinations,
@@ -412,10 +415,10 @@ func (s *Service) inspectVolumes(ctx context.Context, project types.Project, req
 	for _, key := range requested {
 		switch {
 		case slices.ContainsFunc(inspected, func(volume types.ProjectVolume) bool { return volume.Key == key }):
+		case scheduled:
+			slog.WarnContext(ctx, "Scheduled project backup skipped an unavailable volume", "projectId", project.ID, "volume", key)
 		case path.IsAbs(key):
 			return nil, common.Classify(common.ErrValidation, fmt.Errorf("%s is not a writable bind mount declared and deployed by project %s", key, project.Name))
-		case scheduled:
-			slog.WarnContext(ctx, "Scheduled project backup skipped a removed volume", "projectId", project.ID, "volume", key)
 		default:
 			return nil, common.Classify(common.ErrValidation, fmt.Errorf("project %s has no volume %s", project.Name, key))
 		}
@@ -645,7 +648,7 @@ func (s *Service) snapshot(
 	if err != nil {
 		return backupInternal.Snapshot{}, err
 	}
-	image, err := volumes.ResolveHelperImage(ctx, dockerClient, volumes.ToolsImage(s.deps.Settings.GetSettingsConfig().ToolsImageRegistry.Value))
+	image, err := volumes.ResolveHelperImage(ctx, dockerClient, s.deps.Settings.GetSettingsConfig().ToolsImage(), s.deps.PullImage)
 	if err != nil {
 		return backupInternal.Snapshot{}, err
 	}
@@ -728,9 +731,9 @@ func (s *Service) containerUse(ctx context.Context, composeName string, targets 
 	if err != nil {
 		return nil, nil, err
 	}
-	active, inUse = projects.ProjectContainerUse(composeName, running)
-	if !slices.ContainsFunc(targets, path.IsAbs) || len(inUse) == 0 {
-		return active, inUse, nil
+	active, inUse, err = projects.ProjectContainerUse(ctx, dockerClient, composeName, running)
+	if err != nil || !slices.ContainsFunc(targets, path.IsAbs) || len(inUse) == 0 {
+		return active, inUse, err
 	}
 	// Docker reports a volume name even when the local driver mounts a host directory.
 	local, err := dockerClient.VolumeList(ctx, mobyClient.VolumeListOptions{Filters: make(mobyClient.Filters).Add("driver", "local")})
@@ -940,7 +943,7 @@ func (s *Service) Delete(ctx context.Context, projectID, backupID string) error 
 	if entry.ProjectID != projectID {
 		return common.Classify(common.ErrNotFound, errors.New("project backup not found"))
 	}
-	return s.removeAll(ctx, []*ProjectBackup{entry})
+	return s.removeAll(ctx, []*ProjectBackup{entry}, true)
 }
 
 func (s *Service) HoldBackups(ctx context.Context, projectID string) (func(context.Context), error) {
@@ -951,7 +954,7 @@ func (s *Service) HoldBackups(ctx context.Context, projectID string) (func(conte
 	return func(ctx context.Context) { release(ctx, leases) }, nil
 }
 
-func (s *Service) removeAll(ctx context.Context, entries []*ProjectBackup) error {
+func (s *Service) removeAll(ctx context.Context, entries []*ProjectBackup, includeRemote bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -966,7 +969,7 @@ func (s *Service) removeAll(ctx context.Context, entries []*ProjectBackup) error
 		}
 		snapshots[index] = entry.snapshots()
 	}
-	removeErr := s.deps.Repository.ForgetRunSnapshots(ctx, dockerClient, snapshots, true)
+	removeErr := s.deps.Repository.ForgetRunSnapshots(ctx, dockerClient, snapshots, includeRemote)
 	var deletedIDs []string
 	for _, entry := range entries {
 		if entry.LocalSnapshotID == "" && entry.RemoteSnapshotID == "" {
@@ -1144,7 +1147,7 @@ func (s *Service) backUpAdmitted(ctx context.Context, admitted admittedRun, requ
 	return s.complete(ctx, entry, executeErr, localChecked)
 }
 
-func (s *Service) expire(ctx context.Context, seriesID string, keep int) error {
+func (s *Service) expire(ctx context.Context, seriesID string, keep int, includeRemote bool) error {
 	expired, err := backupInternal.ExpiredRunIDs(ctx, s.deps.DB, backupsTable, seriesID, keep)
 	if err != nil {
 		return err
@@ -1153,7 +1156,12 @@ func (s *Service) expire(ctx context.Context, seriesID string, keep int) error {
 	if err != nil {
 		return err
 	}
-	return s.removeAll(ctx, entries)
+	if !includeRemote {
+		entries = slices.DeleteFunc(entries, func(entry *ProjectBackup) bool {
+			return entry.LocalSnapshotID == ""
+		})
+	}
+	return s.removeAll(ctx, entries, includeRemote)
 }
 
 func (s *Service) PruneUnmanagedBackups(ctx context.Context) error {
@@ -1213,7 +1221,7 @@ func (s *Service) PruneUnmanagedBackups(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(pruneErr, err)
 	}
-	return errors.Join(pruneErr, s.removeAll(ctx, confirmedEntries))
+	return errors.Join(pruneErr, s.removeAll(ctx, confirmedEntries, true))
 }
 
 func (s *Service) expiredUnmanaged(ctx context.Context, sweep types.UnmanagedBackupSweep) ([]string, error) {
@@ -1275,10 +1283,10 @@ func (s *Service) DiscoverBackups(ctx context.Context, opts DiscoverOptions) (in
 	}
 	var found []foundSnapshot
 	for index, repository := range repositories {
-		password, snapshotsErr := s.deps.Repository.RepositoryPassword(ctx, dockerClient, repository, backupInternal.PasswordOptions{ReadOnly: instanceIDs[index] != ""})
-		var listed []backupInternal.DiscoveredSnapshot
-		if snapshotsErr == nil {
-			listed, snapshotsErr = s.deps.Engine.ListSnapshots(ctx, dockerClient, repository, password)
+		access, snapshotsErr := s.deps.Repository.Open(ctx, dockerClient, repository, backupInternal.PasswordOptions{ReadOnly: instanceIDs[index] != ""})
+		listed := access.Snapshots
+		if snapshotsErr == nil && listed == nil {
+			listed, snapshotsErr = s.deps.Engine.ListSnapshots(ctx, dockerClient, repository, access.Password)
 		}
 		switch {
 		case snapshotsErr == nil:
@@ -1300,7 +1308,7 @@ func (s *Service) DiscoverBackups(ctx context.Context, opts DiscoverOptions) (in
 					snapshot:        snapshot,
 					s3DestinationID: destinationIDs[index],
 					instanceID:      instanceIDs[index],
-					source:          snapshotSource{password: password, id: snapshot.ID, repository: repository},
+					source:          snapshotSource{password: access.Password, id: snapshot.ID, repository: repository},
 				})
 			}
 		}
@@ -1880,6 +1888,8 @@ func (s *Service) missingVolumes(ctx context.Context, project types.Project, man
 		}
 		current := resolved[slices.IndexFunc(resolved, func(volume types.ProjectVolume) bool { return volume.Key == target.Key })]
 		switch {
+		case common.HasDotSegment(target.Name):
+			return nil, common.Classify(common.ErrValidation, fmt.Errorf("volume %s: %w", target.Name, common.ErrDotSegmentReference))
 		case slices.ContainsFunc(create, func(options mobyClient.VolumeCreateOptions) bool { return options.Name == target.Name }):
 			continue
 		case !current.Missing && !current.Included:
@@ -2216,12 +2226,12 @@ func (s *Service) open(ctx context.Context, dockerClient *mobyClient.Client, ent
 			errs = append(errs, err)
 			continue
 		}
-		password, err := s.deps.Repository.RepositoryPassword(ctx, dockerClient, repository, backupInternal.PasswordOptions{ReadOnly: remote && entry.RemoteInstanceID != ""})
+		access, err := s.deps.Repository.Open(ctx, dockerClient, repository, backupInternal.PasswordOptions{ReadOnly: remote && entry.RemoteInstanceID != ""})
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		source := snapshotSource{repository: repository, password: password, id: id}
+		source := snapshotSource{repository: repository, password: access.Password, id: id}
 		manifest, err := s.readManifest(ctx, dockerClient, source)
 		if err == nil {
 			return source, manifest, nil

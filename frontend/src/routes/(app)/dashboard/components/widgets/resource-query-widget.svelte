@@ -32,11 +32,24 @@
 	} from '../../../containers/container-table.helpers';
 	import { shouldLoadEnvironment } from '../../overview.helpers';
 	import DashboardPanel from '../dashboard-panel.svelte';
+	import FailedEnvironmentsNote from '../failed-environments-note.svelte';
 	import { DEFAULT_RESOURCE_LIMIT, RESOURCE_KINDS } from './resource-kinds';
 
-	type ResourceRow = { key: string; name: string; status: string; variant: BadgeVariant; href: string; environmentId: string };
+	type ResourceLink = { [K in DashboardResourceKind]: [`${K}/${string}?env=${string}`] }[DashboardResourceKind];
+	type ResourceRow = {
+		key: string;
+		name: string;
+		status: string;
+		variant: BadgeVariant;
+		link: ResourceLink;
+		environmentId: string;
+	};
 	type ResourceResult = { total: number; rows: ResourceRow[]; failedEnvironments: EnvironmentFailure[] };
-	type ResourcePage<T> = { data: EnvironmentRow<T>[]; pagination: PaginationResponse; failedEnvironments?: EnvironmentFailure[] };
+	type ResourcePage<T> = {
+		data: EnvironmentRow<T>[];
+		pagination: PaginationResponse;
+		failedEnvironments?: EnvironmentFailure[];
+	};
 
 	let { widget }: { widget: DashboardWidget } = $props();
 
@@ -64,7 +77,7 @@
 
 	function toResult<T extends { id: string }>(
 		page: ResourcePage<T>,
-		describe: (item: EnvironmentRow<T>) => Pick<ResourceRow, 'name' | 'status' | 'variant' | 'href'>
+		describe: (item: EnvironmentRow<T>) => Pick<ResourceRow, 'name' | 'status' | 'variant' | 'link'>
 	): ResourceResult {
 		return {
 			total: page.pagination.totalItems,
@@ -93,40 +106,32 @@
 					name: getContainerDisplayName(container),
 					status: getContainerStatusLabel(container.state),
 					variant: getStateBadgeVariant(container.state),
-					href: resolve(`/(app)/containers/[containerId]?env=${encodeURIComponent(container.environmentId)}`, {
-						containerId: container.id
-					})
+					link: [`containers/${container.id}?env=${encodeURIComponent(container.environmentId)}`]
 				}));
 			case 'projects':
 				return toResult(await queryClient.fetchQuery(projectListQuery(scope, targets, options)), (project) => ({
 					name: project.name,
 					status: capitalizeFirstLetter(project.status),
 					variant: getStatusVariant(project.status),
-					href: resolve(`/(app)/projects/[projectId]?env=${encodeURIComponent(project.environmentId)}`, {
-						projectId: project.id
-					})
+					link: [`projects/${project.id}?env=${encodeURIComponent(project.environmentId)}`]
 				}));
 			case 'images':
 				return toResult(await queryClient.fetchQuery(imageListQuery(scope, targets, options)), (image) => ({
 					...inUseBadge(image.inUse),
 					name: `${image.repo}:${image.tag}`,
-					href: resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(image.environmentId)}`, { imageId: image.id })
+					link: [`images/${image.id}?env=${encodeURIComponent(image.environmentId)}`]
 				}));
 			case 'volumes':
 				return toResult(await queryClient.fetchQuery(volumeListQuery(scope, targets, options)), (volume) => ({
 					...inUseBadge(volume.inUse),
 					name: volume.name,
-					href: resolve(`/(app)/volumes/[volumeName]?env=${encodeURIComponent(volume.environmentId)}`, {
-						volumeName: volume.id
-					})
+					link: [`volumes/${volume.id}?env=${encodeURIComponent(volume.environmentId)}`]
 				}));
 			case 'networks':
 				return toResult(await queryClient.fetchQuery(networkListQuery(scope, targets, options)), (network) => ({
 					...inUseBadge(network.inUse),
 					name: network.name,
-					href: resolve(`/(app)/networks/[networkId]?env=${encodeURIComponent(network.environmentId)}`, {
-						networkId: network.id
-					})
+					link: [`networks/${network.id}?env=${encodeURIComponent(network.environmentId)}`]
 				}));
 		}
 	}
@@ -137,7 +142,9 @@
 		return {
 			queryKey: queryKeys.dashboard.resourceQuery(resourceKind, scope, request),
 			queryFn:
-				resourceKind && environments.length > 0 ? () => loadResources(resourceKind, scope, environments, request) : skipToken,
+				resourceKind && environments.length > 0
+					? () => loadResources(resourceKind, scope, environments, request)
+					: skipToken,
 			placeholderData: keepPreviousData
 		};
 	});
@@ -146,16 +153,6 @@
 	const loading = $derived(environments.length > 0 && resourcesQuery.isPending);
 	const failedEnvironments = $derived(resourcesQuery.data?.failedEnvironments ?? []);
 </script>
-
-{#snippet failedNote()}
-	{#if failedEnvironments.length > 0}
-		<p class="text-xs text-muted-foreground">
-			{m.all_environments_unavailable({
-				environments: failedEnvironments.map(({ environment, message }) => `${environment.name} (${message})`).join(', ')
-			})}
-		</p>
-	{/if}
-{/snippet}
 
 {#if config.display === 'list'}
 	<DashboardPanel {title}>
@@ -175,12 +172,15 @@
 			<p class="py-2 text-sm text-muted-foreground">{m.common_unavailable()}</p>
 		{:else if (resourcesQuery.data?.rows.length ?? 0) === 0}
 			<p class="py-2 text-sm text-muted-foreground">{m.common_no_results_found()}</p>
-			{@render failedNote()}
+			<FailedEnvironmentsNote {failedEnvironments} />
 		{:else}
 			<ul>
 				{#each resourcesQuery.data?.rows ?? [] as row (row.key)}
 					<li>
-						<a href={row.href} class="-mx-2 grid grid-cols-content-action items-center gap-3 rounded-md hover-glow px-2 py-2.5">
+						<a
+							href={resolve(...row.link)}
+							class="-mx-2 grid grid-cols-content-action items-center gap-3 rounded-md hover-glow px-2 py-2.5"
+						>
 							<span class="min-w-0 space-y-1">
 								<span class="block truncate text-sm font-medium">{row.name}</span>
 								{#if environments.length > 1}
@@ -192,7 +192,7 @@
 					</li>
 				{/each}
 			</ul>
-			{@render failedNote()}
+			<FailedEnvironmentsNote {failedEnvironments} />
 		{/if}
 	</DashboardPanel>
 {:else}

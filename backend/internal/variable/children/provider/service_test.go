@@ -9,8 +9,9 @@ import (
 
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	mobyClient "github.com/moby/moby/client"
 	"gorm.io/gorm"
+
+	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/sys/crypto"
 
@@ -41,6 +42,7 @@ func TestProvider_PresetFetchesKeysForScopedEnvironment(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&Provider{}, &environmentInternal.Environment{}))
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	sqlDB.SetMaxOpenConns(1)
 	crypto.InitEncryption(crypto.Config{
 		EncryptionKey: "test-encryption-key-for-testing-32bytes-min",
@@ -148,7 +150,7 @@ func TestProvider_PresetFetchesKeysForScopedEnvironment(t *testing.T) {
 	require.NoError(t, db.First(&stored, "id = ?", created.ID).Error)
 	require.NotContains(t, stored.Credentials, "secret-token")
 
-	layers, err := service.EffectiveLayers(ctx, "1")
+	layers, unavailable, err := service.EffectiveLayers(ctx, "1")
 	require.NoError(t, err)
 	require.Equal(t, [][]types.EnvVariable{{{
 		Key:      "APP_DB_PASSWORD",
@@ -156,8 +158,10 @@ func TestProvider_PresetFetchesKeysForScopedEnvironment(t *testing.T) {
 		NoInject: true,
 		InMemory: true,
 	}}}, layers)
+	require.Empty(t, unavailable)
 
-	layers, err = service.EffectiveLayers(ctx, "2")
+	layers, unavailable, err = service.EffectiveLayers(ctx, "2")
 	require.NoError(t, err)
 	require.Empty(t, layers)
+	require.Empty(t, unavailable)
 }

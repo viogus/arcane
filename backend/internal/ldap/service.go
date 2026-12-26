@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -205,12 +207,25 @@ func (s *LdapService) SyncAll(ctx context.Context) error {
 		if synced, stageErr = upsertUsers(ctx, tx, snapshot.users, existing, snapshot.memberships); stageErr != nil {
 			return stageErr
 		}
-		if snapshot.memberships != nil {
-			if rolesErr := s.assignRoles(ctx, tx, synced, mappings, roles); rolesErr != nil {
+		softDelete := cfg.LdapSoftDeleteUsers.IsTrue()
+		missing := slices.DeleteFunc(existing, func(u userInternal.User) bool {
+			_, present := snapshot.present[kit.FromPtr(u.LdapID)]
+			return present || (softDelete && u.Disabled)
+		})
+		syncRoles := snapshot.memberships != nil && len(synced) > 0
+		if !syncRoles && len(missing) == 0 {
+			return nil
+		}
+		admins, loadErr := roleInternal.GlobalAdminsInDB(ctx, tx)
+		if loadErr != nil {
+			return loadErr
+		}
+		if syncRoles {
+			if rolesErr := s.assignRoles(ctx, tx, synced, mappings, roles, admins); rolesErr != nil {
 				return rolesErr
 			}
 		}
-		removed, stageErr = s.deprovisionUsers(ctx, tx, cfg, snapshot.present, existing)
+		removed, stageErr = s.deprovisionUsers(ctx, tx, missing, softDelete, admins)
 		return stageErr
 	})
 	if err != nil {
@@ -231,6 +246,10 @@ func (s *LdapService) SyncAll(ctx context.Context) error {
 		}
 		data, mimeType, pictureErr := s.loadPicture(ctx, u.picture)
 		if pictureErr == nil {
+			stored, storedType, readErr := s.userService.GetAvatar(ctx, u.id)
+			if readErr == nil && storedType == mimeType && bytes.Equal(stored, data) {
+				continue
+			}
 			pictureErr = s.userService.UploadAvatar(ctx, u.id, data, mimeType)
 		}
 		if pictureErr != nil {
@@ -378,6 +397,7 @@ func fetchMemberships(ctx context.Context, conn directory, cfg *settingsInternal
 		dnsByUsername[d.username] = append(dnsByUsername[d.username], d.dn)
 	}
 
+	matchedMembers := make(map[string][]string, len(desired))
 	memberships := make(map[string][]string, len(desired))
 	for _, entry := range result.Entries {
 		name := strings.TrimSpace(entry.GetAttributeValue(nameAttr))
@@ -386,9 +406,13 @@ func fetchMemberships(ctx context.Context, conn directory, cfg *settingsInternal
 			continue
 		}
 		for _, member := range entry.GetAttributeValues(memberAttr) {
-			matches := dnsByUsername[strings.TrimSpace(member)]
-			if _, parseErr := ldap.ParseDN(member); parseErr == nil {
-				matches = []string{normalizeDN(member)}
+			matches, matched := matchedMembers[member]
+			if !matched {
+				matches = dnsByUsername[strings.TrimSpace(member)]
+				if _, parseErr := ldap.ParseDN(member); parseErr == nil {
+					matches = []string{normalizeDN(member)}
+				}
+				matchedMembers[member] = matches
 			}
 			if len(matches) != 1 {
 				slog.DebugContext(ctx, "Skipping LDAP group member that does not match exactly one synced user", "group", name, "member", member)
@@ -412,16 +436,26 @@ func upsertUsers(ctx context.Context, tx *gorm.DB, desired []desiredUser, existi
 	synced := make([]syncedUser, 0, len(desired))
 	for _, d := range desired {
 		current := byLdapID[d.ldapID]
+		if current.ID == "" || current.Username != d.username {
+			claimErr := userInternal.ClaimUsername(tx, d.username, current.ID)
+			if errors.Is(claimErr, userInternal.ErrUsernameTaken) {
+				slog.WarnContext(ctx, "Skipping LDAP user whose username is already used by another account", "username", d.username)
+				continue
+			}
+			if claimErr != nil {
+				return nil, claimErr
+			}
+		}
 		var conflicts []string
 		if err := tx.Model(&userInternal.User{}).
 			Where("id <> ?", current.ID).
-			Where("username = ? OR LOWER(email) = LOWER(?)", d.username, kit.FromPtr(d.email)).
+			Where("LOWER(email) = LOWER(?)", kit.FromPtr(d.email)).
 			Limit(1).
 			Pluck("id", &conflicts).Error; err != nil {
 			return nil, fmt.Errorf("failed to check LDAP user %s for conflicts: %w", d.username, err)
 		}
 		if len(conflicts) > 0 {
-			slog.WarnContext(ctx, "Skipping LDAP user whose username or email is already used by another account", "username", d.username)
+			slog.WarnContext(ctx, "Skipping LDAP user whose email is already used by another account", "username", d.username)
 			continue
 		}
 
@@ -438,15 +472,18 @@ func upsertUsers(ctx context.Context, tx *gorm.DB, desired []desiredUser, existi
 		if err := normalization.Normalize(&values); err != nil {
 			return nil, fmt.Errorf("failed to normalize LDAP user %s: %w", d.username, err)
 		}
-		if current.ID == "" {
+		switch {
+		case current.ID == "":
 			if err := tx.Create(&values).Error; err != nil {
 				return nil, fmt.Errorf("failed to create LDAP user %s: %w", d.username, err)
 			}
-		} else if err := tx.Model(&userInternal.User{}).
-			Where("id = ?", values.ID).
-			Select("username", "email", "display_name", "disabled", "updated_at").
-			Updates(&values).Error; err != nil {
-			return nil, fmt.Errorf("failed to update LDAP user %s: %w", d.username, err)
+		case current.Disabled || current.Username != values.Username || kit.FromPtr(current.Email) != kit.FromPtr(values.Email) || kit.FromPtr(current.DisplayName) != kit.FromPtr(values.DisplayName):
+			if err := tx.Model(&userInternal.User{}).
+				Where("id = ?", values.ID).
+				Select("username", "email", "display_name", "disabled", "updated_at").
+				Updates(&values).Error; err != nil {
+				return nil, fmt.Errorf("failed to update LDAP user %s: %w", d.username, err)
+			}
 		}
 		if current.Disabled {
 			slog.InfoContext(ctx, "Re-enabled LDAP user found in the directory again", "username", d.username)
@@ -461,13 +498,9 @@ func upsertUsers(ctx context.Context, tx *gorm.DB, desired []desiredUser, existi
 	return synced, nil
 }
 
-func (s *LdapService) deprovisionUsers(ctx context.Context, tx *gorm.DB, cfg *settingsInternal.Settings, inDirectory map[string]struct{}, existing []userInternal.User) ([]string, error) {
-	softDelete := cfg.LdapSoftDeleteUsers.IsTrue()
-	removed := make([]string, 0, len(existing))
-	for _, u := range existing {
-		if _, found := inDirectory[kit.FromPtr(u.LdapID)]; found || (softDelete && u.Disabled) {
-			continue
-		}
+func (s *LdapService) deprovisionUsers(ctx context.Context, tx *gorm.DB, missing []userInternal.User, softDelete bool, admins roleInternal.GlobalAdminSet) ([]string, error) {
+	removed := make([]string, 0, len(missing))
+	for _, u := range missing {
 		if err := tx.SavePoint(syncSavepoint).Error; err != nil {
 			return nil, fmt.Errorf("failed to create savepoint: %w", err)
 		}
@@ -487,7 +520,7 @@ func (s *LdapService) deprovisionUsers(ctx context.Context, tx *gorm.DB, cfg *se
 		} else if err := tx.Delete(&userInternal.User{}, "id = ?", u.ID).Error; err != nil {
 			return nil, fmt.Errorf("failed to delete LDAP user %s: %w", u.Username, err)
 		}
-		applied, err := settle(ctx, tx, u.Username, s.roleService.AssertGlobalAdminExists(ctx, tx))
+		applied, err := settle(ctx, tx, u.Username, admins.Remove(u.ID))
 		if err != nil {
 			return nil, fmt.Errorf("failed to remove LDAP user %s: %w", u.Username, err)
 		}
@@ -500,7 +533,14 @@ func (s *LdapService) deprovisionUsers(ctx context.Context, tx *gorm.DB, cfg *se
 	return removed, nil
 }
 
-func (s *LdapService) assignRoles(ctx context.Context, tx *gorm.DB, synced []syncedUser, mappings []roleInternal.OidcRoleMapping, roles []roleInternal.Role) error {
+func (s *LdapService) assignRoles(
+	ctx context.Context,
+	tx *gorm.DB,
+	synced []syncedUser,
+	mappings []roleInternal.OidcRoleMapping,
+	roles []roleInternal.Role,
+	globalAdmins roleInternal.GlobalAdminSet,
+) error {
 	permissions := make(map[string][]string, len(roles))
 	for _, r := range roles {
 		permissions[r.ID] = r.Permissions
@@ -529,12 +569,37 @@ func (s *LdapService) assignRoles(ctx context.Context, tx *gorm.DB, synced []syn
 	if loadErr != nil {
 		return loadErr
 	}
+	type grant struct {
+		UserID        string
+		RoleID        string
+		EnvironmentID string
+		ResourceID    string
+		GroupID       string
+	}
+	var grants []grant
+	if err := tx.Raw(`
+		SELECT user_id, role_id, COALESCE(environment_id, '') AS environment_id, COALESCE(resource_id, '') AS resource_id, '' AS group_id
+		FROM user_role_assignments WHERE source = ?
+		UNION ALL
+		SELECT user_id, '', '', '', group_id FROM group_members WHERE source = ?`,
+		roleInternal.RoleAssignmentSourceLdap, groupInternal.SourceLdap).Scan(&grants).Error; err != nil {
+		return fmt.Errorf("failed to load current LDAP roles and groups: %w", err)
+	}
+	current := make(map[string]map[grant]struct{}, len(synced))
+	for _, g := range grants {
+		if current[g.UserID] == nil {
+			current[g.UserID] = make(map[grant]struct{})
+		}
+		current[g.UserID][g] = struct{}{}
+	}
 	// Grant new global admins before revoking old ones so a handoff passes the last-admin guard.
-	admins := make([]syncedUser, 0, len(synced))
-	others := make([]syncedUser, 0, len(synced))
-	for _, u := range synced {
+	assigned := make([][]roleInternal.UserRoleAssignment, len(synced))
+	admins := make([]int, 0, len(synced))
+	others := make([]int, 0, len(synced))
+	for i, u := range synced {
+		assigned[i] = roleInternal.MappedAssignments(mappings, u.groups)
 		granted := authz.NewPermissionSet()
-		for _, a := range roleInternal.MappedAssignments(mappings, u.groups) {
+		for _, a := range assigned[i] {
 			if a.EnvironmentID == nil {
 				granted.AddGlobal(permissions[a.RoleID]...)
 			}
@@ -545,17 +610,30 @@ func (s *LdapService) assignRoles(ctx context.Context, tx *gorm.DB, synced []syn
 			}
 		}
 		if granted.IsGlobalAdmin() {
-			admins = append(admins, u)
+			admins = append(admins, i)
 			continue
 		}
-		others = append(others, u)
+		others = append(others, i)
 	}
 
-	for _, u := range slices.Concat(admins, others) {
+	for _, i := range slices.Concat(admins, others) {
+		u := synced[i]
+		wanted := make(map[grant]struct{}, len(current[u.id]))
+		for _, a := range assigned[i] {
+			wanted[grant{UserID: u.id, RoleID: a.RoleID, EnvironmentID: kit.FromPtr(a.EnvironmentID)}] = struct{}{}
+		}
+		for _, claim := range u.groups {
+			for _, groupID := range claimGroups[strings.ToLower(strings.TrimSpace(claim))] {
+				wanted[grant{UserID: u.id, GroupID: groupID}] = struct{}{}
+			}
+		}
+		if maps.Equal(current[u.id], wanted) {
+			continue
+		}
 		if err := tx.SavePoint(syncSavepoint).Error; err != nil {
 			return fmt.Errorf("failed to create savepoint: %w", err)
 		}
-		err := s.roleService.ReplaceUserAssignmentsInDB(ctx, tx, u.id, roleInternal.RoleAssignmentSourceLdap, roleInternal.MappedAssignments(mappings, u.groups))
+		err := s.roleService.ReplaceUserAssignmentsInDB(ctx, tx, u.id, roleInternal.RoleAssignmentSourceLdap, assigned[i])
 		if err == nil {
 			err = groupInternal.SyncUserMembershipsInDB(ctx, tx, groupInternal.MembershipSync{
 				ClaimGroups: claimGroups,
@@ -565,7 +643,7 @@ func (s *LdapService) assignRoles(ctx context.Context, tx *gorm.DB, synced []syn
 			})
 		}
 		if err == nil {
-			err = s.roleService.AssertGlobalAdminExists(ctx, tx)
+			err = globalAdmins.RefreshUser(ctx, tx, u.id)
 		}
 		if _, settleErr := settle(ctx, tx, u.username, err); settleErr != nil {
 			return fmt.Errorf("failed to sync roles for LDAP user %s: %w", u.username, settleErr)

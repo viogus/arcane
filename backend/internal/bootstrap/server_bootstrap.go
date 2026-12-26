@@ -14,10 +14,11 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/pires/go-proxyproto"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
+
+	mobyClient "github.com/moby/moby/client"
 
 	"getarcane.dev/arcane/v3/internal/config"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
@@ -114,6 +115,8 @@ func NewHTTPServer(lc fx.Lifecycle, p HTTPServerParams) (*http.Server, error) {
 		}
 		tlsConfig = cmp.Or(agentTLSConfig, &tls.Config{})
 		tlsConfig.Certificates = []tls.Certificate{certificate}
+		// ServeTLS adds ALPN to its own clone, but GetConfigForClient also needs it.
+		tlsConfig.NextProtos = []string{"h2", "http/1.1"}
 	}
 
 	http2Window := p.SettingsService.GetSettingsConfig().HTTP2ReceiveWindowMb.AsInt() << 20

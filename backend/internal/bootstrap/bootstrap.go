@@ -12,18 +12,20 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
-	mobySwarm "github.com/moby/moby/api/types/swarm"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/subosito/gotenv"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
 
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
+
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/sys/crypto"
 
+	"getarcane.dev/arcane/v3/buildables"
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/config/schema"
@@ -48,6 +50,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/francis"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/logging"
+	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/startup"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
@@ -121,6 +124,9 @@ func Bootstrap(ctx context.Context) error {
 	defer FlushLogs()
 	database.SetGormLogger(BuildGormLogger(cfg))
 	slog.InfoContext(ctx, "Arcane is starting...", "version", config.Version)
+	if strings.TrimSpace(buildables.EnabledFeatures) != "" {
+		slog.WarnContext(ctx, "Buildables are deprecated. Configure plugins in data/plugins.yaml and rebuild without ENABLED_FEATURES.", "buildables", buildables.EnabledFeatures)
+	}
 	startup.ApplyMemoryLimit(ctx)
 	slog.InfoContext(ctx, "Arcane Identity Configuration", "puid", os.Getuid(), "pgid", os.Getgid())
 
@@ -288,6 +294,9 @@ func applicationOptions(
 				})
 			},
 			func(lc fx.Lifecycle, variables *variableInternal.VariableService, _ *http.Server) {
+				// Secret provider values live only in memory; refuse deploys until the first sync loads them.
+				// Set before any start hook so scheduled work cannot deploy first; an agent waits for its manager.
+				projects.SetRuntimeGlobalEnv(nil, []string{"startup sync in progress"})
 				if cfg.AgentEnabled {
 					return
 				}
@@ -428,7 +437,7 @@ func describeAgentHost(ctx context.Context, dockerClient *mobyClient.Client) (ty
 				}
 			}
 			if len(managerIDs) == 0 {
-				return types.AgentEnrollRequest{}, errors.New("waiting for Docker to report Swarm managers")
+				return types.AgentEnrollRequest{}, startup.ErrAwaitingSwarmManagers
 			}
 		}
 	}
@@ -441,8 +450,8 @@ func describeAgentHost(ctx context.Context, dockerClient *mobyClient.Client) (ty
 }
 
 func initializeStartupState(p initializeStartupStateParams) error {
-	p.Activity.Changes.Subscribe(func(environmentID string) {
-		p.Event.PublishChange(environmentID, "activity")
+	p.Activity.Changes.Subscribe(func(item types.Activity) {
+		p.Event.PublishChange(item.EnvironmentID, "activity")
 	})
 
 	if p.Docker.LocalDockerEnabled() {

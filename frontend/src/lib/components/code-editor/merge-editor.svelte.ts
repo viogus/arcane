@@ -4,12 +4,15 @@ import { EditorView } from '@codemirror/view';
 import { untrack } from 'svelte';
 import type { Attachment } from 'svelte/attachments';
 
+import { m } from '#lib/paraglide/messages.js';
+
 import type { CodeLanguage } from './analysis/types';
 
 export type MergeAttachmentParams = {
 	diffActive: boolean;
 	readOnly: boolean;
 	language: CodeLanguage;
+	label?: string;
 	value: string;
 	baseline: string;
 };
@@ -30,7 +33,8 @@ export function createMergeHostAttachment(
 	options: CreateMergeHostAttachmentOptions,
 	getParams: () => MergeAttachmentParams
 ): Attachment<HTMLDivElement> {
-	const { getTheme, getLanguageExtension, loadLanguageExtension, onValueChange, onPrimaryViewReady, onLoadError } = options;
+	const { getTheme, getLanguageExtension, loadLanguageExtension, onValueChange, onPrimaryViewReady, onLoadError } =
+		options;
 
 	return (node) => {
 		let currentParams = untrack(getParams);
@@ -81,7 +85,10 @@ export function createMergeHostAttachment(
 			let MergeViewCtor: typeof MergeView;
 			let languageExtensions: Extension[];
 			try {
-				const [mergeModule, loadedLanguage] = await Promise.all([import('@codemirror/merge'), loadLanguageExtension(language)]);
+				const [mergeModule, loadedLanguage] = await Promise.all([
+					import('@codemirror/merge'),
+					loadLanguageExtension(language)
+				]);
 				MergeViewCtor = mergeModule.MergeView;
 				languageExtensions = loadedLanguage;
 			} catch (error) {
@@ -103,6 +110,7 @@ export function createMergeHostAttachment(
 						...getLanguageExtension(language, { lightweight: true, languageExtensions }),
 						...(currentParams.readOnly ? readonlyExtension : []),
 						themeCompartmentA.of(theme),
+						EditorView.contentAttributes.of(currentParams.label ? { 'aria-label': currentParams.label } : {}),
 						EditorView.updateListener.of((update) => {
 							if (update.docChanged) {
 								onValueChange(update.state.doc.toString());
@@ -112,7 +120,12 @@ export function createMergeHostAttachment(
 				},
 				b: {
 					doc: currentParams.baseline,
-					extensions: [...languageExtensions, ...readonlyExtension, themeCompartmentB.of(theme)]
+					extensions: [
+						...languageExtensions,
+						...readonlyExtension,
+						themeCompartmentB.of(theme),
+						EditorView.contentAttributes.of({ 'aria-label': m.original_read_only() })
+					]
 				}
 			});
 
@@ -121,7 +134,10 @@ export function createMergeHostAttachment(
 		};
 
 		const applyParams = (nextParams: MergeAttachmentParams) => {
-			const mustRecreate = nextParams.language !== currentParams.language || nextParams.readOnly !== currentParams.readOnly;
+			const mustRecreate =
+				nextParams.language !== currentParams.language ||
+				nextParams.readOnly !== currentParams.readOnly ||
+				nextParams.label !== currentParams.label;
 			currentParams = nextParams;
 
 			if (!currentParams.diffActive) {

@@ -1,6 +1,7 @@
 import { createQueries, hashKey, useQueryClient, type CreateQueryOptions, type QueryKey } from '@tanstack/svelte-query';
 import { tick } from 'svelte';
 import { toast } from 'svelte-sonner';
+import { SvelteSet } from 'svelte/reactivity';
 
 import { m } from '#lib/paraglide/messages.js';
 import type { Workspace, WorkspaceFileEntry } from '#lib/types/workspace.js';
@@ -34,18 +35,18 @@ export function useWorkspaceFolders<TQueryKey extends QueryKey>({
 }: UseWorkspaceFoldersOptions<TQueryKey>) {
 	const queryClient = useQueryClient();
 	const scope = $derived(hashKey(folderQuery('').queryKey));
-	let opened = $state({ scope: '', paths: [''] });
+	let opened = $state.raw({ scope: '', paths: [''] });
 	const paths = $derived(opened.scope === scope ? opened.paths : ['']);
 	const queries = createQueries(() => ({
 		queries: paths.map((path) => ({ ...folderQuery(path), enabled: enabled() }))
 	}));
 	const files = $derived(queries.flatMap((query) => query.data?.files ?? []));
 	const displayFiles = $derived(applyWorkspaceFileChangesForDisplay(files, changes?.() ?? []));
-	const loadedPaths = $derived(new Set(paths.filter((_, index) => queries[index]?.data)));
+	const loadedPaths = $derived(new SvelteSet(paths.filter((_, index) => queries[index]?.data)));
 	const loaded = $derived.by(() => {
 		if (!changes) return loadedPaths;
 		const staged = changes();
-		return new Set(
+		return new SvelteSet(
 			displayFiles
 				.filter((file) => {
 					if (!file.isDirectory) return false;
@@ -58,7 +59,7 @@ export function useWorkspaceFolders<TQueryKey extends QueryKey>({
 	const truncated = $derived(queries.some((query) => query.data?.fileTreeTruncated));
 
 	function setPaths(next: string[]) {
-		opened = { scope, paths: [...new Set(next)] };
+		opened = { scope, paths: [...new SvelteSet(next)] };
 	}
 
 	return {
@@ -83,14 +84,21 @@ export function useWorkspaceFolders<TQueryKey extends QueryKey>({
 		async load(relativePath: string): Promise<boolean> {
 			if (!enabled()) return false;
 			const serverPath = changes ? workspaceFileServerPath(changes(), relativePath) : relativePath;
-			if (serverPath === null || (serverPath && !files.some((file) => file.relativePath === serverPath && file.isDirectory)))
+			if (
+				serverPath === null ||
+				(serverPath && !files.some((file) => file.relativePath === serverPath && file.isDirectory))
+			)
 				return true;
 			const requestedScope = scope;
 			setPaths([...paths, serverPath]);
-			const result = await tryCatch(queryClient.ensureQueryData({ ...folderQuery(serverPath), revalidateIfStale: true }));
+			const result = await tryCatch(
+				queryClient.ensureQueryData({ ...folderQuery(serverPath), revalidateIfStale: true })
+			);
 			if (requestedScope !== scope) return false;
 			if (result.error !== null) {
-				toast.error(m.common_load_failed({ resource: relativePath }), { description: extractApiErrorMessage(result.error) });
+				toast.error(m.common_load_failed({ resource: relativePath }), {
+					description: extractApiErrorMessage(result.error)
+				});
 				return false;
 			}
 			await tick();

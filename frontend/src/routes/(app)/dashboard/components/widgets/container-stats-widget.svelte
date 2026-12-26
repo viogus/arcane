@@ -8,6 +8,7 @@
 	import { containerDetailQuery } from '#lib/query/containers.js';
 	import type { ContainerResourceSample } from '#lib/types/container.js';
 	import { cn } from '#lib/utils.js';
+	import { scopedStreamNeedsAgentUpgrade } from '#lib/utils/auth.js';
 	import type { DashboardWidget } from '#lib/utils/dashboard-layout.js';
 	import { rowKey } from '#lib/utils/environments.js';
 	import { bytes, formatElapsedTime, instantEpochMilliseconds } from '#lib/utils/formatting.js';
@@ -36,7 +37,7 @@
 
 	let { widget }: { widget: DashboardWidget } = $props();
 
-	const statsManager = new ContainerStatsManager();
+	const statsManager = new ContainerStatsManager({ trackHistory: true });
 	onDestroy(() => statsManager.destroy());
 
 	const config = $derived(widget.config ?? {});
@@ -60,7 +61,8 @@
 		return samples.slice(1).map((current, index) => {
 			const previous = samples[index]!;
 			const seconds =
-				((instantEpochMilliseconds(current.sampleTime) ?? 0) - (instantEpochMilliseconds(previous.sampleTime) ?? 0)) / 1000;
+				((instantEpochMilliseconds(current.sampleTime) ?? 0) - (instantEpochMilliseconds(previous.sampleTime) ?? 0)) /
+				1000;
 			return seconds > 0 ? Math.max(0, (current[field] - previous[field]) / seconds) : 0;
 		});
 	}
@@ -100,8 +102,11 @@
 	>
 		{#each series as line (line.class)}
 			{#if line.values.length > 1}
-				{@const points = sparkPoints(line.values, max)}
-				<polygon points="0,{SPARK_HEIGHT} {points} 100,{SPARK_HEIGHT}" class={cn('fill-current opacity-10', line.class)} />
+				{const points = $derived(sparkPoints(line.values, max))}
+				<polygon
+					points="0,{SPARK_HEIGHT} {points} 100,{SPARK_HEIGHT}"
+					class={cn('fill-current opacity-10', line.class)}
+				/>
 				<polyline
 					{points}
 					fill="none"
@@ -156,7 +161,7 @@
 <DashboardPanel title={widget.title || m.container_stats()} actions={containerLink}>
 	<WidgetStatus {target} data={containerQuery.data} error={containerQuery.error} resource={m.container()}>
 		{#snippet children(container)}
-			{@const health = HEALTH_BADGES[container.state.health?.status ?? '']}
+			{const health = $derived(HEALTH_BADGES[container.state.health?.status ?? ''])}
 			<div class="@container flex flex-col gap-4 py-1">
 				<div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
 					<Badge variant={getStateBadgeVariant(container.state.status)} size="sm">
@@ -173,13 +178,18 @@
 							</span>
 						</span>
 					{/if}
-					<span class="min-w-0 flex-1 truncate text-right font-mono text-xs text-muted-foreground" title={container.image}>
+					<span
+						class="min-w-0 flex-1 truncate text-right font-mono text-xs text-muted-foreground"
+						title={container.image}
+					>
 						{container.image}
 					</span>
 				</div>
 
 				{#if !container.state.running}
 					<p class="py-2 text-sm text-muted-foreground">{m.containers_stats_unavailable()}</p>
+				{:else if !sample && scopedStreamNeedsAgentUpgrade(environmentId, 'containers:read')}
+					<p class="py-2 text-sm text-muted-foreground">{m.agent_upgrade_required_scoped_stream()}</p>
 				{:else if !sample && statsManager.hasError(key)}
 					<p class="py-2 text-sm text-muted-foreground">{m.containers_stats_stream_failed()}</p>
 				{:else if !sample}
@@ -192,7 +202,9 @@
 						{/each}
 					</div>
 				{:else}
-					{@const memoryPercent = sample.memoryLimitBytes ? (sample.memoryUsageBytes / sample.memoryLimitBytes) * 100 : undefined}
+					{const memoryPercent = $derived(
+						sample.memoryLimitBytes ? (sample.memoryUsageBytes / sample.memoryLimitBytes) * 100 : undefined
+					)}
 					<div class="grid grid-cols-2 gap-6">
 						{@render gauge(
 							'cpu',

@@ -8,6 +8,7 @@ on:
     paths:
       - '.depot/workflows/**'
       - '.depot/actions/publish-images/action.yml'
+      - 'just/deps/install.just'
       - 'pnpm-lock.yaml'
       - 'tests/package.json'
   schedule:
@@ -32,6 +33,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          github-server-url: https://g7r5wqb57k.code.depot.dev
+          token: ${{ env.DEPOT_TOKEN }}
 
       - name: Cache pnpm store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -40,7 +44,7 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
+        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
         with:
           node-version: 26
           cache: false
@@ -55,10 +59,13 @@ jobs:
           sudo apt-get install -y gcc gettext-base
 
       - name: Install version tools
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: just,git-cliff@2.14.2
           fallback: none
+
+      - name: Install Oxvelte
+        run: just deps install oxvelte
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

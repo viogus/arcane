@@ -2,6 +2,7 @@
 	import { toast } from 'svelte-sonner';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
+	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import { Slider } from '#lib/components/ui/slider/index.js';
 	import {
@@ -78,6 +79,18 @@
 		});
 	}
 
+	function confirmRemove() {
+		openConfirmDialog({
+			title: m.common_remove_title({ resource: m.resource_background_image() }),
+			message: m.common_remove_confirm({ resource: m.resource_background_image() }),
+			confirm: {
+				label: m.common_remove(),
+				destructive: true,
+				action: remove
+			}
+		});
+	}
+
 	async function remove() {
 		const wasSelected = selected === BACKDROP_CUSTOM;
 		await handleApiResultWithCallbacks({
@@ -142,7 +155,12 @@
 	{#snippet helpText()}
 		{#if selectedPreset}
 			{m.photo_by()}
-			<a href={selectedPreset.photographerUrl} target="_blank" rel="noopener noreferrer" class="underline underline-offset-2">
+			<a
+				href={selectedPreset.photographerUrl}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="underline underline-offset-2"
+			>
 				{selectedPreset.photographer}
 			</a>
 			{m.on_unsplash()}
@@ -152,68 +170,69 @@
 
 {#if backdropUrl}
 	<SettingsRow label={m.uploaded_background()} description={m.uploaded_background_description({ maxSizeMb })}>
-		{#snippet children()}
-			<div class="flex flex-wrap items-center gap-3">
-				<img src={backdropUrl} alt={m.uploaded_background()} class="h-13 w-21 rounded-xl border border-border/70 object-cover" />
-				<ArcaneButton
-					action="base"
-					size="sm"
-					icon={UploadIcon}
-					customLabel={m.replace()}
-					loading={uploading}
-					disabled={uploading || removing}
-					onclick={() => fileInput?.click()}
+		<div class="flex flex-wrap items-center gap-3">
+			<img
+				src={backdropUrl}
+				alt={m.uploaded_background()}
+				class="h-13 w-21 rounded-xl border border-border/70 object-cover"
+			/>
+			<ArcaneButton
+				action="base"
+				icon={UploadIcon}
+				customLabel={m.replace()}
+				loading={uploading}
+				disabled={uploading || removing}
+				onclick={() => fileInput?.click()}
+			/>
+			<ArcaneButton action="remove" loading={removing} disabled={uploading || removing} onclick={confirmRemove} />
+		</div>
+	</SettingsRow>
+{/if}
+
+{#if selected !== BACKDROP_NONE}
+	<SettingsRow label={m.background_blur()} description={m.background_blur_description()}>
+		{#snippet children({ describedBy })}
+			<div class="flex items-center gap-4">
+				<Slider
+					type="single"
+					value={blur}
+					min={0}
+					max={100}
+					step={5}
+					onValueChange={(value) => (blurDraft = value)}
+					onValueCommit={(value) => {
+						void saveUserPreferences({ backdropBlur: value });
+						blurDraft = null;
+					}}
+					aria-label={m.background_blur()}
+					aria-describedby={describedBy}
+					class="max-w-64"
 				/>
-				<ArcaneButton action="remove" size="sm" loading={removing} disabled={uploading || removing} onclick={remove} />
+				<span class="w-10 text-right text-xs text-muted-foreground tabular-nums">{blur}%</span>
+			</div>
+		{/snippet}
+	</SettingsRow>
+
+	<SettingsRow label={m.background_dim()} description={m.background_dim_description()}>
+		{#snippet children({ describedBy })}
+			<div class="flex items-center gap-4">
+				<Slider
+					type="single"
+					value={dim}
+					min={0}
+					max={80}
+					step={5}
+					onValueChange={(value) => (dimDraft = value)}
+					onValueCommit={(value) => {
+						void saveUserPreferences({ backdropDim: value });
+						dimDraft = null;
+					}}
+					aria-label={m.background_dim()}
+					aria-describedby={describedBy}
+					class="max-w-64"
+				/>
+				<span class="w-10 text-right text-xs text-muted-foreground tabular-nums">{dim}%</span>
 			</div>
 		{/snippet}
 	</SettingsRow>
 {/if}
-
-<SettingsRow label={m.background_blur()} description={m.background_blur_description()}>
-	{#snippet children({ describedBy })}
-		<div class="flex items-center gap-4">
-			<Slider
-				type="single"
-				value={blur}
-				min={0}
-				max={100}
-				step={5}
-				disabled={selected === BACKDROP_NONE}
-				onValueChange={(value) => (blurDraft = value)}
-				onValueCommit={(value) => {
-					void saveUserPreferences({ backdropBlur: value });
-					blurDraft = null;
-				}}
-				aria-label={m.background_blur()}
-				aria-describedby={describedBy}
-				class="max-w-64"
-			/>
-			<span class="w-10 text-right text-xs text-muted-foreground tabular-nums">{blur}%</span>
-		</div>
-	{/snippet}
-</SettingsRow>
-
-<SettingsRow label={m.background_dim()} description={m.background_dim_description()}>
-	{#snippet children({ describedBy })}
-		<div class="flex items-center gap-4">
-			<Slider
-				type="single"
-				value={dim}
-				min={0}
-				max={80}
-				step={5}
-				disabled={selected === BACKDROP_NONE}
-				onValueChange={(value) => (dimDraft = value)}
-				onValueCommit={(value) => {
-					void saveUserPreferences({ backdropDim: value });
-					dimDraft = null;
-				}}
-				aria-label={m.background_dim()}
-				aria-describedby={describedBy}
-				class="max-w-64"
-			/>
-			<span class="w-10 text-right text-xs text-muted-foreground tabular-nums">{dim}%</span>
-		</div>
-	{/snippet}
-</SettingsRow>

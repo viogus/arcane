@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -35,6 +36,7 @@ type (
 		db         *database.DB
 		engine     *providers.Engine
 		entries    *cache.Cache[string, []types.EnvVariable]
+		failures   *cache.Cache[string, error]
 		fetchLocks concurrency.KeyedMutex
 	}
 
@@ -66,7 +68,11 @@ type (
 	}
 )
 
-const presetsDir = "providers"
+const (
+	presetsDir = "providers"
+	// Background syncs wait this long before retrying a failed provider; Refresh and saves retry at once.
+	fetchRetryDelay = 2 * time.Minute
+)
 
 var (
 	ErrProviderNotFound       = common.Classify(common.ErrNotFound, errors.New("provider not found"))
@@ -88,7 +94,8 @@ func NewService(p ServiceParams) *Service {
 			HTTPClient:   p.HTTPClient,
 			DockerClient: p.DockerClient,
 		}),
-		entries: &cache.Cache[string, []types.EnvVariable]{},
+		entries:  &cache.Cache[string, []types.EnvVariable]{},
+		failures: &cache.Cache[string, error]{},
 	}
 }
 
@@ -109,9 +116,13 @@ func (s *Service) List(ctx context.Context) ([]types.Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to list providers: %w", err)
 	}
+	presets, err := s.Presets()
+	if err != nil {
+		return nil, err
+	}
 	result := make([]types.Provider, 0, len(records))
 	for _, record := range records {
-		dto, dtoErr := toDTO(record)
+		dto, dtoErr := toDTO(record, presets)
 		if dtoErr != nil {
 			return nil, dtoErr
 		}
@@ -125,7 +136,11 @@ func (s *Service) Get(ctx context.Context, id string) (types.Provider, error) {
 	if err != nil {
 		return types.Provider{}, err
 	}
-	return toDTO(record)
+	presets, err := s.Presets()
+	if err != nil {
+		return types.Provider{}, err
+	}
+	return toDTO(record, presets)
 }
 
 func (s *Service) Create(ctx context.Context, req WriteRequest) (types.Provider, error) {
@@ -284,6 +299,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 	s.engine.ForgetProvider(id)
 	s.entries.Delete(id)
+	s.failures.Delete(id)
 	return nil
 }
 
@@ -294,6 +310,38 @@ func (s *Service) Refresh(ctx context.Context, id string) (types.Provider, error
 	}
 	defer unlock()
 	return s.refetch(ctx, id, false)
+}
+
+// RefreshAll refetches every enabled provider; a provider that fails keeps its last values.
+func (s *Service) RefreshAll(ctx context.Context) error {
+	var ids []string
+	if err := s.db.WithContext(ctx).Model(&Provider{}).Where("enabled = ?", true).Order("created_at, id").Pluck("id", &ids).Error; err != nil {
+		return fmt.Errorf("failed to load providers: %w", err)
+	}
+	var errs []error
+	for _, id := range ids {
+		if _, err := s.Refresh(ctx, id); err != nil && !errors.Is(err, ErrProviderNotFound) {
+			errs = append(errs, err)
+		}
+	}
+	for _, id := range kit.Unique(slices.Concat(s.entries.Keys(), s.failures.Keys())) {
+		if slices.Contains(ids, id) {
+			continue
+		}
+		unlock := s.fetchLocks.Lock(id)
+		var count int64
+		err := s.db.WithContext(ctx).Model(&Provider{}).Where("id = ?", id).Count(&count).Error
+		if err == nil && count == 0 {
+			s.engine.ForgetProvider(id)
+			s.entries.Delete(id)
+			s.failures.Delete(id)
+		}
+		unlock()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to check provider: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) Test(ctx context.Context, req TestRequest) (types.ProviderTestResult, error) {
@@ -343,20 +391,24 @@ func (s *Service) testBase(ctx context.Context, id string) (providerConfig, erro
 	return configOf(record)
 }
 
-func (s *Service) EffectiveLayers(ctx context.Context, envID string) ([][]types.EnvVariable, error) {
+// EffectiveLayers returns the provider values for envID and the names of providers whose values could not be loaded.
+func (s *Service) EffectiveLayers(ctx context.Context, envID string) ([][]types.EnvVariable, []string, error) {
 	var records []Provider
-	if err := s.db.WithContext(ctx).Preload("Environments").Where("enabled = ?", true).Order("created_at, id").Find(&records).Error; err != nil {
-		return nil, fmt.Errorf("failed to load providers: %w", err)
+	if err := s.db.WithContext(ctx).Select("id", "name").
+		Where("enabled = ? AND (all_environments = ? OR id IN (?))", true, true, s.db.Table(providerScope.Table).Select(providerScope.OwnerColumn).Where("environment_id = ?", envID)).
+		Order("created_at, id").
+		Find(&records).Error; err != nil {
+		return nil, nil, fmt.Errorf("failed to load providers: %w", err)
 	}
 
 	var global, scoped [][]types.EnvVariable
+	var unavailable []string
 	for _, record := range records {
-		if !record.AllEnvironments && !environmentInternal.ContainsID(record.Environments, envID) {
-			continue
-		}
 		entries, allEnvironments, err := s.scopedEntries(ctx, record.ID, envID)
 		if err != nil {
-			return nil, fmt.Errorf("provider %q has no values: %w", record.Name, err)
+			slog.WarnContext(ctx, "Skipping provider without values", "providerId", record.ID, "error", err)
+			unavailable = append(unavailable, record.Name)
+			continue
 		}
 		if entries == nil {
 			continue
@@ -367,7 +419,7 @@ func (s *Service) EffectiveLayers(ctx context.Context, envID string) ([][]types.
 			scoped = append(scoped, entries)
 		}
 	}
-	return append(global, scoped...), nil
+	return append(global, scoped...), unavailable, nil
 }
 
 func (s *Service) refetch(ctx context.Context, id string, invalidate bool) (types.Provider, error) {
@@ -403,17 +455,20 @@ func (s *Service) scopedEntries(ctx context.Context, id, envID string) ([]types.
 	}
 	defer unlock()
 
-	current, err := providerScope.Load(ctx, s.db, id, ErrProviderNotFound)
-	if errors.Is(err, ErrProviderNotFound) {
+	var current Provider
+	err = s.db.WithContext(ctx).
+		Where("enabled = ? AND (all_environments = ? OR id IN (?))", true, true, s.db.Table(providerScope.Table).Select(providerScope.OwnerColumn).Where("environment_id = ?", envID)).
+		First(&current, "id = ?", id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, err
-	}
-	if !current.Enabled || (!current.AllEnvironments && !environmentInternal.ContainsID(current.Environments, envID)) {
-		return nil, false, nil
+		return nil, false, fmt.Errorf("failed to load provider: %w", err)
 	}
 	entries, ok, _ := s.entries.Get(current.ID)
+	if failErr, failed, _ := s.failures.Get(current.ID); !ok && failed {
+		return nil, false, failErr
+	}
 	if !ok {
 		if entries, err = s.fetch(context.WithoutCancel(ctx), current); err != nil {
 			return nil, false, err
@@ -459,8 +514,14 @@ func (s *Service) fetch(ctx context.Context, record Provider) ([]types.EnvVariab
 		slog.WarnContext(ctx, "Failed to record provider fetch status", "providerId", record.ID, "error", updateErr)
 	}
 	if err != nil {
+		s.failures.Set(cache.Entry[string, error]{
+			Key:   record.ID,
+			Value: err,
+			TTL:   fetchRetryDelay,
+		})
 		return nil, err
 	}
+	s.failures.Delete(record.ID)
 	s.entries.Set(cache.Entry[string, []types.EnvVariable]{
 		Key:   record.ID,
 		Value: entries,
@@ -622,8 +683,31 @@ func authorizeContainerKind(kind string, permissions *authz.PermissionSet) error
 	return nil
 }
 
+func withIcons(definition, icons types.ProviderDefinition) types.ProviderDefinition {
+	return types.ProviderDefinition{ //exhaustruct:enforce
+		ID:           definition.ID,
+		Name:         definition.Name,
+		Description:  definition.Description,
+		Icon:         icons.Icon,
+		IconLight:    icons.IconLight,
+		IconDark:     icons.IconDark,
+		Kind:         definition.Kind,
+		Inputs:       definition.Inputs,
+		Credentials:  definition.Credentials,
+		Login:        definition.Login,
+		Fetch:        definition.Fetch,
+		Image:        definition.Image,
+		Env:          definition.Env,
+		Args:         definition.Args,
+		Format:       definition.Format,
+		Extract:      definition.Extract,
+		Version:      definition.Version,
+		PathRequired: definition.PathRequired,
+	}
+}
+
 func sameDefinition(a, b types.ProviderDefinition) bool {
-	encodedA, errA := json.Marshal(a, json.Deterministic(true))
+	encodedA, errA := json.Marshal(withIcons(a, b), json.Deterministic(true))
 	encodedB, errB := json.Marshal(b, json.Deterministic(true))
 	return errA == nil && errB == nil && bytes.Equal(encodedA, encodedB)
 }
@@ -645,10 +729,17 @@ func entryKeys(entries []types.EnvVariable) []string {
 	return keys
 }
 
-func toDTO(record Provider) (types.Provider, error) {
+func toDTO(record Provider, presets []types.ProviderPreset) (types.Provider, error) {
 	config, err := configOf(record)
 	if err != nil {
 		return types.Provider{}, err
+	}
+	definition := config.definition
+	index := slices.IndexFunc(presets, func(preset types.ProviderPreset) bool {
+		return preset.Definition.ID == record.PresetID
+	})
+	if index >= 0 && cmp.Or(definition.Icon, definition.IconLight, definition.IconDark) == "" {
+		definition = withIcons(definition, presets[index].Definition)
 	}
 	return types.Provider{ //exhaustruct:enforce
 		CreatedAt:            record.CreatedAt,
@@ -658,7 +749,7 @@ func toDTO(record Provider) (types.Provider, error) {
 		Name:                 record.Name,
 		Kind:                 record.Kind,
 		PresetID:             record.PresetID,
-		Definition:           config.definition,
+		Definition:           definition,
 		Inputs:               record.Inputs,
 		CredentialKeys:       slices.Sorted(maps.Keys(config.credentials)),
 		Path:                 record.Path,

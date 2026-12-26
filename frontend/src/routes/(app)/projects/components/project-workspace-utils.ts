@@ -4,11 +4,8 @@ import { m } from '#lib/paraglide/messages.js';
 import {
 	joinWorkspaceFilePath,
 	validateWorkspaceFileName,
-	workspaceFileParentPath,
-	type WorkspaceDisplayEntry
+	workspaceFileParentPath
 } from '#lib/utils/workspace-files.js';
-
-export type ProjectWorkspaceEntry = WorkspaceDisplayEntry;
 
 const reservedRootNames = new Set([
 	'.env',
@@ -39,12 +36,16 @@ export function validateProjectWorkspaceFileName(
 	return normalized;
 }
 
-export function isReservedProjectFileName(name: string, composeFileName = 'compose.yaml'): boolean {
+function isReservedProjectFileName(name: string, composeFileName = 'compose.yaml'): boolean {
 	const lower = name.trim().toLowerCase();
 	return lower === composeFileName.toLowerCase() || reservedRootNames.has(lower);
 }
 
-function requireValidProjectWorkspaceFileName(name: string, parentPath: string, composeFileName: string): string | null {
+function requireValidProjectWorkspaceFileName(
+	name: string,
+	parentPath: string,
+	composeFileName: string
+): string | null {
 	const normalized = validateProjectWorkspaceFileName(name, parentPath, composeFileName);
 	if (!normalized) toast.error(m.workspace_file_invalid_name());
 	return normalized;

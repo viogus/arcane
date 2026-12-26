@@ -1,8 +1,12 @@
 package types
 
 import (
+	"cmp"
+	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
+	"strconv"
 	"time"
 
 	mobySwarm "github.com/moby/moby/api/types/swarm"
@@ -249,8 +253,10 @@ type (
 		RunningReplicas uint64 `json:"runningReplicas"`
 	}
 
+	SwarmServiceSpec mobySwarm.ServiceSpec
+
 	SwarmServiceInspect struct {
-		Spec           mobySwarm.ServiceSpec                `json:"spec"`
+		Spec           SwarmServiceSpec                     `json:"spec"`
 		CreatedAt      time.Time                            `json:"createdAt"`
 		UpdatedAt      time.Time                            `json:"updatedAt"`
 		UpdateStatus   *mobySwarm.UpdateStatus              `json:"updateStatus,omitempty"`
@@ -622,22 +628,26 @@ func NewSwarmServiceSummary(service mobySwarm.Service, nodeNames []string, netwo
 	}
 }
 
+func (s SwarmServiceSpec) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return json.MarshalEncode(enc, mobySwarm.ServiceSpec(s), jsonv1.OmitEmptyWithLegacySemantics(true))
+}
+
 func NewSwarmServiceInspect(service mobySwarm.Service) SwarmServiceInspect {
 	return SwarmServiceInspect{
 		ID:           service.ID,
 		Version:      service.Version,
 		CreatedAt:    service.CreatedAt,
 		UpdatedAt:    service.UpdatedAt,
-		Spec:         service.Spec,
+		Spec:         SwarmServiceSpec(service.Spec),
 		Endpoint:     service.Endpoint,
 		UpdateStatus: service.UpdateStatus,
 	}
 }
 
 func NewSwarmTaskSummary(task mobySwarm.Task, serviceName, nodeName string) SwarmTaskSummary {
-	name := ""
-	if task.Name != "" {
-		name = task.Name
+	instance := task.NodeID
+	if task.Slot != 0 {
+		instance = strconv.Itoa(task.Slot)
 	}
 
 	image := ""
@@ -650,26 +660,19 @@ func NewSwarmTaskSummary(task mobySwarm.Task, serviceName, nodeName string) Swar
 		containerID = task.Status.ContainerStatus.ContainerID
 	}
 
-	errorMessage := task.Status.Err
-	if errorMessage == "" {
-		errorMessage = task.Status.Message
-	}
-
-	slot := task.Slot
-
 	return SwarmTaskSummary{
 		ID:           task.ID,
-		Name:         name,
+		Name:         cmp.Or(task.Name, cmp.Or(serviceName, task.ServiceID)+"."+instance),
 		ServiceID:    task.ServiceID,
 		ServiceName:  serviceName,
 		NodeID:       task.NodeID,
 		NodeName:     nodeName,
 		DesiredState: string(task.DesiredState),
 		CurrentState: string(task.Status.State),
-		Error:        errorMessage,
+		Error:        task.Status.Err,
 		ContainerID:  containerID,
 		Image:        image,
-		Slot:         slot,
+		Slot:         task.Slot,
 		CreatedAt:    task.CreatedAt,
 		UpdatedAt:    task.UpdatedAt,
 	}

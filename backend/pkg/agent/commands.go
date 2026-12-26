@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/samber/mo"
-
 	kit "kit.getarcane.app"
 )
 
@@ -17,6 +15,7 @@ var (
 		{Method: http.MethodGet, PathPattern: "/api/app/version", CommandName: "system.version"},
 		{Method: http.MethodGet, PathPattern: "/api/swarm/identity", CommandName: "swarm.node_identity"},
 		{Method: http.MethodPost, PathPattern: "/api/registries/sync", CommandName: "container_registry.sync"},
+		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/registries/tools/versions", CommandName: "container_registry.tools_versions"},
 		{Method: http.MethodPost, PathPattern: "/api/git/repositories/sync", CommandName: "git_repository.sync"},
 		{Method: http.MethodPost, PathPattern: "/api/backups/s3/sync", CommandName: "s3_destination.sync"},
 		{Method: http.MethodGet, PathPattern: "/api/backups/s3/{id}/usage", CommandName: "s3_destination.in_use"},
@@ -43,6 +42,12 @@ var (
 		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/containers/{containerId}/logs/download", CommandName: "container.logs.download"},
 		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/containers/{containerId}/commit", CommandName: "container.commit"},
 		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/containers/compose", CommandName: "container.generate_compose"},
+
+		{Method: http.MethodDelete, PathPattern: "/api/agents/{id}/plugins/{pluginId}", CommandName: "plugin.uninstall"},
+		{Method: http.MethodPut, PathPattern: "/api/agents/{id}/plugins", CommandName: "plugin.install"},
+		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/plugins", CommandName: "plugin.list"},
+		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/plugins/{pluginId}/page", CommandName: "plugin.page"},
+		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/plugins/{pluginId}/api/{method}", CommandName: "plugin.call"},
 
 		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/ports", CommandName: "port.list"},
 
@@ -334,14 +339,14 @@ var (
 	commandRoutesIndex = buildCommandRouteIndex(commandRoutes)
 )
 
-func ResolveCommandName(method, requestPath string, stream bool) mo.Option[string] {
+func ResolveCommandName(method, requestPath string, stream bool) kit.Option[string] {
 	requestPath, _, _ = strings.Cut(strings.TrimSpace(requestPath), "?")
 	root := commandRoutesIndex[commandRouteKey{Method: kit.Ternary(stream, "", strings.ToUpper(strings.TrimSpace(method))), Stream: stream}]
 	route := root.match(strings.Split(strings.Trim(requestPath, "/"), "/"))
 	if route == nil {
-		return mo.None[string]()
+		return kit.None[string]()
 	}
-	return mo.Some(route.CommandName)
+	return kit.Some(route.CommandName)
 }
 
 func (n *commandRouteNode) match(parts []string) *CommandRoute {

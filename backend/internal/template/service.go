@@ -21,7 +21,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/samber/mo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -30,11 +29,9 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/fs"
-	"kit.getarcane.app/mapping"
 	"kit.getarcane.app/normalization"
 
 	"getarcane.dev/arcane/v3/internal/common"
@@ -186,14 +183,9 @@ func (s *TemplateService) GetAllTemplatesPaginated(ctx context.Context, params p
 		return nil, pagination.Response{}, err
 	}
 
-	items := make([]types.Template, 0, len(templates))
-	for _, t := range templates {
-		var dtoItem types.Template
-		if mapStructErr := mapping.MapStruct(&t, &dtoItem); mapStructErr != nil {
-			slog.WarnContext(ctx, "failed to map template to DTO", "error", mapStructErr, "templateId", t.ID)
-			continue
-		}
-		items = append(items, dtoItem)
+	items := make([]types.Template, len(templates))
+	for i := range templates {
+		items[i] = templates[i].toDTO()
 	}
 
 	config := pagination.Config[types.Template]{
@@ -411,7 +403,7 @@ func (s *TemplateService) importedTemplateFolder(ctx context.Context, tpl *Compo
 		return "", "", "", fmt.Errorf("failed to get templates directory: %w", err)
 	}
 
-	entry, statErr := acfs.Root{Path: baseDir}.Stat(ctx, "/"+tpl.Name, acfstypes.StatOptions{})
+	entry, statErr := acfs.Root{Path: baseDir}.Stat(ctx, "/"+tpl.Name, acfs.StatOptions{})
 	if statErr != nil || !entry.IsDirectory {
 		return baseDir, "", "", nil
 	}
@@ -425,9 +417,9 @@ func (s *TemplateService) importedTemplateFolder(ctx context.Context, tpl *Compo
 // restore puts back every file it changed and is set even when err is.
 func writeImportedTemplateFiles(ctx context.Context, folderPath, composePath, content, envContent string) (restore func() error, err error) {
 	envPath := filepath.Join(folderPath, ".env.example")
-	if _, statErr := (acfs.Host{}).Stat(ctx, envPath, acfstypes.StatOptions{FollowFinal: true}); statErr != nil {
+	if _, statErr := (acfs.Host{}).Stat(ctx, envPath, acfs.StatOptions{FollowFinal: true}); statErr != nil {
 		dotEnvPath := filepath.Join(folderPath, ".env")
-		if _, dotEnvErr := (acfs.Host{}).Stat(ctx, dotEnvPath, acfstypes.StatOptions{FollowFinal: true}); dotEnvErr == nil {
+		if _, dotEnvErr := (acfs.Host{}).Stat(ctx, dotEnvPath, acfs.StatOptions{FollowFinal: true}); dotEnvErr == nil {
 			envPath = dotEnvPath
 		} else if strings.TrimSpace(envContent) == "" {
 			envPath = ""
@@ -456,7 +448,7 @@ func writeImportedTemplateFiles(ctx context.Context, folderPath, composePath, co
 			continue
 		}
 		prev := templateFileSnapshot{path: file.path, perm: fs.FilePerm}
-		entry, statErr := (acfs.Host{}).Stat(ctx, file.path, acfstypes.StatOptions{FollowFinal: true})
+		entry, statErr := (acfs.Host{}).Stat(ctx, file.path, acfs.StatOptions{FollowFinal: true})
 		switch {
 		case statErr == nil:
 			data, readErr := acfs.Host{}.ReadFile(ctx, entry.Path)
@@ -726,7 +718,7 @@ func (s *TemplateService) loadRemoteTemplates(ctx context.Context, generation ui
 			successfulRegistries++
 			for _, template := range remoteTemplates {
 				template.Registry = new(reg)
-				template.RegistryID = mo.EmptyableToOption(strings.TrimSpace(reg.ID)).ToPointer()
+				template.RegistryID = kit.NonZeroPtr(strings.TrimSpace(reg.ID))
 				templates = append(templates, template)
 			}
 			return nil
@@ -843,17 +835,17 @@ func (s *TemplateService) fetchRegistryTemplates(ctx context.Context, reg *Templ
 			Name:        remote.Name,
 			Description: remote.Description,
 			IsRemote:    true,
-			RegistryID:  mo.EmptyableToOption(strings.TrimSpace(reg.ID)).ToPointer(),
-			Registry:    mo.PointerToOption(reg).ToPointer(),
+			RegistryID:  kit.NonZeroPtr(strings.TrimSpace(reg.ID)),
+			Registry:    kit.PointerToOption(reg).ToPointer(),
 			Metadata: &ComposeTemplateMetadata{
-				Version:          mo.EmptyableToOption(strings.TrimSpace(remote.Version)).ToPointer(),
-				Author:           mo.EmptyableToOption(strings.TrimSpace(remote.Author)).ToPointer(),
+				Version:          kit.NonZeroPtr(strings.TrimSpace(remote.Version)),
+				Author:           kit.NonZeroPtr(strings.TrimSpace(remote.Author)),
 				Tags:             remote.Tags,
-				RemoteURL:        mo.EmptyableToOption(strings.TrimSpace(remote.ComposeURL)).ToPointer(),
-				EnvURL:           mo.EmptyableToOption(strings.TrimSpace(remote.EnvURL)).ToPointer(),
-				DocumentationURL: mo.EmptyableToOption(strings.TrimSpace(remote.DocumentationURL)).ToPointer(),
-				IconURL:          mo.EmptyableToOption(strings.TrimSpace(remote.IconURL)).ToPointer(),
-				RegistryIconURL:  mo.EmptyableToOption(strings.TrimSpace(remote.IconURL)).ToPointer(),
+				RemoteURL:        kit.NonZeroPtr(strings.TrimSpace(remote.ComposeURL)),
+				EnvURL:           kit.NonZeroPtr(strings.TrimSpace(remote.EnvURL)),
+				DocumentationURL: kit.NonZeroPtr(strings.TrimSpace(remote.DocumentationURL)),
+				IconURL:          kit.NonZeroPtr(strings.TrimSpace(remote.IconURL)),
+				RegistryIconURL:  kit.NonZeroPtr(strings.TrimSpace(remote.IconURL)),
 			},
 		})
 	}
@@ -903,20 +895,34 @@ func (s *TemplateService) FetchTemplateContent(ctx context.Context, template *Co
 	))
 	defer func() { logging.EndSpan(span, err) }()
 
-	composeBody, err := s.FetchRaw(ctx, remoteURL)
-	if err != nil {
+	var (
+		composeBody, envBody []byte
+		envErr               error
+	)
+	envURL := kit.FromPtr(template.Metadata.EnvURL)
+	g, groupCtx := errgroup.WithContext(ctx)
+	g.Go(func() (workerErr error) {
+		defer concurrency.RecoverToError(&workerErr, "template compose fetch")
+
+		composeBody, workerErr = s.FetchRaw(groupCtx, remoteURL)
+		return workerErr
+	})
+	if envURL != "" {
+		g.Go(func() error {
+			defer concurrency.RecoverToError(&envErr, "template env fetch")
+
+			envBody, envErr = s.FetchRaw(groupCtx, envURL)
+			return nil
+		})
+	}
+	if err = g.Wait(); err != nil {
 		return "", "", fmt.Errorf("failed to fetch compose content from %s: %w", remoteURL, err)
 	}
-
-	if envURL := kit.FromPtr(template.Metadata.EnvURL); envURL != "" {
-		envBody, envErr := s.FetchRaw(ctx, envURL)
-		if envErr != nil {
-			slog.WarnContext(ctx, "failed to fetch env content", "url", envURL, "error", envErr)
-		}
-		envContent = string(envBody)
+	if envErr != nil {
+		slog.WarnContext(ctx, "failed to fetch env content", "url", envURL, "error", envErr)
 	}
 
-	return string(composeBody), envContent, nil
+	return string(composeBody), string(envBody), nil
 }
 
 func (s *TemplateService) newSafeRequest(ctx context.Context, method, rawURL string) (*http.Client, *http.Request, error) {
@@ -1076,14 +1082,14 @@ func cloneTemplateMetadata(meta *ComposeTemplateMetadata) *ComposeTemplateMetada
 		return nil
 	}
 	return &ComposeTemplateMetadata{
-		Version:          mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.Version))).ToPointer(),
-		Author:           mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.Author))).ToPointer(),
+		Version:          kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.Version))),
+		Author:           kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.Author))),
 		Tags:             slices.Clone(meta.Tags),
-		RemoteURL:        mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.RemoteURL))).ToPointer(),
-		EnvURL:           mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.EnvURL))).ToPointer(),
-		DocumentationURL: mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.DocumentationURL))).ToPointer(),
-		IconURL:          mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.IconURL))).ToPointer(),
-		RegistryIconURL:  mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(meta.RegistryIconURL))).ToPointer(),
+		RemoteURL:        kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.RemoteURL))),
+		EnvURL:           kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.EnvURL))),
+		DocumentationURL: kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.DocumentationURL))),
+		IconURL:          kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.IconURL))),
+		RegistryIconURL:  kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(meta.RegistryIconURL))),
 	}
 }
 
@@ -1095,8 +1101,8 @@ func cloneRemoteTemplates(items []ComposeTemplate) []ComposeTemplate {
 	cloned := make([]ComposeTemplate, len(items))
 	for i := range items {
 		cloned[i] = items[i]
-		cloned[i].RegistryID = mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(items[i].RegistryID))).ToPointer()
-		cloned[i].Registry = mo.PointerToOption(items[i].Registry).ToPointer()
+		cloned[i].RegistryID = kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(items[i].RegistryID)))
+		cloned[i].Registry = kit.PointerToOption(items[i].Registry).ToPointer()
 		cloned[i].Metadata = cloneTemplateMetadata(items[i].Metadata)
 	}
 	return cloned
@@ -1145,6 +1151,17 @@ func (s *TemplateService) SyncLocalTemplatesFromFilesystem(ctx context.Context) 
 		return fmt.Errorf("query existing templates: %w", findErr)
 	}
 
+	// Keep the first row in ID order for either the compose path or the imported folder name.
+	byDescription := make(map[string]int, len(localTemplates))
+	byName := make(map[string]int, len(localTemplates))
+	for i := range slices.Backward(localTemplates) {
+		tpl := &localTemplates[i]
+		if strings.HasPrefix(tpl.Description, "Imported from ") {
+			byDescription[tpl.Description] = i
+			byName[tpl.Name] = i
+		}
+	}
+
 	for _, ent := range entries {
 		// Only process directories; root-level compose files are ignored to prevent duplication.
 		if !ent.IsDirectory {
@@ -1155,41 +1172,15 @@ func (s *TemplateService) SyncLocalTemplatesFromFilesystem(ctx context.Context) 
 			continue
 		}
 		if folderErr == nil {
-			iconURL := projects.ResolveTemplateIconURL(ctx, compose, kit.FromPtr(envPtr))
-			folderErr = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				// Match on description (the absolute compose path) or, for disk imports, the folder name so
-				// directory reconfigurations and compose renames keep a single row.
-				existingIndex := slices.IndexFunc(localTemplates, func(t ComposeTemplate) bool {
-					return t.Description == desc || (t.Name == ent.Name && strings.HasPrefix(t.Description, "Imported from "))
-				})
-				exists := existingIndex >= 0
-				tpl := &ComposeTemplate{ID: uuid.New().String()}
-				if exists {
-					// Reload inside the transaction so a concurrent download's metadata isn't overwritten by the preloaded copy.
-					tpl = &ComposeTemplate{}
-					if loadErr := tx.Where("id = ?", localTemplates[existingIndex].ID).First(tpl).Error; loadErr != nil {
-						return fmt.Errorf("reload template %s: %w", localTemplates[existingIndex].ID, loadErr)
-					}
-				}
-				tpl.Name = ent.Name
-				tpl.Description = desc
-				tpl.Content = compose
-				tpl.EnvContent = envPtr
-				tpl.IsCustom = true
-				tpl.IsRemote = false
-				setTemplateIconURL(tpl, iconURL)
-
-				if exists {
-					if saveErr := tx.Save(tpl).Error; saveErr != nil {
-						return fmt.Errorf("update template %s: %w", tpl.ID, saveErr)
-					}
-					return nil
-				}
-				if createErr := tx.Create(tpl).Error; createErr != nil {
-					return fmt.Errorf("insert template %s: %w", ent.Name, createErr)
-				}
-				return nil
-			})
+			index, exists := byDescription[desc]
+			if i, ok := byName[ent.Name]; ok && (!exists || i < index) {
+				index, exists = i, true
+			}
+			var existing *ComposeTemplate
+			if exists {
+				existing = &localTemplates[index]
+			}
+			folderErr = s.syncFolderTemplate(ctx, existing, ent.Name, desc, compose, envPtr)
 		}
 		if folderErr != nil {
 			failed++
@@ -1201,6 +1192,52 @@ func (s *TemplateService) SyncLocalTemplatesFromFilesystem(ctx context.Context) 
 
 	s.lastFsSync = time.Now()
 	return nil
+}
+
+func (s *TemplateService) syncFolderTemplate(ctx context.Context, existing *ComposeTemplate, name, desc, compose string, envContent *string) error {
+	iconURL := projects.ResolveTemplateIconURL(ctx, compose, kit.FromPtr(envContent))
+	if existing != nil {
+		meta := kit.FromPtr(existing.Metadata)
+		if existing.IsCustom && existing.Name == name && existing.Description == desc &&
+			existing.Content == compose && kit.PointerToOption(existing.EnvContent) == kit.PointerToOption(envContent) &&
+			kit.PointerToOption(meta.IconURL) == kit.PointerToOption(cmp.Or(iconURL, meta.RegistryIconURL)) {
+			return nil
+		}
+	}
+
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current ComposeTemplate
+		if existing != nil {
+			// Reload inside the transaction to preserve concurrent metadata updates.
+			if err := tx.Where("id = ?", existing.ID).First(&current).Error; err != nil {
+				return fmt.Errorf("reload template %s: %w", existing.ID, err)
+			}
+		}
+		tpl := &ComposeTemplate{ //exhaustruct:enforce
+			BaseModel:   current.BaseModel,
+			EnvContent:  envContent,
+			RegistryID:  current.RegistryID,
+			Registry:    current.Registry,
+			Metadata:    current.Metadata,
+			Name:        name,
+			Description: desc,
+			Content:     compose,
+			IsCustom:    true,
+			IsRemote:    false,
+		}
+		setTemplateIconURL(tpl, iconURL)
+
+		if existing != nil {
+			if err := tx.Save(tpl).Error; err != nil {
+				return fmt.Errorf("update template %s: %w", tpl.ID, err)
+			}
+			return nil
+		}
+		if err := tx.Create(tpl).Error; err != nil {
+			return fmt.Errorf("insert template %s: %w", name, err)
+		}
+		return nil
+	})
 }
 
 func setTemplateIconURL(template *ComposeTemplate, iconURL *string) {
@@ -1247,11 +1284,6 @@ func (s *TemplateService) GetTemplateContentWithParsedData(ctx context.Context, 
 		setTemplateIconURL(composeTemplate, projects.ResolveTemplateIconURL(ctx, composeContent, envContent))
 	}
 
-	var outTemplate types.Template
-	if mapErr := mapping.MapStruct(composeTemplate, &outTemplate); mapErr != nil {
-		return nil, fmt.Errorf("failed to map template: %w", mapErr)
-	}
-
 	services := projects.ParseComposeServices(ctx, composeContent)
 
 	parsedEnvVars := projects.ParseEnvContent(envContent)
@@ -1261,7 +1293,7 @@ func (s *TemplateService) GetTemplateContentWithParsedData(ctx context.Context, 
 	}
 
 	return &types.TemplateContent{
-		Template:         outTemplate,
+		Template:         composeTemplate.toDTO(),
 		Content:          composeContent,
 		EnvContent:       envContent,
 		Services:         services,

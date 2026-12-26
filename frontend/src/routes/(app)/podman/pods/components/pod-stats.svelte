@@ -68,26 +68,35 @@
 				</Table.Header>
 				<Table.Body>
 					{#each running as container (container.key)}
-						{@const memory = statsManager.getMemoryUsage(container.key)}
-						{@const sample = statsManager.getSample(container.key)}
-						{@const loading = statsManager.isLoading(container.key)}
-						{@const unavailable = statsManager.hasError(container.key)}
+						{const memory = $derived(statsManager.getMemoryUsage(container.key))}
+						{const sample = $derived(statsManager.getSample(container.key))}
+						{const loading = $derived(statsManager.isLoading(container.key))}
+						{const unavailable = $derived(statsManager.hasError(container.key))}
 						<Table.Row>
 							<Table.Cell>{container.name}</Table.Cell>
 							<Table.Cell>
-								<ContainerStatsCell type="cpu" value={statsManager.getCPUPercent(container.key)} {loading} {unavailable} />
+								<ContainerStatsCell
+									type="cpu"
+									value={statsManager.getCPUPercent(container.key)}
+									{loading}
+									{unavailable}
+								/>
 							</Table.Cell>
 							<Table.Cell>
 								<ContainerStatsCell type="memory" value={memory?.usage} limit={memory?.limit} {loading} {unavailable} />
 							</Table.Cell>
 							<Table.Cell>
 								<MonoCell
-									value={sample ? `${bytes.format(sample.blockReadBytes)} / ${bytes.format(sample.blockWriteBytes)}` : ''}
+									value={
+										sample ? `${bytes.format(sample.blockReadBytes)} / ${bytes.format(sample.blockWriteBytes)}` : ''
+									}
 								/>
 							</Table.Cell>
 							<Table.Cell>
 								<MonoCell
-									value={sample ? `${bytes.format(sample.networkRxBytes)} / ${bytes.format(sample.networkTxBytes)}` : ''}
+									value={
+										sample ? `${bytes.format(sample.networkRxBytes)} / ${bytes.format(sample.networkTxBytes)}` : ''
+									}
 								/>
 							</Table.Cell>
 							<Table.Cell><MonoCell value={sample ? String(sample.pids) : ''} /></Table.Cell>

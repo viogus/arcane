@@ -10,8 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	mobyClient "github.com/moby/moby/client"
 	"golang.org/x/sync/errgroup"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 
@@ -133,7 +134,7 @@ func (s *Service) Aggregate(ctx context.Context, timeout time.Duration) (types.A
 }
 
 func (s *Service) Refresh(ctx context.Context) (types.BackupStorageStats, error) {
-	if !s.deps.Docker.LocalDockerEnabled() {
+	if !s.deps.Docker.LocalDockerEnabled() || s.deps.Engine.Disabled() {
 		return s.Get(ctx)
 	}
 	now, last := time.Now().UnixNano(), s.lastRefresh.Load()
@@ -182,14 +183,14 @@ func (s *Service) refresh(ctx context.Context, dockerClient *mobyClient.Client, 
 		return err
 	}
 	defer release()
-	password := entry.password
+	access := backupInternal.RepositoryAccess{Password: entry.password}
 	if entry.volume {
-		password, err = s.deps.Repository.RepositoryPassword(heldCtx, dockerClient, entry.repository, backupInternal.PasswordOptions{ReadOnly: true})
+		access, err = s.deps.Repository.Open(heldCtx, dockerClient, entry.repository, backupInternal.PasswordOptions{ReadOnly: true})
 		if err != nil {
 			return err
 		}
 	}
-	return s.deps.Engine.RefreshStats(heldCtx, dockerClient, entry.repository, password)
+	return s.deps.Engine.RefreshStats(heldCtx, dockerClient, entry.repository, access)
 }
 
 func (s *Service) targets(ctx context.Context, dockerClient *mobyClient.Client) ([]target, error) {

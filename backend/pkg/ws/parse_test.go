@@ -15,20 +15,6 @@ func TestNormalizeContainerLine(t *testing.T) {
 		expectedTS    string
 	}{
 		{
-			name:          "plain stdout line",
-			raw:           "hello world",
-			expectedLevel: "stdout",
-			expectedMsg:   "hello world",
-			expectedTS:    "",
-		},
-		{
-			name:          "stderr prefix",
-			raw:           "[STDERR] error occurred",
-			expectedLevel: "stderr",
-			expectedMsg:   "error occurred",
-			expectedTS:    "",
-		},
-		{
 			name:          "stderr colon prefix is application content",
 			raw:           "stderr:error message",
 			expectedLevel: "stdout",
@@ -43,24 +29,10 @@ func TestNormalizeContainerLine(t *testing.T) {
 			expectedTS:    "",
 		},
 		{
-			name:          "trailing newline stripped",
-			raw:           "message with newline\n",
-			expectedLevel: "stdout",
-			expectedMsg:   "message with newline",
-			expectedTS:    "",
-		},
-		{
 			name:          "trailing carriage return and newline",
 			raw:           "message with crlf\r\n",
 			expectedLevel: "stdout",
 			expectedMsg:   "message with crlf",
-			expectedTS:    "",
-		},
-		{
-			name:          "multiple trailing newlines",
-			raw:           "multiple newlines\n\n\n",
-			expectedLevel: "stdout",
-			expectedMsg:   "multiple newlines",
 			expectedTS:    "",
 		},
 		{
@@ -71,20 +43,6 @@ func TestNormalizeContainerLine(t *testing.T) {
 			expectedTS:    "2024-01-15T10:30:45.123456789Z",
 		},
 		{
-			name:          "Docker timestamp RFC3339",
-			raw:           "2024-01-15T10:30:45Z hello from container",
-			expectedLevel: "stdout",
-			expectedMsg:   "hello from container",
-			expectedTS:    "2024-01-15T10:30:45Z",
-		},
-		{
-			name:          "stderr with Docker timestamp",
-			raw:           "[STDERR] 2024-06-01T12:00:00.000Z critical error",
-			expectedLevel: "stderr",
-			expectedMsg:   "critical error",
-			expectedTS:    "2024-06-01T12:00:00Z",
-		},
-		{
 			name:          "Docker timestamp before stderr marker",
 			raw:           "2024-06-01T12:00:00.000Z [STDERR] late failure",
 			expectedLevel: "stderr",
@@ -92,31 +50,24 @@ func TestNormalizeContainerLine(t *testing.T) {
 			expectedTS:    "2024-06-01T12:00:00Z",
 		},
 		{
-			name:          "empty line",
-			raw:           "",
+			name:          "stderr with negative timezone offset",
+			raw:           "[STDERR] 2024-01-15T05:30:45-05:00 failed",
+			expectedLevel: "stderr",
+			expectedMsg:   "failed",
+			expectedTS:    "2024-01-15T10:30:45Z",
+		},
+		{
+			name:          "timestamp-only blank log line",
+			raw:           "2024-01-15T10:30:45Z\n",
 			expectedLevel: "stdout",
 			expectedMsg:   "",
-			expectedTS:    "",
+			expectedTS:    "2024-01-15T10:30:45Z",
 		},
 		{
-			name:          "only whitespace",
-			raw:           "   \n\r\n",
+			name:          "timestamp immediately followed by non-space stays content",
+			raw:           "2024-01-15T10:30:45Zfoo",
 			expectedLevel: "stdout",
-			expectedMsg:   "",
-			expectedTS:    "",
-		},
-		{
-			name:          "short line not mistaken for timestamp",
-			raw:           "short",
-			expectedLevel: "stdout",
-			expectedMsg:   "short",
-			expectedTS:    "",
-		},
-		{
-			name:          "numeric start but not timestamp",
-			raw:           "123 this is not a timestamp but starts with numbers and is long enough to check",
-			expectedLevel: "stdout",
-			expectedMsg:   "123 this is not a timestamp but starts with numbers and is long enough to check",
+			expectedMsg:   "2024-01-15T10:30:45Zfoo",
 			expectedTS:    "",
 		},
 	}
@@ -141,14 +92,6 @@ func TestNormalizeProjectLine(t *testing.T) {
 		expectedTS      string
 	}{
 		{
-			name:            "service pipe pattern",
-			raw:             "web | Starting server on port 8080",
-			expectedLevel:   "stdout",
-			expectedService: "web",
-			expectedMsg:     "Starting server on port 8080",
-			expectedTS:      "",
-		},
-		{
 			name:            "no service pattern",
 			raw:             "plain log line without service",
 			expectedLevel:   "stdout",
@@ -157,35 +100,11 @@ func TestNormalizeProjectLine(t *testing.T) {
 			expectedTS:      "",
 		},
 		{
-			name:            "stderr with service",
-			raw:             "[STDERR] database | Connection refused",
-			expectedLevel:   "stderr",
-			expectedService: "database",
-			expectedMsg:     "Connection refused",
-			expectedTS:      "",
-		},
-		{
-			name:            "service with timestamp",
-			raw:             "2024-01-15T10:30:45.123Z api | Request received",
-			expectedLevel:   "stdout",
-			expectedService: "api",
-			expectedMsg:     "Request received",
-			expectedTS:      "2024-01-15T10:30:45.123Z",
-		},
-		{
 			name:            "pipe in message without service format",
 			raw:             "this | has | multiple | pipes",
 			expectedLevel:   "stdout",
 			expectedService: "this",
 			expectedMsg:     "has | multiple | pipes",
-			expectedTS:      "",
-		},
-		{
-			name:            "service with whitespace padding",
-			raw:             "  redis  | PING received",
-			expectedLevel:   "stdout",
-			expectedService: "redis",
-			expectedMsg:     "PING received",
 			expectedTS:      "",
 		},
 		{

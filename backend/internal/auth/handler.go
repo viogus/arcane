@@ -19,7 +19,6 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/labstack/echo/v5"
-	"github.com/samber/mo"
 
 	kit "kit.getarcane.app"
 
@@ -40,12 +39,16 @@ import (
 
 type (
 	AuthHandler struct {
+		signIn                 signInProvider
 		userService            *userInternal.UserService
 		authService            *AuthService
 		beginMFAAuthentication func(context.Context, string, types.SessionMeta, string) (*types.MFAChallenge, error)
 		settingsService        *settingsInternal.SettingsService
 	}
 
+	PluginSignInInput struct {
+		UserAgent string `header:"User-Agent"`
+	}
 	LoginInput struct {
 		UserAgent string `header:"User-Agent"`
 		Body      types.AuthLogin
@@ -187,6 +190,23 @@ func (h *AuthHandler) Login(ctx context.Context, input *LoginInput) (*LoginOutpu
 		return nil, huma.Error500InternalServerError("Authentication failed")
 	}
 
+	return h.loginResponse(ctx, userModel, tokenPair)
+}
+
+func (h *AuthHandler) PluginSignIn(ctx context.Context, input *PluginSignInInput) (*LoginOutput, error) {
+	meta := handlerutil.SessionMetaFromContext(ctx, input.UserAgent)
+	credentials, err := h.signIn(ctx, meta)
+	if err != nil {
+		return nil, handlerutil.APIError(err)
+	}
+	user, tokens, err := h.authService.Login(ctx, credentials.Username, credentials.Password, meta)
+	if err != nil {
+		return nil, huma.Error401Unauthorized("Sign-in declined")
+	}
+	return h.loginResponse(ctx, user, tokens)
+}
+
+func (h *AuthHandler) loginResponse(ctx context.Context, userModel *userInternal.User, tokenPair *TokenPair) (*LoginOutput, error) {
 	userResp, err := h.userService.ToUserResponseDto(ctx, *userModel)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to map user")
@@ -704,6 +724,12 @@ func applyProxiedIconCatalog(ctx huma.Context, authenticatedUser *userInternal.U
 	authenticatedUser.Preferences.IconCatalog = &catalog
 }
 
+func environmentAuthContext(ctx huma.Context, user *userInternal.User, env *environmentInternal.Environment) huma.Context {
+	applyProxiedIconCatalog(ctx, user)
+	authenticated := setUserInContext(ctx.Context(), user, authz.EnvironmentPermissionSet(env.ID))
+	return huma.WithContext(ctx, context.WithValue(authenticated, middleware.ContextKeyEnvironmentTokenHash, kit.SHA256Hex(kit.FromPtr(env.AccessToken))))
+}
+
 func createEnvironmentUser(env *environmentInternal.Environment) *userInternal.User {
 	return &userInternal.User{
 		ID:       "environment:" + env.ID,
@@ -719,6 +745,15 @@ func NewHumaMiddleware(p HumaMiddlewareParams) func(
 ) {
 	return func(ctx huma.Context, next func(huma.Context)) {
 		ctx = huma.WithContext(ctx, context.WithValue(ctx.Context(), middleware.ContextKeyRemoteAddr, ctx.RemoteAddr()))
+		// In-process plugin requests carry a restricted copy of the caller's grants.
+		if target, internal := ctx.Context().Value(middleware.ContextKeyPluginOperation).(string); internal {
+			if _, ok := middleware.PermissionsFromContext(ctx.Context()); !ok || target == "" || target != ctx.Operation().OperationID {
+				_ = huma.WriteErr(p.API, ctx, http.StatusForbidden, "invalid plugin operation")
+				return
+			}
+			next(ctx)
+			return
+		}
 		if _, ownAccess := kit.FromPtr(ctx.Operation()).Metadata[authz.MetaAccess]; ownAccess {
 			next(ctx)
 			return
@@ -749,9 +784,7 @@ func NewHumaMiddleware(p HumaMiddlewareParams) func(
 		}
 
 		if authenticatedUser, env, ok := tryEnvironmentAccessTokenAuth(ctx, p.EnvTokenResolver, ctx.Header(middleware.HeaderAgentToken)); ok {
-			applyProxiedIconCatalog(ctx, authenticatedUser)
-			newCtx := setUserInContext(ctx.Context(), authenticatedUser, authz.EnvironmentPermissionSet(env.ID))
-			next(huma.WithContext(ctx, newCtx))
+			next(environmentAuthContext(ctx, authenticatedUser, env))
 			return
 		}
 
@@ -780,17 +813,12 @@ func tryAgentAuth(ctx huma.Context, cfg *config.Config) (huma.Context, bool) {
 	authenticatedUser := createAgentSudoUser()
 	applyProxiedIconCatalog(ctx, authenticatedUser)
 	authCtx := setUserInContext(ctx.Context(), authenticatedUser, agentPermissions(ctx.Context(), ctx.Header(middleware.HeaderForwardedPermissions)))
-	updatePath := strings.Contains(ctx.URL().Path, "/containers/") && strings.HasSuffix(ctx.URL().Path, "/update")
-	if ctx.Method() == http.MethodPost && updatePath {
-		if initiatorID := strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorID)); initiatorID != "" {
-			initiator := types.ActivityStartedBy{
-				UserID:      initiatorID,
-				Username:    strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorName)),
-				DisplayName: strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorDisplayName)),
-			}
-			authCtx = activity.WithUpdateInitiator(authCtx, initiator)
-		}
-	}
+	// Identity only: permissions still come from agentPermissions above.
+	authCtx = activity.WithProxyInitiator(authCtx, authenticatedUser.ID, types.Actor{
+		ID:          strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorID)),
+		Username:    strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorName)),
+		DisplayName: kit.NonZeroPtr(strings.TrimSpace(ctx.Header(middleware.HeaderUpdateInitiatorDisplayName))),
+	})
 	return huma.WithContext(ctx, authCtx), true
 }
 
@@ -833,9 +861,7 @@ func handleApiKeyAuth(
 				return
 			}
 		}
-		applyProxiedIconCatalog(ctx, authenticatedUser)
-		newCtx := setUserInContext(ctx.Context(), authenticatedUser, authz.EnvironmentPermissionSet(env.ID))
-		next(huma.WithContext(ctx, newCtx))
+		next(environmentAuthContext(ctx, authenticatedUser, env))
 		return
 	}
 	_ = huma.WriteErr(api, ctx, http.StatusUnauthorized, "Unauthorized: invalid API key")
@@ -1101,6 +1127,7 @@ func (m *AuthMiddleware) authorizeAndContinue(c *echo.Context, next echo.Handler
 			Message: "You don't have permission to access this resource",
 		})
 	}
+	c.SetRequest(c.Request().WithContext(context.WithValue(c.Request().Context(), middleware.ContextKeyUserPermissions, ps)))
 	return next(c)
 }
 
@@ -1116,13 +1143,13 @@ func (m *AuthMiddleware) resolvePermissionsOrDeny(ctx context.Context, authentic
 	return ps
 }
 
-func (m *AuthMiddleware) resolveEnvironmentAccessToken(ctx context.Context, token string) mo.Option[*environmentInternal.Environment] {
+func (m *AuthMiddleware) resolveEnvironmentAccessToken(ctx context.Context, token string) kit.Option[*environmentInternal.Environment] {
 	env, err := m.envTokenResolver.ResolveEnvironmentByAccessToken(ctx, token)
 	if err != nil || env == nil {
-		return mo.None[*environmentInternal.Environment]()
+		return kit.None[*environmentInternal.Environment]()
 	}
 
-	return mo.Some(env)
+	return kit.Some(env)
 }
 
 func setAgentUser(c *echo.Context, ps *authz.PermissionSet) {

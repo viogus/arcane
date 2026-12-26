@@ -4,7 +4,11 @@ import { toast } from 'svelte-sonner';
 import { m } from '#lib/paraglide/messages.js';
 import type { APIRequestConfig } from '#lib/services/api-service.js';
 import settingsStore from '#lib/stores/config-store.svelte.js';
-import { environmentStore, LOCAL_DOCKER_ENVIRONMENT_ID, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
+import {
+	environmentStore,
+	LOCAL_DOCKER_ENVIRONMENT_ID,
+	type EnvironmentRef
+} from '#lib/stores/environment.store.svelte.js';
 import type { Paginated } from '#lib/types/base.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 import { extractApiErrorMessage } from '#lib/utils/api.js';
@@ -30,7 +34,9 @@ const KEY_SEPARATOR = '\u001f';
 
 /** Table row key; tagged rows are keyed by environment, since IDs can repeat across environments. */
 export function rowKey(row: { id: string; environmentId?: string; environmentTagged?: boolean }): string {
-	return row.environmentTagged && row.environmentId !== undefined ? `${row.environmentId}${KEY_SEPARATOR}${row.id}` : row.id;
+	return row.environmentTagged && row.environmentId !== undefined
+		? `${row.environmentId}${KEY_SEPARATOR}${row.id}`
+		: row.id;
 }
 
 function tagEnvironment<T extends object>(row: T, environment: EnvironmentRef): EnvironmentRow<T> {
@@ -56,7 +62,10 @@ export function environmentName(environmentId: string): string {
 /** Filter key of the environment facet; fetchAcrossEnvironments consumes it, so the backend never sees it. */
 export const ENVIRONMENT_FILTER = 'environment';
 
-export function environmentFilterIds(value: unknown, environments: EnvironmentRef[] = environmentStore.shown): string[] {
+export function environmentFilterIds(
+	value: unknown,
+	environments: EnvironmentRef[] = environmentStore.shown
+): string[] {
 	if (!Array.isArray(value)) return [];
 	return value.map(String).filter((id) => environments.some((env) => env.id === id));
 }
@@ -66,7 +75,9 @@ export function environmentFilterIds(value: unknown, environments: EnvironmentRe
  * shown ones are returned so the server still reports the denial, as with one environment.
  */
 export function actionEnvironments(...permissions: string[]): EnvironmentRef[] {
-	const permitted = environmentStore.shown.filter((env) => permissions.every((permission) => hasPermission(permission, env.id)));
+	const permitted = environmentStore.shown.filter((env) =>
+		permissions.every((permission) => hasPermission(permission, env.id))
+	);
 	return permitted.length > 0 ? permitted : environmentStore.shown;
 }
 
@@ -83,8 +94,7 @@ export function environmentHref(path: string, environmentId: string): string {
 	return `${path}${path.includes('?') ? '&' : '?'}env=${encodeURIComponent(environmentId)}`;
 }
 
-export async function resolveDetailEnvironmentId(url: URL): Promise<string> {
-	await environmentStore.ready;
+export function resolveDetailEnvironmentId(url: URL): string {
 	const requested = url.searchParams.get('env');
 	if (!requested || !environmentStore.available.some((env) => env.id === requested))
 		error(404, m.common_not_found_title({ resource: m.resource_environment_cap() }));
@@ -117,6 +127,13 @@ export function acrossEnvironmentsNote(environments: EnvironmentRef[]): string {
 	return m.all_environments_confirm_note({ count: environments.length });
 }
 
+/** Partial results stand; a read every environment refused is an error. */
+export function throwIfAllFailed(failures: EnvironmentFailure[], total: number) {
+	if (failures.length > 0 && failures.length === total) {
+		throw new Error(failures.map(({ environment, message }) => `${environment.name}: ${message}`).join('\n'));
+	}
+}
+
 async function collectAcrossEnvironments<T>(
 	environments: EnvironmentRef[],
 	run: (environmentId: string, config: APIRequestConfig) => Promise<T>,
@@ -128,12 +145,15 @@ async function collectAcrossEnvironments<T>(
 	);
 	const failed = outcomes.filter((outcome) => outcome.result.error !== null);
 	if (failed.length === 1 && outcomes.length === 1 && !reportInline) throw failed[0]!.result.error;
-	const failures = failed.map(({ environment, result }) => ({ environment, message: extractApiErrorMessage(result.error) }));
-	if (failed.length > 0 && failed.length === outcomes.length) {
-		throw new Error(failures.map(({ environment, message }) => `${environment.name}: ${message}`).join('\n'));
-	}
+	const failures = failed.map(({ environment, result }) => ({
+		environment,
+		message: extractApiErrorMessage(result.error)
+	}));
+	throwIfAllFailed(failures, outcomes.length);
 	return {
-		values: outcomes.flatMap(({ environment, result }) => (result.error === null ? [{ environment, value: result.data }] : [])),
+		values: outcomes.flatMap(({ environment, result }) =>
+			result.error === null ? [{ environment, value: result.data }] : []
+		),
 		failures
 	};
 }
@@ -171,7 +191,10 @@ export function toastEnvironmentFailures(failures: EnvironmentFailure[]) {
 	}
 }
 
-export function limitEnvironments(environments: EnvironmentRef[]): { included: EnvironmentRef[]; excluded: EnvironmentRef[] } {
+export function limitEnvironments(environments: EnvironmentRef[]): {
+	included: EnvironmentRef[];
+	excluded: EnvironmentRef[];
+} {
 	const limit = Number(settingsStore.current?.allEnvironmentsLimit) || 64;
 	return { included: environments.slice(0, limit), excluded: environments.slice(limit) };
 }
@@ -200,9 +223,7 @@ export async function readAcrossEnvironments<T>(
 		environment: included.find((env) => env.id === environment.id) ?? environment,
 		message
 	}));
-	if (failures.length > 0 && failures.length === included.length) {
-		throw new Error(failures.map(({ environment, message }) => `${environment.name}: ${message}`).join('\n'));
-	}
+	throwIfAllFailed(failures, included.length);
 	return { value: result.data, failures, excluded };
 }
 
@@ -222,7 +243,8 @@ export async function sumAcrossEnvironments<C extends object>(
 	fetch: (scope: string, config: APIRequestConfig) => Promise<C>,
 	empty: C
 ): Promise<EnvironmentSum<C>> {
-	if (environments.length === 0) return { ...empty, failedEnvironments: [], excludedEnvironments: [], byEnvironment: [] };
+	if (environments.length === 0)
+		return { ...empty, failedEnvironments: [], excludedEnvironments: [], byEnvironment: [] };
 	let breakdown: { environment: EnvironmentRef; data: C }[] | undefined;
 	const { value, failures, excluded } = await readAcrossEnvironments(environments, (scope, config) =>
 		fetch(scope, {
@@ -235,7 +257,8 @@ export async function sumAcrossEnvironments<C extends object>(
 			}
 		})
 	);
-	const single = environments.length === 1 && failures.length === 0 ? [{ environment: environments[0]!, data: value }] : [];
+	const single =
+		environments.length === 1 && failures.length === 0 ? [{ environment: environments[0]!, data: value }] : [];
 	return { ...value, failedEnvironments: failures, excludedEnvironments: excluded, byEnvironment: breakdown ?? single };
 }
 
@@ -258,9 +281,7 @@ export async function readEachEnvironment<C extends object>(
 		const message = extractApiErrorMessage(result.error);
 		return chunk.map((environment) => ({ environment, message }));
 	});
-	if (failures.length > 0 && failures.length === environments.length) {
-		throw new Error(failures.map(({ environment, message }) => `${environment.name}: ${message}`).join('\n'));
-	}
+	throwIfAllFailed(failures, environments.length);
 	return {
 		byEnvironment: sums.flatMap(({ result }) => (result.error === null ? result.data.byEnvironment : [])),
 		failedEnvironments: failures
@@ -301,7 +322,11 @@ export async function fetchAcrossEnvironments<
 		return { data: [], pagination, failedEnvironments: [], excludedEnvironments: [] } as unknown as EnvironmentPage<P>;
 	}
 	const sortsByEnvironment = options.sort?.column === ENVIRONMENT_FILTER && targets.length === 1;
-	const request: O = { ...options, filters: options.filters && filters, sort: sortsByEnvironment ? undefined : options.sort };
+	const request: O = {
+		...options,
+		filters: options.filters && filters,
+		sort: sortsByEnvironment ? undefined : options.sort
+	};
 	let reported: EnvironmentFailure[] = [];
 	const read = await tryCatch(
 		readAcrossEnvironments(targets, (scope, config) =>
@@ -330,10 +355,14 @@ export async function fetchAcrossEnvironments<
 		} as unknown as EnvironmentPage<P>;
 	}
 	const { value: page, failures, excluded } = read.data;
+	const groups = page.groups?.map((group) => ({ ...group, items: environmentRows(group.items, targets) }));
+	// Only project-grouped containers guarantee that data is the groups flattened in order.
+	const groupedByProject = 'groupByProject' in request && request.groupByProject === true;
 	return {
 		...page,
-		data: environmentRows(page.data, targets),
-		groups: page.groups?.map((group) => ({ ...group, items: environmentRows(group.items, targets) })),
+		data:
+			groupedByProject && groups?.length ? groups.flatMap((group) => group.items) : environmentRows(page.data, targets),
+		groups,
 		failedEnvironments: failures,
 		excludedEnvironments: excluded
 	};

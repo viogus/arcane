@@ -595,18 +595,20 @@ func (s *Service) requiredSpace(
 	unknown := slices.ContainsFunc(names, func(name string) bool {
 		return inspected[name].Size <= 0
 	})
-	if unknown && sourceEnvironmentID != environmentInternal.LocalEnvironmentID {
+	if unknown && sourceEnvironmentID == environmentInternal.LocalEnvironmentID {
+		var err error
+		sizes, err = s.deps.VolumeSizes(ctx)
+		if err != nil && !errors.Is(err, common.ErrDockerDiskUsageDisabled) {
+			return 0, fmt.Errorf("measure source volumes: %w", err)
+		}
+		unknown = err != nil
+	}
+	if unknown {
 		plan.Checks = append(plan.Checks, types.ProjectTransferCheck{
 			Code:     types.ProjectTransferTargetSpace,
 			Severity: types.ProjectTransferSeverityWarning,
 			Message:  fmt.Sprintf("The size of some volumes of project %s could not be measured on the source environment, so free space on the target environment was not verified.", projectName),
 		})
-	}
-	if unknown && sourceEnvironmentID == environmentInternal.LocalEnvironmentID {
-		var err error
-		if sizes, err = s.deps.VolumeSizes(ctx); err != nil {
-			return 0, fmt.Errorf("measure source volumes: %w", err)
-		}
 	}
 	var bundleSize, largest int64
 	for _, name := range slices.Compact(slices.Sorted(slices.Values(names))) {
@@ -643,10 +645,22 @@ func targetChecks(
 			Message:  fmt.Sprintf("A project or Compose stack named %s already exists on the target environment.", request.Name),
 		})
 	}
+	existsByName := map[string]bool{}
+	volumeExists := func(name string) (bool, error) {
+		if exists, cached := existsByName[name]; cached {
+			return exists, nil
+		}
+		_, exists, inspectErr := target.Volume(ctx, name)
+		if inspectErr != nil {
+			return false, fmt.Errorf("inspect target volume %s: %w", name, inspectErr)
+		}
+		existsByName[name] = exists
+		return exists, nil
+	}
 	for _, name := range targetVolumes {
-		_, exists, existsErr := target.Volume(ctx, name)
+		exists, existsErr := volumeExists(name)
 		if existsErr != nil {
-			return fmt.Errorf("inspect target volume %s: %w", name, existsErr)
+			return existsErr
 		}
 		if exists {
 			plan.Checks = append(plan.Checks, types.ProjectTransferCheck{
@@ -657,9 +671,9 @@ func targetChecks(
 		}
 	}
 	for _, name := range externalVolumes {
-		_, exists, existsErr := target.Volume(ctx, name)
+		exists, existsErr := volumeExists(name)
 		if existsErr != nil {
-			return fmt.Errorf("inspect target volume %s: %w", name, existsErr)
+			return existsErr
 		}
 		if !exists {
 			plan.Checks = append(plan.Checks, types.ProjectTransferCheck{
@@ -689,14 +703,19 @@ func targetChecks(
 			return fmt.Errorf("remove the free space check upload on the target environment: %w", deleteErr)
 		}
 	}
+	networkExists := map[string]bool{}
 	for _, key := range slices.Sorted(maps.Keys(project.Networks)) {
 		config := project.Networks[key]
 		if !config.External {
 			continue
 		}
-		_, exists, existsErr := target.Network(ctx, config.Name)
-		if existsErr != nil {
-			return fmt.Errorf("inspect target network %s: %w", config.Name, existsErr)
+		exists, cached := networkExists[config.Name]
+		if !cached {
+			var existsErr error
+			if _, exists, existsErr = target.Network(ctx, config.Name); existsErr != nil {
+				return fmt.Errorf("inspect target network %s: %w", config.Name, existsErr)
+			}
+			networkExists[config.Name] = exists
 		}
 		if !exists {
 			plan.Checks = append(plan.Checks, types.ProjectTransferCheck{
@@ -1093,8 +1112,13 @@ func (s *Service) relay(ctx context.Context, r *run, kind, artifact string, sour
 	size := units.BytesSize(float64(source.Size))
 	s.report(ctx, r, types.ActivityMessageLevelInfo, fmt.Sprintf("Copying the %s (%s)", artifact, size))
 	failures := 0
+	pending := received.ReceivedChunks
+	slices.Sort(pending)
 	for index := 0; index < source.TotalChunks; {
-		if slices.Contains(received.ReceivedChunks, index) {
+		for len(pending) > 0 && pending[0] < index {
+			pending = pending[1:]
+		}
+		if len(pending) > 0 && pending[0] == index {
 			index++
 			continue
 		}

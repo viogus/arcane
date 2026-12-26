@@ -68,16 +68,19 @@ type (
 	registerManagerJobsParams struct {
 		fx.In
 
-		Lifecycle fx.Lifecycle
-		AppCtx    context.Context
-		Config    *config.Config
-		Scheduler types.JobScheduler
-		Settings  *settingsInternal.SettingsService
-		Apns      *apnsInternal.ApnsService
+		Lifecycle    fx.Lifecycle
+		AppCtx       context.Context
+		Config       *config.Config
+		Scheduler    types.JobScheduler
+		Settings     *settingsInternal.SettingsService
+		Apns         *apnsInternal.ApnsService
+		Activities   *activityInternal.Module
+		Environments *environmentInternal.Module
 
 		ExpiredSessionsCleanup *scheduler.ExpiredSessionsCleanupJob
 		ApnsOutbox             *scheduler.ApnsOutboxJob
 		LdapSync               *scheduler.LdapSyncJob
+		ProviderRefresh        *flow.Job `name:"provider-refresh"`
 	}
 
 	dynamicJobsParams struct {
@@ -116,7 +119,6 @@ type (
 		Config       *config.Config
 		Scheduler    settingsEffectsScheduler
 		Settings     settingsChangeSubscriber
-		JobSchedule  *jobInternal.JobService
 
 		AutoUpdate         *flow.Job
 		ImageUpdateWatcher *scheduler.ImageUpdateWatcher
@@ -323,7 +325,6 @@ func registerJobs(params registerJobsParams) error {
 		Config:             params.Config,
 		Scheduler:          params.Scheduler,
 		Settings:           params.Settings,
-		JobSchedule:        params.JobSchedule,
 		AutoUpdate:         params.AutoUpdate,
 		ImageUpdateWatcher: params.ImageUpdateWatcher,
 		FilesystemWatcher:  params.FilesystemWatcher,
@@ -339,7 +340,7 @@ func registerJobs(params registerJobsParams) error {
 }
 
 func registerManagerJobs(params registerManagerJobsParams) error {
-	for _, job := range []types.SchedulerJob{params.ExpiredSessionsCleanup, params.ApnsOutbox, params.LdapSync} {
+	for _, job := range []types.SchedulerJob{params.ExpiredSessionsCleanup, params.ApnsOutbox, params.LdapSync, params.ProviderRefresh} {
 		if err := params.Scheduler.RegisterJob(job); err != nil {
 			return err
 		}
@@ -350,8 +351,16 @@ func registerManagerJobs(params registerManagerJobsParams) error {
 		})
 	})
 	unsubLDAP := params.Settings.SubscribeSettingsChanges([]string{"ldapEnabled", "ldapSyncInterval"}, rescheduleJob(params.AppCtx, params.Scheduler, params.LdapSync))
+	unsubProviderRefresh := params.Settings.SubscribeSettingsChanges([]string{"providerRefreshEnabled", "providerRefreshInterval"}, rescheduleJob(params.AppCtx, params.Scheduler, params.ProviderRefresh))
+	liveCtx, stopLive := context.WithCancel(params.AppCtx)
 	params.Lifecycle.Append(fx.Hook{
+		OnStart: func(context.Context) error {
+			go params.Apns.RunLiveActivities(liveCtx, params.Activities, params.Environments)
+			return nil
+		},
 		OnStop: func(context.Context) error {
+			stopLive()
+			unsubProviderRefresh()
 			unsubLDAP()
 			unsubAPNs()
 			return nil
@@ -402,17 +411,7 @@ func setupSettingsSubscriptions(params settingsSubscriptionsParams) error {
 		}
 	})
 
-	rescheduleOn([]string{"autoUpdate", "autoUpdateInterval"}, params.AutoUpdate)
-
-	subscribe([]string{"dockerClientRefreshInterval", "environmentHealthInterval", "eventCleanupInterval", "expiredSessionsCleanupInterval"}, func(updates []types.SettingUpdate) {
-		changedKeys := make([]string, 0, len(updates))
-		for _, update := range updates {
-			changedKeys = append(changedKeys, update.Key)
-		}
-		if err := params.JobSchedule.RescheduleJobsForSettingKeys(params.LifecycleCtx, changedKeys); err != nil {
-			slog.WarnContext(params.LifecycleCtx, "Failed to reschedule jobs after settings change", "keys", changedKeys, "error", err)
-		}
-	})
+	rescheduleOn([]string{"autoUpdate"}, params.AutoUpdate)
 
 	subscribe([]string{"projectsDirectory", "projectsDirectories", "followProjectSymlinks", "projectScanMaxDepth"}, func(_ []types.SettingUpdate) {
 		if err := params.FilesystemWatcher.RestartProjectsWatcher(params.LifecycleCtx); err != nil {
@@ -428,15 +427,15 @@ func setupSettingsSubscriptions(params settingsSubscriptionsParams) error {
 		}
 	})
 
-	rescheduleOn([]string{"scheduledPruneEnabled", "scheduledPruneInterval"}, params.ScheduledPrune)
+	rescheduleOn([]string{"scheduledPruneEnabled"}, params.ScheduledPrune)
 	rescheduleOn([]string{
-		types.FeatureVulnerabilityManagementSettingKey, "vulnerabilityScanEnabled", "vulnerabilityScanInterval", "trivyNetwork", "trivySecurityOpts", "trivyPrivileged",
+		types.FeatureVulnerabilityManagementSettingKey, "vulnerabilityScanEnabled", "trivyNetwork", "trivySecurityOpts", "trivyPrivileged",
 		"trivyResourceLimitsEnabled", "trivyCpuLimit", "trivyMemoryLimitMb", "trivyConcurrentScanContainers",
 	}, params.VulnerabilityScan)
 	rescheduleOn([]string{types.FeatureVulnerabilityManagementSettingKey}, params.VulnerabilityRisk)
-	rescheduleOn([]string{types.FeatureVulnerabilityManagementSettingKey, "imageAutoPatchEnabled", "imageAutoPatchInterval"}, params.AutoPatch)
+	rescheduleOn([]string{types.FeatureVulnerabilityManagementSettingKey, "imageAutoPatchEnabled"}, params.AutoPatch)
 	rescheduleOn([]string{
-		"autoHealEnabled", "autoHealInterval", "autoHealExcludedContainers", "autoHealMode", "autoHealMaxRestarts", "autoHealRestartWindow",
+		"autoHealEnabled", "autoHealExcludedContainers", "autoHealMode", "autoHealMaxRestarts", "autoHealRestartWindow",
 	}, params.AutoHeal)
 
 	params.Lifecycle.Append(fx.Hook{

@@ -41,11 +41,13 @@ services:
   arcane-agent:
     image: ghcr.io/viogus/arcane-agent:latest
     container_name: arcane-agent
+    init: true
     profiles: ['agent']
     environment:
       - ARCANE_AGENT=true
       - ARCANE_AGENT_TOKEN=arc_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
-      - ARCANE_MANAGER_API_URL=https://your-manager.example.com
+      # Optional: enrollment tokens carry the manager URL; only set this to override it.
+      # - ARCANE_MANAGER_API_URL=https://your-manager.example.com
       # auto (default) prefers gRPC and falls back to websocket; grpc or websocket forces one.
       - ARCANE_AGENT_TRANSPORT=auto
     volumes:

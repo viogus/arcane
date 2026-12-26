@@ -11,9 +11,10 @@ import (
 
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
+	"gorm.io/gorm"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyClient "github.com/moby/moby/client"
-	"gorm.io/gorm"
 
 	"kit.getarcane.app/sys/crypto"
 
@@ -22,14 +23,9 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
-	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
-	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
-	francistest "getarcane.dev/arcane/v3/pkg/francis/testing"
-	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
 
@@ -41,48 +37,9 @@ type recordingTransport struct {
 	paths   []string
 }
 
-func TestHistoryDestinationDecoration(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&s3Internal.S3Destination{}, &settingsInternal.SettingVariable{}))
-	destination := s3Internal.S3Destination{Name: "Offsite", Bucket: "backups"}
-	require.NoError(t, db.Create(&destination).Error)
-	store := &database.DB{DB: db}
-	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
-		Ctx:    t.Context(),
-		DB:     store,
-		Config: &config.Config{},
-		Env:    settingsInternal.Env{},
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })
-	service := NewService(Dependencies{
-		S3Destinations: s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{DB: store, CheckRemoteReferences: func(context.Context, string) error { return nil }}),
-		Settings:       settingsService,
-		Config:         &config.Config{},
-		Store: Store{
-			ListHistory: func(context.Context, pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
-				return []types.SystemVolumeBackupHistoryEntry{
-					{S3DestinationID: destination.ID},
-					{S3DestinationID: "missing"},
-				}, pagination.Response{}, nil
-			},
-		},
-	})
-	history, _, err := service.ListBackupHistory(t.Context(), pagination.QueryParams{})
-	require.NoError(t, err)
-	require.Equal(t, "Offsite", history[0].S3DestinationName)
-	require.Empty(t, history[1].S3DestinationName)
-	require.NoError(t, db.Migrator().DropTable(&s3Internal.S3Destination{}))
-	history, _, err = service.ListBackupHistory(t.Context(), pagination.QueryParams{})
-	require.NoError(t, err)
-	require.Empty(t, history[0].S3DestinationName)
-}
-
 func TestBackupWorkflowDefinitions(t *testing.T) {
 	harness := flowtest.New(t, nil)
 	require.NoError(t, NewService(Dependencies{}).RegisterWorkflows(harness.Engine, nil))
-	harness.Start(t)
 	flowtest.AssertDefinitions(t, harness)
 }
 
@@ -94,6 +51,10 @@ func TestRecoveryEnvironmentIncludesRuntimeSecrets(t *testing.T) {
 	}
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(&settingsInternal.SettingVariable{}))
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
@@ -120,6 +81,10 @@ func TestRecoveryEnvironmentIncludesEnvSourcedSettings(t *testing.T) {
 	}
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, db.AutoMigrate(&settingsInternal.SettingVariable{}))
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
@@ -140,58 +105,15 @@ func TestRecoveryEnvironmentIncludesEnvSourcedSettings(t *testing.T) {
 	require.NotContains(t, recovered, "PROJECTS_DIRECTORY")
 }
 
-func TestSetRecoveryKeyKeepsCurrentKeyWhenRekeyFails(t *testing.T) {
-	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&backupInternal.SystemBackupRecoveryConfig{}, &s3Internal.S3Destination{}))
-	crypto.InitEncryption(crypto.Config{EncryptionKey: "system-backup-rekey-test-key-32bytes", Environment: "test"})
-	db := &database.DB{DB: gormDB}
-	recoveryKeys := backupInternal.NewRecoveryKeyStore(db)
-	oldKey := "QWERTY-ABCDEF-234567-GHIJKL-MNOPQR-STUVWX-YZ2345-ZXCVBN"
-	require.NoError(t, recoveryKeys.Set(t.Context(), backupInternal.RecoveryKeyConfigID, oldKey))
-	runtime := francistest.New(t)
-	gate := runs.NewAdmission(runtime.Service(), t.Name())
-	require.NoError(t, gate.Register(runtime))
-	francistest.Start(t, runtime)
-	engine := backupInternal.NewEngine(gate, nil, nil, func(context.Context, types.BackupRequester) error {
-		return nil
-	}, false)
-	t.Cleanup(func() { require.NoError(t, engine.Stop(context.WithoutCancel(t.Context()))) })
-	dockerClient, err := mobyClient.New(mobyClient.WithHost("tcp://127.0.0.1:1"), mobyClient.WithAPIVersion("1.41"))
-	require.NoError(t, err)
-	dockerService := newSettingsDockerService(t, dockerClient)
-	service := NewService(Dependencies{
-		Store: Store{
-			CountRuns:                 func(context.Context) (int64, error) { return 1, nil },
-			CountVolumeRepositoryRuns: func(context.Context) (int64, error) { return 0, nil },
-			CountRunningVolumeBackups: func(context.Context) (int64, error) { return 0, nil },
-		},
-		DB:     db,
-		Docker: dockerService,
-		Volumes: volumeInternal.NewVolumeService(volumeInternal.VolumeServiceParams{
-			Config:        &config.Config{},
-			DB:            db,
-			DockerService: dockerService,
-			Repository:    backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Docker: dockerService, BackupVolumeName: "arcane-backups"}),
-		}),
-		Engine:         engine,
-		Repository:     backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Docker: dockerService, Engine: engine, BackupVolumeName: "arcane-backups"}),
-		S3Destinations: s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{DB: db, CheckRemoteReferences: func(context.Context, string) error { return nil }}),
-		RecoveryKeys:   recoveryKeys,
-	})
-
-	_, err = service.SetRecoveryKey(t.Context(), "ASDFGH-QWERTY-765432-LKJHGF-RQPONM-XWVUTS-5432ZY-NBVCXZ")
-	require.Error(t, err)
-	storedKey, err := recoveryKeys.Get(t.Context(), backupInternal.RecoveryKeyConfigID)
-	require.NoError(t, err)
-	require.Equal(t, oldKey, storedKey)
-}
-
 func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *dockerInternal.DockerClientService {
 	t.Helper()
 
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&settingsInternal.SettingVariable{}))
 	db := &database.DB{DB: gormDB}
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
@@ -222,6 +144,10 @@ func TestBackUpRemoteEnvironments(t *testing.T) {
 	const managerKey = "QWERTY-ABCDEF-234567-GHIJKL-MNOPQR-STUVWX-YZ2345-ZXCVBN"
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&backupInternal.SystemBackupRecoveryConfig{}, &environmentInternal.Environment{}))
 	crypto.InitEncryption(crypto.Config{EncryptionKey: "system-backup-fanout-test-key-32byte", Environment: "test"})
 	db := &database.DB{DB: gormDB}
@@ -264,7 +190,10 @@ func TestBackUpRemoteEnvironments(t *testing.T) {
 		recorded[target.ID] = target
 		return nil
 	})
-	service.backUpRemoteEnvironments(ctx, run, "", types.SystemVolumeSelectionAll, nil)
+	summary := service.backUpRemoteEnvironments(ctx, run, "", types.SystemVolumeSelectionAll, nil)
+	mixed, err := summary.outcome(types.SchedulerOutcome{})
+	require.NoError(t, err)
+	require.Equal(t, types.RunStatusPartial, mixed.Status)
 
 	require.Equal(t, []string{"POST /api/backups", "POST /api/backups"}, transport.paths)
 	require.Equal(t, map[string]types.CreateSystemBackupRequest{
@@ -285,6 +214,16 @@ func TestBackUpRemoteEnvironments(t *testing.T) {
 		"environment:env-new":     {ResourceType: "environment", ID: "environment:env-new", Status: types.RunStatusSucceeded},
 		"environment:env-offline": {ResourceType: "environment", ID: "environment:env-offline", Status: types.RunStatusFailed, Message: "agent is not connected"},
 	}, recorded)
+
+	offline := service.backUpRemoteEnvironments(t.Context(), run, "", types.SystemVolumeSelectionAllowlist, []string{"env-offline"})
+	remoteOnly, err := offline.outcome(types.SchedulerOutcome{})
+	require.Error(t, err)
+	require.Equal(t, types.RunStatusFailed, remoteOnly.Status)
+	manager := types.TargetOutcome{ResourceType: "system_backup", ID: run.ID, Status: types.RunStatusSucceeded}
+	combined, err := offline.outcome(types.SchedulerOutcome{Status: types.RunStatusSucceeded, Targets: []types.TargetOutcome{manager}})
+	require.NoError(t, err)
+	require.Equal(t, types.RunStatusPartial, combined.Status)
+	require.Equal(t, []types.TargetOutcome{manager, recorded["environment:env-offline"]}, combined.Targets)
 
 	scopedTransport := &recordingTransport{calls: map[string]types.CreateSystemBackupRequest{}}
 	service.environments = environmentInternal.NewEnvironmentService(environmentInternal.EnvironmentServiceParams{

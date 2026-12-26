@@ -10,8 +10,10 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+
 	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
+
+	kit "kit.getarcane.app"
 
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/common"
@@ -152,7 +154,7 @@ func (h *VolumeHandler) GetVolume(ctx context.Context, input *GetVolumeInput) (*
 	if err := h.volumeService.CheckVolumeAccess(ctx, input.EnvironmentID, authz.PermVolumesRead, input.VolumeName); err != nil {
 		return nil, err
 	}
-	vol, err := h.volumeService.GetVolumeByName(ctx, input.VolumeName)
+	vol, err := h.volumeService.GetVolumeByName(ctx, input.EnvironmentID, input.VolumeName)
 	if err != nil {
 		return nil, huma.Error404NotFound("Volume not found: " + err.Error())
 	}
@@ -208,7 +210,7 @@ func (h *VolumeHandler) CreateVolume(ctx context.Context, input *CreateVolumeInp
 		apiErr := common.ToAPIError(common.ClassifyDockerError(err))
 		return nil, huma.NewError(apiErr.HTTPStatus(), apiErr.Message)
 	}
-	response.ActivityID = mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer()
+	response.ActivityID = kit.NonZeroPtr(strings.TrimSpace(activityID))
 
 	return &handlerutil.Out[*types.Volume]{
 		Body: types.ApiResponse[*types.Volume]{
@@ -277,7 +279,7 @@ func (h *VolumeHandler) RenameVolume(ctx context.Context, input *RenameVolumeInp
 			return nil, huma.Error500InternalServerError("Failed to rename volume: " + err.Error())
 		}
 	}
-	response.ActivityID = mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer()
+	response.ActivityID = kit.NonZeroPtr(strings.TrimSpace(activityID))
 
 	return &handlerutil.Out[*types.Volume]{Body: types.ApiResponse[*types.Volume]{Success: true, Data: response}}, nil
 }
@@ -347,7 +349,7 @@ func (h *VolumeHandler) PruneVolumes(ctx context.Context, input *types.Environme
 			Data: VolumePruneReportData{
 				VolumesDeleted: report.VolumesDeleted,
 				SpaceReclaimed: report.SpaceReclaimed,
-				ActivityID:     mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer(),
+				ActivityID:     kit.NonZeroPtr(strings.TrimSpace(activityID)),
 			},
 		},
 	}, nil

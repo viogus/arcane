@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import { z } from 'zod/v4';
 
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
-	import KeyValueEditor from '#lib/components/form/key-value-editor.svelte';
 	import TextInputWithLabel from '#lib/components/form/text-input-with-label.svelte';
+	import LabelsField from '#lib/components/sheets/labels-field.svelte';
+	import { describeExisting } from '#lib/components/sheets/sheet-description.js';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -18,7 +20,6 @@
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { keyValueRowsToRecord, recordToKeyValueRows } from '#lib/utils/form-parsers.js';
-	import { formatRelativeTime } from '#lib/utils/formatting.js';
 	import { preventDefault } from '#lib/utils/settings.svelte.js';
 	import { decodeBase64ToText, encodeTextToBase64, type SwarmKvResource } from '#lib/utils/swarm-kv.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -40,25 +41,34 @@
 	} = $props();
 
 	const isSecret = $derived(resource.kind === 'secrets');
-	const canManage = $derived(hasPermission(existing ? resource.permissions.update : resource.permissions.create, environmentId));
+	const canManage = $derived(
+		hasPermission(existing ? resource.permissions.update : resource.permissions.create, environmentId)
+	);
 
 	const initial = untrack(() => existing?.spec);
 	let name = $state(initial?.Name ?? '');
 	let data = $state(decodeBase64ToText(initial?.Data ?? ''));
 	let labels = $state(recordToKeyValueRows(initial?.Labels));
 	let submitting = $state(false);
+	let submitted = $state(false);
 
-	const description = $derived.by(() => {
-		if (!existing) return resource.subtitle();
-		return [
-			existing.spec.Name,
-			existing.spec.Driver?.Name,
-			`${m.common_created()} ${formatRelativeTime(existing.createdAt) || m.common_unknown()}`,
-			`${m.common_updated()} ${formatRelativeTime(existing.updatedAt) || m.common_unknown()}`
-		]
-			.filter(Boolean)
-			.join(' · ');
+	const dataLabel = $derived(isSecret ? m.value() : m.swarm_configs_content_label());
+
+	const createSchema = z.object({
+		name: z
+			.string()
+			.trim()
+			.min(1, { error: () => resource.nameRequired() }),
+		data: z.string().min(1, { error: () => m.common_field_required({ field: dataLabel }) })
 	});
+	const validation = $derived(createSchema.safeParse({ name, data }));
+	const errors = $derived(submitted && validation.error ? z.flattenError(validation.error).fieldErrors : {});
+
+	const description = $derived(
+		existing
+			? describeExisting([existing.spec.Name, existing.spec.Driver?.Name], existing.createdAt, existing.updatedAt)
+			: resource.subtitle()
+	);
 
 	async function handleSubmit() {
 		if (existing) {
@@ -86,11 +96,9 @@
 			return;
 		}
 
-		const trimmedName = name.trim();
-		if (!trimmedName) {
-			toast.error(resource.nameRequired());
-			return;
-		}
+		submitted = true;
+		if (!validation.success) return;
+		const values = validation.data;
 		submitting = true;
 		await handleApiResultWithCallbacks({
 			result: await tryCatch(
@@ -98,9 +106,9 @@
 					resource.kind,
 					{
 						spec: {
-							Name: trimmedName,
+							Name: values.name,
 							Labels: keyValueRowsToRecord(labels),
-							Data: encodeTextToBase64(data)
+							Data: encodeTextToBase64(values.data)
 						}
 					},
 					environmentId
@@ -109,7 +117,7 @@
 			message: resource.createFailed(),
 			setLoadingState: (value) => (submitting = value),
 			onSuccess: async () => {
-				toast.success(resource.createSuccess(trimmedName));
+				toast.success(resource.createSuccess(values.name));
 				await onSaved();
 			}
 		});
@@ -123,7 +131,7 @@
 	{description}
 	contentClass="sm:max-w-150"
 >
-	<form onsubmit={preventDefault(handleSubmit)} class="grid gap-4 py-6">
+	<form novalidate onsubmit={preventDefault(handleSubmit)} class="grid gap-4 py-6">
 		{#if !existing}
 			<EnvironmentDestinationSelect
 				bind:value={environmentId}
@@ -137,24 +145,13 @@
 			label={m.common_name()}
 			placeholder={resource.namePlaceholder()}
 			bind:value={name}
+			error={errors.name?.[0]}
 			helpText={existing ? resource.nameLocked() : undefined}
 			disabled={!!existing || submitting || !canManage}
 			required={!existing}
 		/>
 
-		<div class="space-y-2.5">
-			<div>
-				<Label>{m.common_labels()}</Label>
-				<p class="mt-0.5 text-xs text-muted-foreground">{m.common_labels_description({ resource: resource.resource() })}</p>
-			</div>
-			<KeyValueEditor
-				bind:rows={labels}
-				keyPlaceholder={m.swarm_secrets_label_key_placeholder()}
-				valuePlaceholder={m.swarm_secrets_label_value_placeholder()}
-				addLabel={m.add_label()}
-				disabled={submitting || !canManage}
-			/>
-		</div>
+		<LabelsField bind:rows={labels} resource={resource.resource()} disabled={submitting || !canManage} />
 
 		{#if existing && isSecret}
 			<Alert.Root variant="primary-subtle">
@@ -163,7 +160,9 @@
 			</Alert.Root>
 		{:else}
 			<div class="space-y-2.5">
-				<Label for="swarm-kv-data">{isSecret ? m.value() : m.swarm_configs_content_label()}</Label>
+				<Label for="swarm-kv-data">
+					{dataLabel}{#if !existing}<span class="ml-0.5 text-destructive">*</span>{/if}
+				</Label>
 				<Textarea
 					id="swarm-kv-data"
 					rows={isSecret ? 6 : 14}
@@ -173,7 +172,11 @@
 					placeholder={isSecret ? m.swarm_secrets_data_placeholder() : m.swarm_configs_data_placeholder()}
 					readonly={!!existing || !canManage}
 					disabled={submitting}
+					aria-invalid={!!errors.data}
 				/>
+				{#if errors.data}
+					<p class="text-xs font-medium text-destructive">{errors.data[0]}</p>
+				{/if}
 				{#if existing}
 					<p class="text-xs text-muted-foreground">{resource.immutableNotice()}</p>
 				{:else if isSecret}
@@ -188,7 +191,7 @@
 			bind:open
 			cancelDisabled={submitting}
 			showSubmit={canManage}
-			submitAction={existing ? 'save' : 'create'}
+			editing={!!existing}
 			onSubmit={handleSubmit}
 			submitDisabled={submitting}
 			submitLoading={submitting}

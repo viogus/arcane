@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import UniversalMobileCard from '#lib/components/arcane-table/cards/universal-mobile-card.svelte';
@@ -97,7 +97,7 @@
 	const canPatchImage = $derived(hasShownPermission('images:patch'));
 	const canReadImage = $derived(hasShownPermission('images:read'));
 
-	let tagDialogImage = $state<ImageRow | null>(null);
+	let tagDialogImage = $state.raw<ImageRow | null>(null);
 
 	function invalidateImages() {
 		return queryClient.invalidateQueries({ queryKey: queryKeys.images.listPrefix(environmentStore.shownKey) });
@@ -115,8 +115,10 @@
 				imageService.deleteImage(id, { force: !!checkboxStates['force'] }, environmentId),
 			messages: {
 				success: (count) => (count === 1 ? m.image_removed_successfully() : m.images_remove_success_many({ count })),
-				partial: (success, total, failed) => m.common_bulk_remove_partial({ success, total, failed, resource: m.images() }),
-				failure: () => (ids.length === 1 ? m.failed_to_remove_image() : m.images_remove_failed_many({ count: ids.length }))
+				partial: (success, total, failed) =>
+					m.common_bulk_remove_partial({ success, total, failed, resource: m.images() }),
+				failure: () =>
+					ids.length === 1 ? m.failed_to_remove_image() : m.images_remove_failed_many({ count: ids.length })
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
 			onComplete: async (result) => {
@@ -136,7 +138,7 @@
 	const pagePullTags = $derived(new Map(images.data.map((image) => [rowKey(image), pullableTag(image)])));
 
 	function resolvePullTags(ids: string[]) {
-		const tags = new Map<string, string>();
+		const tags = new SvelteMap<string, string>();
 		for (const id of ids) {
 			const tag = pagePullTags.has(id) ? pagePullTags.get(id) : selectedPullTags.get(id);
 			if (tag) tags.set(id, tag);
@@ -344,7 +346,9 @@
 		}
 	] satisfies ColumnSpec<ImageRow>[]);
 
-	const columns = $derived(allColumns.filter((column) => vulnerabilityManagementEnabled || column.id !== 'vulnerabilities'));
+	const columns = $derived(
+		allColumns.filter((column) => vulnerabilityManagementEnabled || column.id !== 'vulnerabilities')
+	);
 
 	const allMobileFields = [
 		{ id: 'id', label: m.common_id(), defaultVisible: false },
@@ -384,7 +388,7 @@
 		}
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet RepoCell({ item }: { item: ImageRow })}
@@ -393,8 +397,9 @@
 			<a
 				class="font-medium whitespace-nowrap hover:underline"
 				href={resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(item.environmentId)}`, { imageId: item.id })}
-				>{item.repo}</a
 			>
+				{item.repo}
+			</a>
 		{:else}
 			<span class="text-muted-foreground italic">{m.images_untagged()}</span>
 		{/if}
@@ -425,9 +430,9 @@
 	{:else if item.pinnedReferences && item.pinnedReferences.length > 0 && item.pinnedReferences[0]}
 		<div class="flex flex-wrap items-center gap-1.5">
 			{#each item.pinnedReferences as pin, pinIndex (`${pin}-${pinIndex}`)}
-				{@const digestAt = pin.indexOf('@')}
-				{@const pinName = digestAt === -1 ? pin : pin.slice(0, digestAt)}
-				{@const tagAt = pinName.lastIndexOf(':')}
+				{const digestAt = $derived(pin.indexOf('@'))}
+				{const pinName = $derived(digestAt === -1 ? pin : pin.slice(0, digestAt))}
+				{const tagAt = $derived(pinName.lastIndexOf(':'))}
 				<div class="flex items-center gap-1.5">
 					{#if tagAt > pinName.lastIndexOf('/')}
 						<Badge variant="outline">{pinName.slice(tagAt + 1)}</Badge>
@@ -491,19 +496,17 @@
 
 {#snippet UsedByCell({ item }: { item: ImageRow })}
 	{#if item.usedBy && item.usedBy.length > 0}
-		{@const maxVisible = 3}
-		{@const hasOverflow = item.usedBy.length > maxVisible}
-		{@const visibleUsage = hasOverflow ? item.usedBy.slice(0, maxVisible) : item.usedBy}
-		{@const overflowUsage = hasOverflow ? item.usedBy.slice(maxVisible) : []}
+		{const maxVisible = $derived(3)}
+		{const hasOverflow = $derived(item.usedBy.length > maxVisible)}
+		{const visibleUsage = $derived(hasOverflow ? item.usedBy.slice(0, maxVisible) : item.usedBy)}
+		{const overflowUsage = $derived(hasOverflow ? item.usedBy.slice(maxVisible) : [])}
 		<div class="flex flex-wrap gap-1.5">
 			{@render UsageBadgeList(visibleUsage, item.environmentId)}
 			{#if hasOverflow}
 				<Tooltip.Provider>
 					<Tooltip.Root>
 						<Tooltip.Trigger>
-							<Badge variant="outline">
-								+{overflowUsage.length}
-							</Badge>
+							<Badge variant="outline">+{overflowUsage.length}</Badge>
 						</Tooltip.Trigger>
 						<Tooltip.Content class="pointer-events-auto">
 							<div class="flex max-w-xs flex-wrap gap-1.5">
@@ -599,7 +602,8 @@
 				}
 				if (blockedUpdateTitle(item.updateInfo)) return { variant: 'amber' as const, text: m.blocked() };
 				if (item.updateInfo?.hasUpdate) return { variant: 'blue' as const, text: m.images_has_updates() };
-				if (item.updateInfo?.updateType === 'local') return { variant: 'gray' as const, text: m.image_update_local_title() };
+				if (item.updateInfo?.updateType === 'local')
+					return { variant: 'gray' as const, text: m.image_update_local_title() };
 				if (item.updateInfo?.error) return { variant: 'red' as const, text: m.common_error() };
 				if (item.updateInfo) return { variant: 'green' as const, text: m.images_no_updates() };
 				return { variant: 'gray' as const, text: m.common_unknown() };
@@ -630,25 +634,30 @@
 				show: mobileFieldVisibility['usedBy'] ?? false
 			}
 		]}
-		footer={(mobileFieldVisibility['created'] ?? true)
-			? {
-					label: m.common_created(),
-					getValue: (item) => formatDateTimeShort(Temporal.Instant.fromEpochMilliseconds(Number(item.created || 0) * 1000)),
-					icon: ClockIcon
-				}
-			: undefined}
+		footer={
+			(mobileFieldVisibility['created'] ?? true)
+				? {
+						label: m.common_created(),
+						getValue: (item) =>
+							formatDateTimeShort(Temporal.Instant.fromEpochMilliseconds(Number(item.created || 0) * 1000)),
+						icon: ClockIcon
+					}
+				: undefined
+		}
 		rowActions={RowActions}
 		href={(item: ImageRow) =>
-			resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(item.environmentId)}`, { imageId: item.id })}
+			resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(item.environmentId)}`, { imageId: item.id })
+		}
 	/>
 {/snippet}
 
 {#snippet RowActions({ item }: { item: ImageRow })}
-	{@const envId = item.environmentId}
-	<RowActionsMenu name={item.repo && item.repo !== '<none>' ? `${item.repo}:${item.tag}` : item.id}>
-		<DropdownMenu.Item
-			onclick={() => goto(resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(envId)}`, { imageId: item.id }))}
-		>
+	{const envId = $derived(item.environmentId)}
+	<RowActionsMenu
+		resource={{ type: 'image', id: item.id, envId: item.environmentId }}
+		name={item.repo && item.repo !== '<none>' ? `${item.repo}:${item.tag}` : item.id}
+	>
+		<DropdownMenu.Item href={resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(envId)}`, { imageId: item.id })}>
 			<InspectIcon class="size-4" />
 			{m.common_inspect()}
 		</DropdownMenu.Item>
@@ -672,7 +681,7 @@
 		{/if}
 
 		<!-- Prefer a real tag: a digest name kept beside it would pull the old pinned image. -->
-		{@const usableTag = pullableTag(item)}
+		{const usableTag = $derived(pullableTag(item))}
 		{#if canPullImage && hasPermission('images:pull', envId)}
 			<DropdownMenu.Item onclick={() => handleInlineImagePull(usableTag || '', envId)} disabled={!usableTag}>
 				<DownloadIcon class="size-4" />
@@ -680,7 +689,11 @@
 			</DropdownMenu.Item>
 		{/if}
 
-		{#if canScanImage && featureStore.isEnabled('vulnerabilityManagement', envId) && hasPermission('vulnerabilities:scan', envId)}
+		{#if
+			canScanImage &&
+			featureStore.isEnabled('vulnerabilityManagement', envId) &&
+			hasPermission('vulnerabilities:scan', envId)
+		}
 			<DropdownMenu.Item onclick={() => handleInlineVulnerabilityScan(item)}>
 				<SearchIcon class="size-4" />
 				{m.vuln_scan()}
@@ -688,7 +701,7 @@
 		{/if}
 
 		{#if canPatchImage && hasPermission('images:patch', envId)}
-			{@const imageIsLocal = !item.repoDigests || item.repoDigests.length === 0}
+			{const imageIsLocal = $derived(!item.repoDigests || item.repoDigests.length === 0)}
 			<DropdownMenu.Item onclick={() => handleInlineImagePatch(item.id, envId)} disabled={imageIsLocal || !usableTag}>
 				<ShieldCheckIcon class="size-4" />
 				<div class="flex flex-col items-start">
@@ -703,7 +716,11 @@
 		{#if canDeleteImage && hasPermission('images:delete', envId)}
 			<DropdownMenu.Separator />
 
-			<DropdownMenu.Item variant="destructive" onclick={() => deleteImage(item.id, envId)} disabled={isLoading.removing}>
+			<DropdownMenu.Item
+				variant="destructive"
+				onclick={() => deleteImage(item.id, envId)}
+				disabled={isLoading.removing}
+			>
 				{#if isLoading.removing}
 					<Spinner class="size-4" />
 				{:else}

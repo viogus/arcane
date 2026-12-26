@@ -31,7 +31,14 @@
 		disabled?: boolean;
 	}
 
-	let { updateInfo, environmentId, class: className = '', onCheck, checking = false, disabled = false }: Props = $props();
+	let {
+		updateInfo,
+		environmentId,
+		class: className = '',
+		onCheck,
+		checking = false,
+		disabled = false
+	}: Props = $props();
 	let isOpen = $state(false);
 
 	const status = $derived(getProjectUpdateStatus(updateInfo));
@@ -141,9 +148,15 @@
 {/snippet}
 
 {#snippet refRow(imageRef: string, selected: boolean)}
-	{@const parsed = parseImageRef(imageRef)}
+	{const parsed = $derived(parseImageRef(imageRef))}
 	<div class={['flex items-center rounded-lg px-2.5 py-1.5', selected && 'bg-sidebar-accent']}>
-		<ImageUpdateItem updateInfo={updateInfoByRef[imageRef]} {imageRef} repo={parsed.repo} tag={parsed.tag} {environmentId} />
+		<ImageUpdateItem
+			updateInfo={updateInfoByRef[imageRef]}
+			{imageRef}
+			repo={parsed.repo}
+			tag={parsed.tag}
+			{environmentId}
+		/>
 		<span class="min-w-0 flex-1 font-mono text-xs break-all">{imageRef}</span>
 	</div>
 {/snippet}
@@ -186,10 +199,12 @@
 				<Spinner tone="info" class="size-4" />
 			</span>
 		{:else if directCheckFromTrigger}
-			{@const triggerProps = mergeProps(props, {
-				onclick: handleCheckClick,
-				class: `group inline-flex size-4 items-center justify-center align-middle transition-colors disabled:cursor-not-allowed dark:hover:bg-info/10 ${className}`
-			})}
+			{const triggerProps = $derived(
+				mergeProps(props, {
+					onclick: handleCheckClick,
+					class: `group inline-flex size-4 items-center justify-center align-middle transition-colors disabled:cursor-not-allowed dark:hover:bg-info/10 ${className}`
+				})
+			)}
 			<button
 				{...triggerProps}
 				disabled={checking}
@@ -200,7 +215,9 @@
 				{#if status === 'error'}
 					<AlertIcon class="size-4 text-destructive transition-colors group-hover:text-info" aria-hidden="true" />
 				{:else}
-					<span class="flex size-4 items-center justify-center text-muted-foreground transition-colors group-hover:text-info">
+					<span
+						class="flex size-4 items-center justify-center text-muted-foreground transition-colors group-hover:text-info"
+					>
 						<UncheckedRingIcon />
 					</span>
 				{/if}
@@ -251,7 +268,7 @@
 						{@render sectionLabel(m.services())}
 						<div class="flex max-h-60 flex-col gap-0.5 overflow-auto">
 							{#each serviceUpdates as [serviceName, service] (serviceName)}
-								{@const parsed = parseImageRef(service.imageRef)}
+								{const parsed = $derived(parseImageRef(service.imageRef))}
 								<div class={['rounded-lg px-2.5 py-2', service.updateInfo?.hasUpdate && 'bg-sidebar-accent']}>
 									<div class="flex items-center">
 										<ImageUpdateItem
@@ -263,7 +280,11 @@
 										<span class="min-w-0 flex-1 text-xs font-medium break-all">{serviceName}</span>
 									</div>
 									<div class="mt-0.5 pl-6 font-mono text-2xs break-all text-muted-foreground">{service.imageRef}</div>
-									{#if service.updateInfo?.hasUpdate && service.updateInfo.updateType === 'tag' && service.updateInfo.latestVersion}
+									{#if
+										service.updateInfo?.hasUpdate &&
+										service.updateInfo.updateType === 'tag' &&
+										service.updateInfo.latestVersion
+									}
 										<div class="mt-0.5 flex flex-wrap items-center gap-1 pl-6 font-mono text-2xs break-all">
 											<span>{parsed.tag}</span>
 											<ArrowRightIcon class="size-3 shrink-0" />

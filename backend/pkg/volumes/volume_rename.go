@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	cerrdefs "github.com/containerd/errdefs"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyClient "github.com/moby/moby/client"
 
@@ -31,7 +32,8 @@ type (
 		usageCache     *docker.VolumeUsageCache
 		oldComposeName string
 		newComposeName string
-		toolsImage     string
+		toolsImage     ToolsImage
+		pullImage      PullImage
 		entries        []types.VolumeRenameEntry
 		createdNew     []types.VolumeRenameEntry
 		removedOld     []types.VolumeRenameEntry
@@ -46,16 +48,18 @@ type (
 		UsageCache   *docker.VolumeUsageCache
 		OldProject   string
 		NewProject   string
-		ToolsImage   string
+		ToolsImage   ToolsImage
+		PullImage    PullImage
 		Entries      []types.VolumeRenameEntry
 	}
 
 	PlanRenameConfig struct {
 		DockerClient *mobyClient.Client
 		UsageCache   *docker.VolumeUsageCache
+		PullImage    PullImage
 		OldName      string
 		NewName      string
-		ToolsImage   string
+		ToolsImage   ToolsImage
 	}
 )
 
@@ -98,6 +102,7 @@ func NewMigration(cfg MigrationConfig) types.VolumeMigration {
 		oldComposeName: cfg.OldProject,
 		newComposeName: cfg.NewProject,
 		toolsImage:     cfg.ToolsImage,
+		pullImage:      cfg.PullImage,
 	}
 }
 
@@ -139,6 +144,7 @@ func PlanRename(ctx context.Context, cfg PlanRenameConfig) (types.VolumeMigratio
 		UsageCache:   cfg.UsageCache,
 		Entries:      []types.VolumeRenameEntry{entry},
 		ToolsImage:   cfg.ToolsImage,
+		PullImage:    cfg.PullImage,
 	}), nil
 }
 
@@ -149,7 +155,7 @@ func (m *dockerProjectVolumeRenameMigration) Apply(ctx context.Context) error {
 
 	dockerClient := m.dockerClient
 
-	copyRuntime, err := getProjectVolumeCopyRuntime(ctx, dockerClient, m.toolsImage)
+	copyRuntime, err := getProjectVolumeCopyRuntime(ctx, dockerClient, m.toolsImage, m.pullImage)
 	if err != nil {
 		return err
 	}
@@ -312,6 +318,9 @@ func (m *dockerProjectVolumeRenameMigration) rollbackCreatedTargetsPreserving(ct
 }
 
 func EnsureRenameTargetAbsent(ctx context.Context, dockerClient *mobyClient.Client, newName string) error {
+	if common.HasDotSegment(newName) {
+		return common.Classify(common.ErrBadRequest, common.ErrDotSegmentReference)
+	}
 	_, err := dockerClient.VolumeInspect(ctx, newName, mobyClient.VolumeInspectOptions{})
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
@@ -450,8 +459,8 @@ func createProjectVolumeCopyHolderContainer(ctx context.Context,
 	return resp.ID, cleanup, nil
 }
 
-func getProjectVolumeCopyRuntime(ctx context.Context, dockerClient *mobyClient.Client, toolsImage string) (projectVolumeCopyRuntime, error) {
-	image, err := ResolveHelperImage(ctx, dockerClient, toolsImage)
+func getProjectVolumeCopyRuntime(ctx context.Context, dockerClient *mobyClient.Client, toolsImage ToolsImage, pull PullImage) (projectVolumeCopyRuntime, error) {
+	image, err := ResolveHelperImage(ctx, dockerClient, toolsImage, pull)
 	if err != nil {
 		return projectVolumeCopyRuntime{}, err
 	}

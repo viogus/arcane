@@ -1,12 +1,11 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
-	import AddTemplateRegistrySheet from '#lib/components/sheets/add-template-registry-sheet.svelte';
+	import RegistryManager from '#lib/components/registry-manager.svelte';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
@@ -16,13 +15,12 @@
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { templateListQuery, templateRegistriesQuery } from '#lib/query/templates.js';
 	import { templateService } from '#lib/services/template-service.js';
-	import type { TemplateRegistryCreate, TemplateRegistryUpdate } from '#lib/types/ui/template.js';
+	import type { TemplateRegistryUpdate } from '#lib/types/ui/template.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasShownPermission } from '#lib/utils/environments.js';
 	import { ResourceListPageState } from '#lib/utils/resource-list-page.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
-	import RegistryManager from './components/registry-manager.svelte';
 	import TemplateGallery from './components/template-gallery.svelte';
 
 	let { data } = $props();
@@ -59,8 +57,6 @@
 		updating: {} as Record<string, boolean>
 	});
 
-	let showAddRegistrySheet = $state(false);
-
 	async function invalidateTemplateData() {
 		await Promise.all([
 			queryClient.invalidateQueries({ queryKey: queryKeys.templates.all }),
@@ -69,7 +65,8 @@
 	}
 
 	const updateRegistryMutation = createMutation(() => ({
-		mutationFn: ({ id, updates }: { id: string; updates: TemplateRegistryUpdate }) => templateService.updateRegistry(id, updates),
+		mutationFn: ({ id, updates }: { id: string; updates: TemplateRegistryUpdate }) =>
+			templateService.updateRegistry(id, updates),
 		onMutate: ({ id }) => {
 			isLoading.updating[id] = true;
 		},
@@ -107,23 +104,17 @@
 		}
 	}));
 
-	const addRegistryMutation = createMutation(() => ({
-		mutationFn: (registry: TemplateRegistryCreate) =>
-			templateService.addRegistry({
-				name: registry.name.trim(),
-				url: registry.url.trim(),
-				description: registry.description?.trim() || undefined,
-				enabled: registry.enabled
-			}),
-		onSuccess: async () => {
-			await invalidateTemplateData();
-			showAddRegistrySheet = false;
-			toast.success(m.common_create_success({ resource: m.resource_registry() }));
-		},
-		onError: (error) => {
-			toast.error(m.registries_save_failed(), { description: extractApiErrorMessage(error) });
-		}
-	}));
+	async function addRegistry({ url, enabled }: { url: string; enabled: boolean }) {
+		const registry = await templateService.fetchRegistry(url);
+		if (!registry.name || !Array.isArray(registry.templates)) throw new Error(m.templates_registry_invalid_format());
+		await templateService.addRegistry({
+			name: registry.name.trim(),
+			url,
+			description: registry.description?.trim() || undefined,
+			enabled
+		});
+		await invalidateTemplateData();
+	}
 
 	function updateRegistry(id: string, updates: TemplateRegistryUpdate) {
 		if (isLoading.updating[id]) return;
@@ -170,7 +161,7 @@
 				action: 'create',
 				placement: 'primary',
 				label: m.templates_create_template(),
-				onclick: () => goto(resolve('/(app)/projects/templates/create'))
+				href: resolve('/(app)/projects/templates/create')
 			});
 		}
 		if (canUpdateTemplate) {
@@ -178,7 +169,7 @@
 				id: 'default',
 				action: 'edit',
 				label: m.templates_edit_default(),
-				onclick: () => goto(resolve('/(app)/projects/templates/default'))
+				href: resolve('/(app)/projects/templates/default')
 			});
 		}
 		buttons.push({
@@ -233,20 +224,12 @@
 					<RegistryManager
 						{registries}
 						{isLoading}
-						onAddRegistry={() => (showAddRegistrySheet = true)}
+						onAddRegistry={addRegistry}
 						onUpdateRegistry={updateRegistry}
 						onRemoveRegistry={removeRegistry}
 					/>
 				</Tabs.Content>
 			</Tabs.Root>
 		</div>
-	{/snippet}
-
-	{#snippet additionalContent()}
-		<AddTemplateRegistrySheet
-			bind:open={showAddRegistrySheet}
-			onSubmit={(registry) => addRegistryMutation.mutate(registry)}
-			isLoading={addRegistryMutation.isPending}
-		/>
 	{/snippet}
 </ResourcePageLayout>

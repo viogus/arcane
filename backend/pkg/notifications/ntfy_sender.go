@@ -13,12 +13,14 @@ import (
 	kit "kit.getarcane.app"
 )
 
+const DefaultNtfyHost = "ntfy.sh"
+
 func BuildNtfyURL(config NtfyConfig) (string, error) {
 	if config.Topic == "" {
 		return "", errors.New("ntfy topic is required")
 	}
 
-	host := cmp.Or(config.Host, "ntfy.sh")
+	host := cmp.Or(config.Host, DefaultNtfyHost)
 	if config.Port > 0 {
 		host = fmt.Sprintf("%s:%d", host, config.Port)
 	}
@@ -37,7 +39,7 @@ func BuildNtfyURL(config NtfyConfig) (string, error) {
 	if config.Title != "" {
 		q.Set("title", config.Title)
 	}
-	if config.Priority != "" {
+	if config.Priority != "" && !config.AutoPriority {
 		q.Set("priority", config.Priority)
 	}
 	if len(config.Tags) > 0 {
@@ -46,11 +48,14 @@ func BuildNtfyURL(config NtfyConfig) (string, error) {
 	if config.Icon != "" {
 		q.Set("icon", config.Icon)
 	}
+	if config.AppURL != "" {
+		q.Set("actions", fmt.Sprintf("view, Open Arcane, %q", config.AppURL))
+	}
 	if config.DisableTLS {
 		q.Set("disabletls", "yes")
 	}
 	if config.DisableTLSVerification {
-		q.Set("disabletlsverification", "yes")
+		q.Set("skiptlsverify", "yes")
 	}
 
 	return (&url.URL{
@@ -62,7 +67,7 @@ func BuildNtfyURL(config NtfyConfig) (string, error) {
 	}).String(), nil
 }
 
-func SendNtfy(ctx context.Context, config NtfyConfig, message string) error {
+func SendNtfy(ctx context.Context, config NtfyConfig, message string, level types.MessageLevel) error {
 	if config.Topic == "" {
 		return errors.New("ntfy topic is required")
 	}
@@ -72,5 +77,8 @@ func SendNtfy(ctx context.Context, config NtfyConfig, message string) error {
 		return fmt.Errorf("failed to build shoutrrr Ntfy URL: %w", err)
 	}
 
-	return sendShoutrrr("Ntfy", shoutrrrURL, message, &types.Params{})
+	if config.AutoPriority {
+		return sendShoutrrr(ctx, "Ntfy", shoutrrrURL, message, &types.Params{types.LevelKey: level.String()})
+	}
+	return sendShoutrrr(ctx, "Ntfy", shoutrrrURL, message, &types.Params{})
 }

@@ -261,7 +261,6 @@ func NewGitOpsSyncService(p GitOpsSyncServiceParams) *GitOpsSyncService {
 		ProjectService: p.ProjectService,
 		SwarmService:   p.SwarmService,
 		EventService:   p.EventService,
-		Limits:         s.getEffectiveSyncLimits,
 		LogError:       logError,
 		UnregisterJob:  s.jobs.Unregister,
 	})
@@ -270,7 +269,6 @@ func NewGitOpsSyncService(p GitOpsSyncServiceParams) *GitOpsSyncService {
 		RepoService:    p.RepoService,
 		ProjectService: p.ProjectService,
 		EventService:   p.EventService,
-		Limits:         s.getEffectiveSyncLimits,
 		LogError:       logError,
 		BranchLock:     s.backups.branchLock,
 	})
@@ -415,16 +413,9 @@ func (s *GitOpsSyncService) getEnvironmentSyncLimits(_ context.Context) (int, in
 
 func (s *GitOpsSyncService) getEffectiveSyncLimits(ctx context.Context, syncRecord *projectInternal.GitOpsSync) (int, int64, int64) {
 	maxFiles, maxTotalSize, maxBinarySize := s.getEnvironmentSyncLimits(ctx)
-	if syncRecord == nil {
-		return maxFiles, maxTotalSize, maxBinarySize
-	}
-	envPinned := func(key string) bool {
-		_, reason := s.settingsService.IsLocked(key)
-		return reason == settingsInternal.LockReasonEnv
-	}
-	return kit.Ternary(envPinned("gitSyncMaxFiles"), maxFiles, syncRecord.MaxSyncFiles),
-		kit.Ternary(envPinned("gitSyncMaxTotalSizeMb"), maxTotalSize, syncRecord.MaxSyncTotalSize),
-		kit.Ternary(envPinned("gitSyncMaxBinarySizeMb"), maxBinarySize, syncRecord.MaxSyncBinarySize)
+	return kit.Ternary(s.settingsService.IsConfigured("gitSyncMaxFiles"), maxFiles, syncRecord.MaxSyncFiles),
+		kit.Ternary(s.settingsService.IsConfigured("gitSyncMaxTotalSizeMb"), maxTotalSize, syncRecord.MaxSyncTotalSize),
+		kit.Ternary(syncRecord.Mode != types.GitOpsSyncModeBidirectional && s.settingsService.IsConfigured("gitSyncMaxBinarySizeMb"), maxBinarySize, syncRecord.MaxSyncBinarySize)
 }
 
 func (s *GitOpsSyncService) GetSyncsPaginated(ctx context.Context, environmentID string, params pagination.QueryParams) ([]types.GitOpsSync, pagination.Response, types.GitOpsSyncCounts, error) {
@@ -486,11 +477,24 @@ func (s *GitOpsSyncService) GetSyncsPaginated(ctx context.Context, environmentID
 		BidirectionalSyncs: int(row.Bidirectional),
 	}
 
-	paginationResp, err := pagination.PaginateAndSortDB(params, q.Preload("Repository").Preload("Project"), &syncs)
+	paginationResp, err := pagination.PaginateAndSortDB(pagination.QueryParams{ //exhaustruct:enforce
+		Filters:     params.Filters,
+		SortParams:  params.SortParams,
+		SearchQuery: params.SearchQuery,
+		Params: pagination.Params{ //exhaustruct:enforce
+			KnownTotal: &row.Total,
+			Start:      params.Start,
+			Limit:      params.Limit,
+			SkipCount:  params.SkipCount,
+		},
+	}, q.Omit("ManagedHashes", "DeployedServices", "LastBackupSnapshot").Preload("Repository"), &syncs)
 	if err != nil {
 		return nil, pagination.Response{}, types.GitOpsSyncCounts{}, fmt.Errorf("failed to paginate gitops syncs: %w", err)
 	}
 
+	for i := range syncs {
+		syncs[i].MaxSyncFiles, syncs[i].MaxSyncTotalSize, syncs[i].MaxSyncBinarySize = s.getEffectiveSyncLimits(ctx, &syncs[i])
+	}
 	out, mapErr := mapping.MapSlice[projectInternal.GitOpsSync, types.GitOpsSync](syncs)
 	if mapErr != nil {
 		return nil, pagination.Response{}, types.GitOpsSyncCounts{}, fmt.Errorf("failed to map syncs: %w", mapErr)
@@ -549,6 +553,7 @@ func (s *GitOpsSyncService) GetSyncByID(ctx context.Context, environmentID, id s
 		slog.ErrorContext(ctx, "Failed to get GitOps sync", "syncId", id, "environmentId", environmentID, "error", err)
 		return nil, err
 	}
+	syncRecord.MaxSyncFiles, syncRecord.MaxSyncTotalSize, syncRecord.MaxSyncBinarySize = s.getEffectiveSyncLimits(ctx, syncRecord)
 	return syncRecord, nil
 }
 
@@ -586,7 +591,7 @@ func (s *GitOpsSyncService) CreateSync(ctx context.Context, environmentID string
 		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "branch", Err: errors.New("branch is required")})
 	case mode != types.GitOpsSyncModeDeploy && !slices.Contains(projectInternal.GitOpsPushModes, mode):
 		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "mode", Err: fmt.Errorf("unsupported sync mode %q", change.Request.Mode)})
-	case mode == types.GitOpsSyncModeDeploy && (change.Request.BackupDirectory != "" || len(change.Request.BackupPaths) > 0 || change.Submitted["backupOnSave"]):
+	case mode == types.GitOpsSyncModeDeploy && (change.Request.BackupDirectory != "" || len(change.Request.BackupPaths) > 0 || change.Submitted["backupOnSave"] || change.Request.CommitMessage != ""):
 		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "mode", Err: errors.New("backup options require mode \"backup\" or \"bidirectional\"")})
 	case mode == types.GitOpsSyncModeBidirectional && change.Request.TargetType != "" && change.Request.TargetType != "project":
 		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "targetType", Err: errors.New("a bidirectional sync must target a project")})
@@ -1112,35 +1117,72 @@ func (s *GitOpsSyncService) PerformSync(ctx context.Context, req SyncRequest) (s
 func (s *GitOpsSyncService) performBidirectional(
 	ctx, syncCtx context.Context, syncRecord *projectInternal.GitOpsSync, req SyncRequest, result *types.GitOpsSyncResult,
 ) (*types.GitOpsSyncResult, error) {
-	hadBaseline := syncRecord.BackupSnapshot() != nil
 	pendingBefore := syncRecord.PendingRedeploy
-	pulled := gitopssync.PullResult{Result: result}
-	var pullErr error
-	for range backup.BackupSnapshotMaxRetry {
+	synced, deployCommit, err := s.reconcileBidirectional(ctx, syncCtx, syncRecord, req, result)
+	if err != nil {
+		if deployCommit != nil {
+			// Keep the sync failure intact if deploying already-pulled files also fails.
+			deployErr := s.sync.Deploy(ctx, syncRecord, req.Actor, &types.GitOpsSyncResult{SyncedAt: result.SyncedAt}, *deployCommit)
+			return synced, errors.Join(err, deployErr)
+		}
+		return synced, err
+	}
+	var deployErr error
+	if deployCommit != nil {
+		deployErr = s.sync.Deploy(ctx, syncRecord, req.Actor, result, *deployCommit)
+	} else if syncRecord.PendingRedeploy && !pendingBefore {
+		s.sync.ClearPendingRedeploy(ctx, syncRecord)
+	}
+	return &types.GitOpsSyncResult{
+		SyncedAt: result.SyncedAt,
+		Message:  synced.Message + "; " + result.Message,
+		Success:  result.Success && deployErr == nil,
+		Error:    cmp.Or(synced.Error, result.Error),
+	}, deployErr
+}
+
+func (s *GitOpsSyncService) reconcileBidirectional(
+	ctx, syncCtx context.Context, syncRecord *projectInternal.GitOpsSync, req SyncRequest, result *types.GitOpsSyncResult,
+) (*types.GitOpsSyncResult, *string, error) {
+	lock := s.backups.branchLock(syncRecord.RepositoryID, syncRecord.Branch)
+	lock.Lock()
+	defer lock.Unlock()
+
+	willDeployOnPush := syncRecord.BackupSnapshot() != nil || req.Resolve == types.GitOpsBackupConflictUseArcane
+	strategy := req.Resolve
+	var pulledCommit *string
+	var needsDeploy bool
+	for attempt := range backup.BackupPushAttempts {
 		plan, err := s.backup.Plan(syncCtx, backup.PlanRequest{
 			Sync:     syncRecord,
 			Actor:    req.Actor,
 			Result:   result,
-			Strategy: req.Resolve,
+			Strategy: strategy,
 		})
 		if err != nil {
-			return result, err
+			return result, pulledCommit, err
 		}
-		pulled, pullErr = s.sync.Pull(ctx, syncCtx, gitopssync.PullRequest{
+		commit := plan.Checkout.HeadCommit
+		pulled, pullErr := s.sync.Pull(ctx, syncCtx, gitopssync.PullRequest{
 			Sync:        syncRecord,
 			Actor:       req.Actor,
 			Result:      &types.GitOpsSyncResult{SyncedAt: result.SyncedAt},
 			Expected:    plan.Expected,
-			Commit:      plan.Commit,
+			Commit:      commit,
 			Files:       plan.Files,
 			Removed:     plan.Removed,
 			DeferDeploy: true,
 		})
-		switch {
-		case errors.Is(pullErr, common.ErrConflict) && !errors.Is(pullErr, common.ErrProjectLocked):
-			continue
-		case pullErr != nil:
-			return pulled.Result, pullErr
+		if pullErr != nil {
+			s.repoService.DiscardCheckout(syncCtx, plan.Checkout)
+			if attempt+1 < backup.BackupPushAttempts && errors.Is(pullErr, common.ErrConflict) && !errors.Is(pullErr, common.ErrProjectLocked) {
+				continue
+			}
+			return pulled.Result, pulledCommit, pullErr
+		}
+		needsDeploy = needsDeploy || pulled.NeedsDeploy
+		if pulled.Changed && pulled.NeedsDeploy {
+			pulledCommit = new(commit)
 		}
 		if recordErr := s.backup.RecordPull(syncCtx, backup.RecordPullRequest{
 			Sync:   syncRecord,
@@ -1148,11 +1190,12 @@ func (s *GitOpsSyncService) performBidirectional(
 			Result: result,
 			Plan:   plan,
 		}); recordErr != nil {
-			return result, recordErr
+			s.repoService.DiscardCheckout(syncCtx, plan.Checkout)
+			return result, pulledCommit, recordErr
 		}
-		willDeployOnPush := hadBaseline || req.Resolve == types.GitOpsBackupConflictUseArcane
 		pushed, pushErr := s.backup.Perform(syncCtx, syncRecord, req.Actor, result, backup.PerformOptions{
-			Baseline: plan.Baseline,
+			Plan:    plan,
+			Attempt: attempt,
 			BeforePush: func(pushCtx context.Context) error {
 				if !willDeployOnPush {
 					return nil
@@ -1160,28 +1203,21 @@ func (s *GitOpsSyncService) performBidirectional(
 				return s.sync.MarkPendingRedeploy(pushCtx, syncRecord)
 			},
 		})
+		s.repoService.DiscardCheckout(syncCtx, plan.Checkout)
+		if errors.Is(pushErr, git.ErrPushRejected) {
+			// A manual resolution must not overwrite changes that arrived after planning.
+			strategy = ""
+			continue
+		}
 		if pushErr != nil {
-			if pulled.Changed {
-				deployErr := s.sync.Deploy(ctx, syncRecord, req.Actor, pulled.Result, plan.Commit)
-				return pushed.Result, errors.Join(pushErr, deployErr)
-			}
-			return pushed.Result, pushErr
+			return pushed.Result, pulledCommit, pushErr
 		}
-		var deployErr error
-		if pulled.NeedsDeploy || (pushed.Committed && willDeployOnPush) {
-			deployErr = s.sync.Deploy(ctx, syncRecord, req.Actor, pushed.Result, cmp.Or(pushed.Commit, plan.Commit))
-		} else if syncRecord.PendingRedeploy && !pendingBefore {
-			s.sync.ClearPendingRedeploy(ctx, syncRecord)
+		if needsDeploy || (pushed.Committed && willDeployOnPush) {
+			return pulled.Result, new(cmp.Or(pushed.Commit, commit)), nil
 		}
-		errMsg := cmp.Or(pulled.Result.Error, pushed.Result.Error)
-		return &types.GitOpsSyncResult{
-			SyncedAt: pushed.Result.SyncedAt,
-			Message:  pulled.Result.Message + "; " + pushed.Result.Message,
-			Success:  pushed.Result.Success && deployErr == nil,
-			Error:    errMsg,
-		}, deployErr
+		return pulled.Result, nil, nil
 	}
-	return pulled.Result, pullErr
+	return result, pulledCommit, git.ErrPushRejected
 }
 
 func (s *GitOpsSyncService) GetSyncStatus(ctx context.Context, input GetSyncStatusInput) (*types.GitOpsSyncStatus, error) {

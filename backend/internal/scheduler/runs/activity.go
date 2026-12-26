@@ -15,13 +15,15 @@ import (
 
 func (q *Coordinator) SetObserver(observer types.RunObserver) { q.observer = observer }
 
-func (q *Coordinator) associateActivity(run *types.SchedulerRun) {
+func (q *Coordinator) associateActivity(run *types.SchedulerRun) bool {
+	activityID, environmentID := run.ActivityID, run.ActivityEnvironmentID
 	if q.observer != nil && run.ActivityID == "" {
 		run.ActivityID = q.observer.ActivityID(*run)
 	}
 	if run.ActivityID != "" {
 		run.ActivityEnvironmentID = run.EnvironmentID
 	}
+	return run.ActivityID != activityID || run.ActivityEnvironmentID != environmentID
 }
 
 func (q *Coordinator) observeRun(ctx context.Context, run types.SchedulerRun) bool {
@@ -73,6 +75,9 @@ func (q *Coordinator) retryActivitySync(ctx context.Context, states []coordinato
 
 func (q *Coordinator) compactActivity(ctx context.Context, id string, pending map[string]time.Time) (map[string]time.Time, error) {
 	acknowledged := map[string]time.Time{}
+	if len(pending) == 0 {
+		return acknowledged, nil
+	}
 	if err := q.service.GetState(ctx, activityAckType, id, &acknowledged); err != nil && !errors.Is(err, actor.ErrStateNotFound) {
 		return nil, err
 	}

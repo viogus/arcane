@@ -3,18 +3,19 @@ package container
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyNetwork "github.com/moby/moby/api/types/network"
-	"github.com/samber/mo"
 
 	kit "kit.getarcane.app"
-	dockertypes "kit.getarcane.app/docker/types"
+	"kit.getarcane.app/docker"
 
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/common"
@@ -22,6 +23,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/middleware"
+	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
@@ -32,6 +34,7 @@ import (
 
 type (
 	ContainerHandler struct {
+		volumeService    *volumeInternal.VolumeService
 		containerService *ContainerService
 		dockerService    *dockerInternal.DockerClientService
 		activityService  *activityInternal.ActivityService
@@ -300,10 +303,10 @@ func (h *ContainerHandler) CreateContainer(ctx context.Context, input *CreateCon
 				Name:              mobyContainer.RestartPolicyMode(kit.Ternary(hostConfig.RestartPolicy != nil, kit.FromPtr(hostConfig.RestartPolicy).Name, input.Body.RestartPolicy)),
 				MaximumRetryCount: kit.FromPtr(hostConfig.RestartPolicy).MaximumRetryCount,
 			},
-			AutoRemove:      mo.PointerToOption(hostConfig.AutoRemove).OrElse(input.Body.AutoRemove),
+			AutoRemove:      kit.PointerToOption(hostConfig.AutoRemove).OrElse(input.Body.AutoRemove),
 			CapAdd:          kit.Ternary(len(hostConfig.CapAdd) > 0, hostConfig.CapAdd, nil),
 			CapDrop:         kit.Ternary(len(hostConfig.CapDrop) > 0, hostConfig.CapDrop, nil),
-			Privileged:      mo.PointerToOption(hostConfig.Privileged).OrElse(input.Body.Privileged),
+			Privileged:      kit.PointerToOption(hostConfig.Privileged).OrElse(input.Body.Privileged),
 			PublishAllPorts: kit.FromPtr(hostConfig.PublishAllPorts),
 			ReadonlyRootfs:  kit.FromPtr(hostConfig.ReadonlyRootfs),
 			Memory:          kit.Ternary(input.Body.Memory > 0, input.Body.Memory, max(hostConfig.Memory, 0)),
@@ -323,7 +326,7 @@ func (h *ContainerHandler) CreateContainer(ctx context.Context, input *CreateCon
 		input.Body.Credentials,
 	)
 	if err != nil {
-		return nil, handlerutil.APIError(err)
+		return nil, handlerutil.APIError(common.ClassifyDockerError(err))
 	}
 
 	return &handlerutil.Out[types.ContainerCreated]{
@@ -359,13 +362,11 @@ func (h *ContainerHandler) GetContainer(ctx context.Context, input *GetContainer
 }
 
 func (h *ContainerHandler) GetSwarmTaskHostnames(ctx context.Context, input *GetSwarmTaskHostnamesInput) (*handlerutil.Out[map[string]string], error) {
-	for _, containerID := range input.Body.ContainerIDs {
-		if err := h.containerService.CheckContainerAccess(ctx, input.EnvironmentID, authz.PermContainersRead, containerID); err != nil {
-			return nil, err
-		}
-	}
-	hostnames, err := h.containerService.GetSwarmTaskHostnames(ctx, input.Body.ContainerIDs)
+	hostnames, err := h.containerService.GetSwarmTaskHostnames(ctx, input.EnvironmentID, input.Body.ContainerIDs)
 	if err != nil {
+		if statusErr, ok := errors.AsType[huma.StatusError](err); ok {
+			return nil, statusErr
+		}
 		return nil, huma.Error500InternalServerError("Failed to retrieve Swarm task hostnames", err)
 	}
 	return &handlerutil.Out[map[string]string]{
@@ -407,17 +408,24 @@ func (h *ContainerHandler) DownloadContainerLogs(ctx context.Context, input *Get
 }
 
 func (h *ContainerHandler) GenerateCompose(ctx context.Context, input *GenerateComposeInput) (*handlerutil.Out[types.ContainerGenerateComposeResponse], error) {
+	containerIDs := make([]string, 0, len(input.Body.ContainerIDs))
 	for _, containerID := range input.Body.ContainerIDs {
 		if err := h.containerService.CheckContainerAccess(ctx, input.EnvironmentID, authz.PermContainersRead, containerID); err != nil {
 			return nil, err
 		}
+		inspected, err := h.containerService.GetContainerByReference(ctx, containerID)
+		if err != nil {
+			apiErr := common.ToAPIError(common.ClassifyDockerError(err))
+			return nil, huma.NewError(apiErr.HTTPStatus(), "Failed to generate compose file: "+apiErr.Message)
+		}
+		containerIDs = append(containerIDs, inspected.ID)
 	}
 	dockerHost, err := h.dockerService.ResolveHostForContext(ctx)
 	if err != nil {
 		apiErr := common.ToAPIError(err)
 		return nil, huma.NewError(apiErr.HTTPStatus(), apiErr.Message)
 	}
-	composeContent, err := projects.ComposeGenerate(ctx, dockerHost, "", input.Body.ContainerIDs)
+	composeContent, err := projects.ComposeGenerate(ctx, dockerHost, "", containerIDs)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to generate compose file: " + err.Error())
 	}
@@ -561,7 +569,7 @@ func (h *ContainerHandler) CommitContainer(ctx context.Context, input *CommitCon
 	}
 	if repository := strings.TrimSpace(input.Body.Repository); repository != "" {
 		reference := strings.TrimSuffix(repository+":"+strings.TrimSpace(input.Body.Tag), ":")
-		if exists, existsErr := h.containerService.imageService.ImageExistsLocally(ctx, reference); existsErr != nil || exists {
+		if exists, _, existsErr := h.containerService.imageService.InspectLocalImage(ctx, reference); existsErr != nil || exists {
 			if accessErr := h.containerService.imageService.CheckImageAccess(ctx, input.EnvironmentID, authz.PermImagesCommit, reference); accessErr != nil {
 				return nil, accessErr
 			}
@@ -620,7 +628,7 @@ func (h *ContainerHandler) RedeployContainer(ctx context.Context, input *GetCont
 		Output:      io.Discard,
 		DefaultStep: "Redeploying container",
 	})
-	redeployCtx := context.WithValue(runtimeCtx, dockertypes.ProgressWriterKey{}, activityWriter)
+	redeployCtx := context.WithValue(runtimeCtx, docker.ProgressWriterKey{}, activityWriter)
 	newContainerID, err := h.containerService.RedeployContainer(redeployCtx, input.ContainerID, *user)
 	if err != nil {
 		activity.FlushWriter(activityWriter)
@@ -635,7 +643,7 @@ func (h *ContainerHandler) RedeployContainer(ctx context.Context, input *GetCont
 }
 
 func (h *ContainerHandler) recreatedContainerOutput(ctx context.Context, containerID, activityID string) *handlerutil.Out[types.ContainerDetails] {
-	trimmedActivityID := mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer()
+	trimmedActivityID := kit.NonZeroPtr(strings.TrimSpace(activityID))
 	details, inspectErr := h.containerService.GetContainerDetails(ctx, containerID)
 	if inspectErr != nil {
 		// Container was recreated successfully, but we couldn't fetch full details.
@@ -673,6 +681,7 @@ func (h *ContainerHandler) recreatedContainerOutput(ctx context.Context, contain
 				RedeployDisabled:  details.RedeployDisabled,
 				AutoUpdateEnabled: details.AutoUpdateEnabled,
 				AutoUpdateInclude: details.AutoUpdateInclude,
+				SecretEnvKeys:     details.SecretEnvKeys,
 				UpdateInfo:        details.UpdateInfo,
 				Hardened:          details.Hardened,
 				ActivityID:        trimmedActivityID,
@@ -733,7 +742,7 @@ func (h *ContainerHandler) EditContainer(ctx context.Context, input *EditContain
 		Output:      io.Discard,
 		DefaultStep: "Editing container",
 	})
-	editCtx := context.WithValue(runtimeCtx, dockertypes.ProgressWriterKey{}, activityWriter)
+	editCtx := context.WithValue(runtimeCtx, docker.ProgressWriterKey{}, activityWriter)
 	newContainerID, err := h.containerService.EditContainer(editCtx, input.ContainerID, input.Body, *user)
 	if err != nil {
 		activity.FlushWriter(activityWriter)
@@ -775,6 +784,7 @@ func (h *ContainerHandler) DeleteContainer(ctx context.Context, input *DeleteCon
 		},
 	})
 	if deleteContainerErr := h.containerService.DeleteContainer(runtimeCtx, input.ContainerID, DeleteContainerOptions{
+		DeleteVolume:  h.volumeService.DeleteVolume,
 		Force:         input.Force,
 		RemoveVolumes: input.RemoveVolumes,
 	}, *user); deleteContainerErr != nil {

@@ -48,7 +48,10 @@
 			toast.error(m.images_patch_failed(), { description: extractApiErrorMessage(record.error) });
 			return;
 		}
-		toast.info(m.images_patch_started({ patchedRef: record.data.patchedRef }), activityToastOptions(record.data.activityId));
+		toast.info(
+			m.images_patch_started({ patchedRef: record.data.patchedRef }),
+			activityToastOptions(record.data.activityId)
+		);
 		await queryClient.invalidateQueries({ queryKey: queryKeys.images.patchTargetsPrefix(environmentStore.shownKey) });
 	}
 
@@ -128,7 +131,7 @@
 {/snippet}
 
 {#snippet LastPatchCell({ item }: { item: PatchTargetRow })}
-	{@const state = lastPatchState(item)}
+	{const state = $derived(lastPatchState(item))}
 	{#if state}
 		<div class="flex items-center" title={lastPatchTooltip(item)}>
 			<Badge variant={state.variant} size="sm" minWidth="20">{state.label}</Badge>

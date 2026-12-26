@@ -96,7 +96,11 @@ export function quadletCompletions(context: CompletionContext, ctx: QuadletConte
 		return {
 			from,
 			options: [sectionName(ctx.type), ...generic].map((name) =>
-				snippetCompletion(`[${name}]\n\${}`, { label: `[${name}]`, type: 'class', info: m.section_snippet({ section: name }) })
+				snippetCompletion(`[${name}]\n\${}`, {
+					label: `[${name}]`,
+					type: 'class',
+					info: m.section_snippet({ section: name })
+				})
 			)
 		};
 	}
@@ -228,7 +232,12 @@ export function analyzeQuadlet(source: string, type: string) {
 		}
 		if (!value || continuation || /[%$"']/.test(value)) continue;
 		if (flags.has(key) && !/^(?:true|false|yes|no|1|0|on|off)$/i.test(value))
-			diagnostics.push({ from: to - value.length, to, severity: 'error', message: m.expected_values({ values: 'true, false' }) });
+			diagnostics.push({
+				from: to - value.length,
+				to,
+				severity: 'error',
+				message: m.expected_values({ values: 'true, false' })
+			});
 		if (key === 'Restart' && !choices['Restart']?.includes(value))
 			diagnostics.push({
 				from: to - value.length,
@@ -236,23 +245,27 @@ export function analyzeQuadlet(source: string, type: string) {
 				severity: 'error',
 				message: m.expected_values({ values: choices['Restart']?.join(', ') ?? '' })
 			});
-		if (key === 'PublishPort' && !/^(?:(?:\[[^\]]+\]|[\d.]+):)?(?:[\d-]*:)?\d+(?:-\d+)?(?:\/(?:tcp|udp|sctp))?$/.test(value))
+		if (
+			key === 'PublishPort' &&
+			!/^(?:(?:\[[^\]]+\]|[\d.]+):)?(?:[\d-]*:)?\d+(?:-\d+)?(?:\/(?:tcp|udp|sctp))?$/.test(value)
+		)
 			diagnostics.push({ from, to, severity: 'warning', message: m.port_format() });
 	}
+	// Warnings, not errors: systemd drop-ins can supply these, so they must not block saving.
 	if (main < 0)
 		diagnostics.push({
 			from: 0,
 			to: Math.min(source.length, 1),
-			severity: 'error',
+			severity: 'warning',
 			message: m.required_section({ type, section: expected })
 		});
 	else {
 		const key = required[expected];
 		const location = { from: main, to: main + expected.length + 2 };
 		if (key && !settings.has(key))
-			diagnostics.push({ ...location, severity: 'error', message: m.required_directive({ key, section: expected }) });
+			diagnostics.push({ ...location, severity: 'warning', message: m.required_directive({ key, section: expected }) });
 		if (expected === 'Container' && settings.has('Image') === settings.has('Rootfs'))
-			diagnostics.push({ ...location, severity: 'error', message: m.image_or_rootfs() });
+			diagnostics.push({ ...location, severity: 'warning', message: m.image_or_rootfs() });
 	}
 	return {
 		settings,

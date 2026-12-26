@@ -1,18 +1,19 @@
 <script lang="ts">
-	import { browser } from '$app/env';
 	import { goto, afterNavigate } from '$app/navigation';
-	import { untrack } from 'svelte';
+	import { onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import ActivityCenter from '#lib/components/activity/activity-center.svelte';
 	import BackdropImage from '#lib/components/backdrop/backdrop-image.svelte';
 	import MobileNav from '#lib/components/mobile-nav/mobile-nav.svelte';
 	import OperationWatchDialog from '#lib/components/operation-watch-dialog.svelte';
+	import PluginFrame from '#lib/components/plugins/plugin-frame.svelte';
 	import AppSidebar from '#lib/components/sidebar/sidebar.svelte';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
-	import { navigationItems, filterByPermissions, type NavigationItem } from '#lib/config/navigation-config.js';
+	import { getNavigationItems, filterByPermissions, type NavigationItem } from '#lib/config/navigation-config.js';
 	import { IsMobile } from '#lib/hooks/is-mobile.svelte.js';
 	import { IsTablet } from '#lib/hooks/is-tablet.svelte.js';
+	import { usePluginHooks } from '#lib/hooks/use-plugins.svelte.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import BaseAPIService from '#lib/services/api-service.js';
 	import { environmentStatusStore } from '#lib/stores/environment-status.store.svelte.js';
@@ -30,6 +31,7 @@
 
 	const versionInformation = $derived(versionStore.current ?? data.versionInformation);
 	const user = $derived(data.user);
+	const plugins = usePluginHooks();
 	const permissionsManifest = $derived(data.permissionsManifest);
 	const swarmEnabled = $derived(data.swarmEnabled);
 	const podmanStatuses = $derived(data.podmanStatuses);
@@ -51,10 +53,16 @@
 			hiddenNavigationSettings = value ? undefined : navigationSettings;
 		}
 	});
-	const overviewItems = $derived(filterByPermissions(navigationItems.overviewItems, user ?? null, permissionsManifest));
-	const deployItems = $derived(filterByPermissions(navigationItems.deployItems, user ?? null, permissionsManifest));
-	const resourceItems = $derived(filterByPermissions(navigationItems.resourceItems, user ?? null, permissionsManifest));
-	const adminItems = $derived(filterByPermissions(navigationItems.adminItems, user ?? null, permissionsManifest));
+	const overviewItems = $derived(
+		filterByPermissions(getNavigationItems().overviewItems, user ?? null, permissionsManifest)
+	);
+	const deployItems = $derived(
+		filterByPermissions(getNavigationItems().deployItems, user ?? null, permissionsManifest)
+	);
+	const resourceItems = $derived(
+		filterByPermissions(getNavigationItems().resourceItems, user ?? null, permissionsManifest)
+	);
+	const adminItems = $derived(filterByPermissions(getNavigationItems().adminItems, user ?? null, permissionsManifest));
 	const shortcutItems = $derived.by(() => {
 		const items: NavigationItem[] = [...overviewItems, ...deployItems, ...resourceItems, ...adminItems];
 		return flattenNavigationItems(items).filter((item) => item.shortcut?.length);
@@ -72,9 +80,8 @@
 		};
 	});
 
-	$effect(() => {
-		if (!versionStore.buildChanged) return;
-		untrack(() => {
+	onMount(() =>
+		versionStore.watchBuild(() => {
 			if (upgradeJobStore.reloadsOnBuildChange) {
 				void BaseAPIService.reloadForNewBuild();
 				return;
@@ -88,20 +95,18 @@
 					onClick: () => void BaseAPIService.reloadForNewBuild()
 				}
 			});
-		});
+		})
+	);
+
+	afterNavigate((event) => {
+		if (!event.from) {
+			return;
+		}
+
+		if (isMobile.current || isTablet.current) {
+			window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+		}
 	});
-
-	if (browser) {
-		afterNavigate((event) => {
-			if (!event.from) {
-				return;
-			}
-
-			if (isMobile.current || isTablet.current) {
-				window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-			}
-		});
-	}
 
 	function handleNavigationShortcut(event: KeyboardEvent) {
 		if (event.defaultPrevented) return;
@@ -109,10 +114,13 @@
 		if (isMobile.current || isTablet.current) return;
 		if (isEditableTarget(event.target)) return;
 
-		const match = shortcutItems.find((item: NavigationItem) => item.shortcut && matchesShortcutEvent(item.shortcut, event));
+		const match = shortcutItems.find(
+			(item: NavigationItem) => item.shortcut && matchesShortcutEvent(item.shortcut, event)
+		);
 		if (!match) return;
 
 		event.preventDefault();
+		// oxvelte-disable-next-line svelte/no-navigation-without-resolve -- Navigation items contain resolved URLs.
 		goto(match.url);
 	}
 
@@ -161,6 +169,9 @@
 	{/if}
 </Sidebar.Provider>
 
+{#each plugins.at('app') as { plugin, environments } (plugin.id)}
+	<PluginFrame {environments} {plugin} target="app" />
+{/each}
 {#if canReadActivities}
 	<ActivityCenter />
 {/if}

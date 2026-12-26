@@ -8,12 +8,14 @@
 		DiagnosticSummary,
 		EditorContext
 	} from '#lib/components/code-editor/analysis/types.js';
+	import LazyCodeEditor from '#lib/components/code-editor/lazy-editor.svelte';
 	import { getEditorStatusHost, hasEditorStatusHost } from '#lib/components/code-editor/status-context.js';
+	import ComposeFileEditorPanel from '#lib/components/compose-file-editor-panel.svelte';
 	import MarkdownContent from '#lib/components/markdown-content.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
+	import RetryBoundary from '#lib/components/retry-boundary.svelte';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { IsMobile } from '#lib/hooks/is-mobile.svelte.js';
-	import { AlertIcon, CodeIcon, EyeOnIcon, FileTextIcon, SearchIcon, ArrowsUpDownIcon } from '#lib/icons/index.js';
+	import { CodeIcon, EyeOnIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -77,7 +79,7 @@
 	const effectiveAutoHeight = $derived(autoHeight || isMobile.current);
 	const editUrl = $derived(readOnly && !(enableDiff && diffOpen) && gitEditUrl ? gitEditUrl : null);
 
-	let markdownChoice = $state<{ file: string; view: string } | null>(null);
+	let markdownChoice = $state.raw<{ file: string; view: string } | null>(null);
 	const isMarkdown = $derived(language === 'markdown');
 	const openedEmpty = $derived.by(() => {
 		void title;
@@ -140,7 +142,9 @@
 			action="base"
 			tone={showMarkdownPreview ? 'outline-primary' : 'ghost'}
 			size="icon"
-			class={variant === 'plain' ? 'size-6 pointer-coarse:min-h-touch-target pointer-coarse:min-w-touch-target' : undefined}
+			class={
+				variant === 'plain' ? 'size-6 pointer-coarse:min-h-touch-target pointer-coarse:min-w-touch-target' : undefined
+			}
 			showLabel={false}
 			icon={EyeOnIcon}
 			customLabel={m.preview()}
@@ -151,8 +155,8 @@
 {/snippet}
 
 {#snippet markdownPreview()}
-	<div class="{effectiveAutoHeight ? '' : 'relative flex-1'} min-h-0 w-full min-w-0">
-		<div class="{effectiveAutoHeight ? '' : 'absolute inset-0 overflow-y-auto'} px-4 py-3">
+	<div class={['min-h-0 w-full min-w-0', !effectiveAutoHeight && 'relative flex-1']}>
+		<div class={['px-4 py-3', !effectiveAutoHeight && 'absolute inset-0 overflow-y-auto']}>
 			{#if editUrl}
 				<a
 					href={editUrl}
@@ -193,42 +197,27 @@
 		onkeydown={handleEditorKeydown}
 	>
 		<div class={effectiveAutoHeight ? '' : 'absolute inset-0'}>
-			<svelte:boundary>
-				{#await import('#lib/components/code-editor/editor.svelte')}
-					<p class="p-4 text-sm text-muted-foreground">{m.common_loading()}</p>
-				{:then { default: CodeEditor }}
-					<CodeEditor
-						bind:value
-						{language}
-						{validationMode}
-						fontSize="13px"
-						autoHeight={effectiveAutoHeight}
-						{readOnly}
-						bind:hasErrors
-						bind:validationReady
-						bind:diagnosticSummary
-						{fileId}
-						{originalValue}
-						{enableDiff}
-						{editorContext}
-						bind:outlineOpen
-						bind:diffOpen
-						bind:commandPaletteOpen={() => commandPaletteOpen, setCommandPaletteOpen}
-					/>
-				{:catch}
-					<p class="p-4 text-sm text-destructive">{m.code_editor_load_failed()}</p>
-				{/await}
-
-				{#snippet failed(_renderError: unknown, reset: () => void)}
-					<div class="p-4">
-						<Alert.Root variant="destructive" icon={AlertIcon} heading={m.error_generic()}>
-							<div class="mt-3">
-								<ArcaneButton action="refresh" customLabel={m.common_retry()} onclick={reset} />
-							</div>
-						</Alert.Root>
-					</div>
-				{/snippet}
-			</svelte:boundary>
+			<RetryBoundary fallbackClass="p-4">
+				<LazyCodeEditor
+					aria-label={title}
+					bind:value
+					{language}
+					{validationMode}
+					fontSize="13px"
+					autoHeight={effectiveAutoHeight}
+					{readOnly}
+					bind:hasErrors
+					bind:validationReady
+					bind:diagnosticSummary
+					{fileId}
+					{originalValue}
+					{enableDiff}
+					{editorContext}
+					bind:outlineOpen
+					bind:diffOpen
+					bind:commandPaletteOpen={() => commandPaletteOpen, setCommandPaletteOpen}
+				/>
+			</RetryBoundary>
 		</div>
 	</div>
 	{#if error && !showMarkdownPreview}
@@ -237,7 +226,10 @@
 {/snippet}
 
 {#if variant === 'plain'}
-	<div class="relative z-(--arcane-z-content) flex min-h-0 {effectiveAutoHeight ? '' : 'flex-1'} flex-col" data-open={open}>
+	<div
+		class={['relative z-(--arcane-z-content) flex min-h-0 flex-col', !effectiveAutoHeight && 'flex-1']}
+		data-open={open}
+	>
 		{#if isMarkdown && !statusHost}
 			<div class="flex shrink-0 justify-end px-2 pb-1">
 				{@render markdownViewToggle()}
@@ -246,7 +238,7 @@
 		{@render panelBody()}
 	</div>
 {:else}
-	<Card.Root class="flex {effectiveAutoHeight ? '' : 'flex-1'} min-h-0 flex-col overflow-hidden" data-open={open}>
+	<Card.Root class={['flex min-h-0 flex-col overflow-hidden', !effectiveAutoHeight && 'flex-1']} data-open={open}>
 		<Card.Header icon={CodeIcon} class="flex-shrink-0">
 			<Card.Title>
 				<h2>{title}</h2>
@@ -255,39 +247,22 @@
 				<div class="flex items-center gap-1 pt-1">
 					{@render markdownViewToggle()}
 					{@render toolbarActions?.()}
-					<ArcaneButton
-						action="base"
-						tone={outlineOpen ? 'outline-primary' : 'ghost'}
-						size="icon"
-						showLabel={false}
-						icon={FileTextIcon}
-						customLabel={m.compose_editor_toggle_outline()}
-						onclick={() => (outlineOpen = !outlineOpen)}
-					/>
-					{#if enableDiff && originalValue !== undefined}
-						<ArcaneButton
-							action="base"
-							tone={diffOpen ? 'outline-primary' : 'ghost'}
-							size="icon"
-							showLabel={false}
-							icon={ArrowsUpDownIcon}
-							customLabel={m.compose_editor_toggle_diff()}
-							onclick={() => (diffOpen = !diffOpen)}
-						/>
-					{/if}
-					<ArcaneButton
-						action="base"
-						tone="ghost"
-						size="icon"
-						showLabel={false}
-						icon={SearchIcon}
-						customLabel={m.compose_editor_command_palette()}
-						onclick={() => setCommandPaletteOpen(true)}
+					<ComposeFileEditorPanel
+						bind:outlineOpen
+						showDiff={enableDiff && originalValue !== undefined}
+						bind:diffOpen
+						bind:commandPaletteOpen={() => commandPaletteOpen, setCommandPaletteOpen}
+						buttonClass=""
 					/>
 				</div>
 			</Card.Action>
 		</Card.Header>
-		<div class="relative z-(--arcane-z-content) flex min-h-0 {effectiveAutoHeight ? '' : 'flex-1'} flex-col overflow-visible">
+		<div
+			class={[
+				'relative z-(--arcane-z-content) flex min-h-0 flex-col overflow-visible',
+				!effectiveAutoHeight && 'flex-1'
+			]}
+		>
 			{@render panelBody()}
 		</div>
 	</Card.Root>

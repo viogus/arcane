@@ -1,20 +1,18 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import EnvironmentCell from '#lib/components/arcane-table/cells/environment-cell.svelte';
 	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
+	import EnvironmentAlerts from '#lib/components/environment-alerts.svelte';
 	import SegmentToggle from '#lib/components/segment-toggle.svelte';
 	import * as StatStrip from '#lib/components/stat-strip/index.js';
 	import { EmptyState } from '#lib/components/states/index.js';
 	import TrendChart from '#lib/components/trend-chart.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import RiskGauge from '#lib/components/vulnerability/risk-gauge.svelte';
 	import ShareBar from '#lib/components/vulnerability/share-bar.svelte';
-	import { AlertIcon, ArrowDownIcon, ArrowUpIcon, InfoIcon, SearchIcon } from '#lib/icons/index.js';
+	import { ArrowDownIcon, ArrowUpIcon, InfoIcon, SearchIcon, ShieldCheckIcon, StatsIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import type { RiskDrivers, RiskImage } from '#lib/types/vulnerability.js';
 	import { formatRelativeTime } from '#lib/utils/formatting.js';
 	import {
@@ -45,7 +43,12 @@
 	const exposureSegments = $derived<ShareBarSegment[]>([
 		{ key: 'running', label: m.security_exposure_running(), count: overview.exposure.running, barClass: 'bg-primary' },
 		{ key: 'stopped', label: m.security_image_stopped(), count: overview.exposure.stopped, barClass: 'bg-primary/50' },
-		{ key: 'unused', label: m.security_image_unused(), count: overview.exposure.unused, barClass: 'bg-muted-foreground/40' },
+		{
+			key: 'unused',
+			label: m.security_image_unused(),
+			count: overview.exposure.unused,
+			barClass: 'bg-muted-foreground/40'
+		},
 		{ key: 'unknown', label: m.common_unknown(), count: overview.exposure.unknown, barClass: 'bg-muted-foreground/20' }
 	]);
 
@@ -152,34 +155,14 @@
 	</ArcaneTooltip.Root>
 {/snippet}
 
-{#if overview.failedEnvironments.length > 0}
-	<Alert.Root variant="warning-subtle" size="sm" icon={AlertIcon}>
-		<div class="flex flex-wrap items-center justify-between gap-2">
-			<Alert.Description>
-				{m.all_environments_unavailable({
-					environments: overview.failedEnvironments
-						.map(({ environment, message }) => `${environment.name} (${message})`)
-						.join(', ')
-				})}
-			</Alert.Description>
-			<ArcaneButton action="refresh" customLabel={m.common_retry()} onClickPromise={onRetry} />
-		</div>
-	</Alert.Root>
-{/if}
-
-{#if overview.excludedEnvironments.length > 0}
-	<Alert.Root variant="warning-subtle" size="sm" icon={AlertIcon} class="mt-3">
-		<Alert.Description>
-			{m.all_environments_excluded({
-				count: overview.excludedEnvironments.length,
-				limit: settingsStore.current?.allEnvironmentsLimit ?? 0
-			})}
-		</Alert.Description>
-	</Alert.Root>
-{/if}
+<EnvironmentAlerts {overview} {onRetry} />
 
 {#if overview.drivers.imagesScanned === 0}
-	<EmptyState icon={SearchIcon} title={m.security_not_scanned_title()} description={m.security_not_scanned_description()} />
+	<EmptyState
+		icon={SearchIcon}
+		title={m.security_not_scanned_title()}
+		description={m.security_not_scanned_description()}
+	/>
 {:else}
 	<div class="space-y-12 py-6">
 		<section class="grid items-center gap-10 lg:grid-cols-4 lg:gap-12">
@@ -195,7 +178,7 @@
 					stroke={22}
 				/>
 				{#if overview.scoreDriver}
-					{@const driver = overview.scoreDriver}
+					{const driver = $derived(overview.scoreDriver)}
 					<button
 						type="button"
 						class="flex max-w-sm flex-col items-center gap-1.5 rounded-md px-2 py-1 text-center text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
@@ -243,7 +226,7 @@
 						label={(from, to) => m.security_risk_trend_summary({ from, to, days: Number(trendDays) })}
 					/>
 				{:else}
-					<p class="py-6 text-center text-sm text-muted-foreground">{m.security_risk_trend_empty()}</p>
+					<EmptyState icon={StatsIcon} title={m.security_risk_trend_empty()} />
 				{/if}
 				<div class="grid gap-8 sm:grid-cols-2">
 					<div class="min-w-0">
@@ -302,7 +285,7 @@
 					/>
 				</div>
 				{#if topFindings.length === 0}
-					<p class="py-6 text-sm text-muted-foreground">{m.vuln_no_vulnerabilities()}</p>
+					<EmptyState icon={ShieldCheckIcon} title={m.vuln_no_vulnerabilities()} />
 				{:else}
 					<ol class="divide-y divide-border/40">
 						{#each topFindings as finding, index (`${finding.environmentId}:${finding.vulnerabilityId}`)}
@@ -327,14 +310,17 @@
 												<Badge variant="red" size="xs">{m.vuln_ransomware_badge()}</Badge>
 											{/if}
 											{#if finding.epss !== undefined && finding.epss >= 0.01}
-												<Badge variant="gray" size="xs">{m.vuln_epss_value({ value: Math.round(finding.epss * 100) })}</Badge>
+												<Badge variant="gray" size="xs">
+													{m.vuln_epss_value({ value: Math.round(finding.epss * 100) })}
+												</Badge>
 											{/if}
 										</span>
 										<EnvironmentCell value={finding.environmentId} />
 										<span class="block truncate font-mono text-xs text-muted-foreground">
 											{finding.pkgName} → {finding.fixedVersion || m.vuln_no_fix()}
 											<span class="font-sans">
-												· {finding.imagesAffected === 1
+												·
+												{finding.imagesAffected === 1
 													? m.security_images_affected_one()
 													: m.security_images_affected({ count: finding.imagesAffected })}
 											</span>
@@ -343,12 +329,14 @@
 									<span class="text-right">
 										{#if findingRank === 'risk'}
 											<span class="block text-sm font-semibold tabular-nums">{Math.round(finding.risk * 10)}</span>
-											<span class="block text-3xs text-muted-foreground">{m.vuln_cvss()} {finding.cvss.toFixed(1)}</span>
+											<span class="block text-3xs text-muted-foreground">
+												{m.vuln_cvss()} {finding.cvss.toFixed(1)}
+											</span>
 										{:else}
 											<span class="block text-sm font-semibold tabular-nums">{finding.imagesAffected}</span>
-											<span class="block text-3xs text-muted-foreground"
-												>{m.security_risk_value({ value: Math.round(finding.risk * 10) })}</span
-											>
+											<span class="block text-3xs text-muted-foreground">
+												{m.security_risk_value({ value: Math.round(finding.risk * 10) })}
+											</span>
 										{/if}
 									</span>
 								</button>
@@ -362,29 +350,34 @@
 				<h3 class="mb-3 text-sm font-medium">{m.security_riskiest_images()}</h3>
 				<ul class="divide-y divide-border/40">
 					{#each overview.riskiestImages as image (`${image.environmentId}:${image.imageId}`)}
-						{@const band = getRiskBandDisplay(image.riskBand, image.scoreStatus)}
+						{const band = $derived(getRiskBandDisplay(image.riskBand, image.scoreStatus))}
 						<li>
 							<a
-								href={resolve(`/(app)/images/[imageId]?tab=vulnerabilities&env=${encodeURIComponent(image.environmentId)}`, {
-									imageId: image.imageId
-								})}
+								href={resolve(
+									`/(app)/images/[imageId]?tab=vulnerabilities&env=${encodeURIComponent(image.environmentId)}`,
+									{
+										imageId: image.imageId
+									}
+								)}
 								class="-mx-2 grid grid-cols-content-action items-center gap-4 rounded-md px-2 py-3 transition-colors hover:bg-muted/40"
 							>
 								<span class="min-w-0 space-y-1">
 									<span class="block truncate text-sm font-medium">{image.imageName}</span>
 									<EnvironmentCell value={image.environmentId} />
 									<span class="block truncate text-xs text-muted-foreground tabular-nums">
-										{imageUsageLabel(image)} · {m.security_findings_count({
+										{imageUsageLabel(image)} ·
+										{m.security_findings_count({
 											count: image.findings
 										})}{#if image.knownExploited > 0}
-											· {m.vuln_known_exploited_count({ count: image.knownExploited })}{/if}
+											· {m.vuln_known_exploited_count({ count: image.knownExploited })}
+										{/if}
 									</span>
 								</span>
 								<span class="flex items-center gap-3">
 									<span class="h-1.5 w-20 overflow-hidden rounded-full bg-muted" title={band.label}>
 										<span
 											class="block h-full w-(--risk-width) rounded-full {band.barClass}"
-											style="--risk-width: {image.riskScore}%"
+											style:--risk-width="{image.riskScore}%"
 										></span>
 									</span>
 									<span class="w-8 text-right text-sm font-semibold tabular-nums">

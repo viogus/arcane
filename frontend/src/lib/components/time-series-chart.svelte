@@ -140,7 +140,7 @@
 	}
 </script>
 
-<div class="relative h-(--chart-height) w-full" bind:clientWidth={width} style="--chart-height: {height}px;">
+<div class="relative h-(--chart-height) w-full" bind:clientWidth={width} style:--chart-height="{height}px">
 	{#if width > 0}
 		<svg {width} {height} role="img" aria-label={label} class="overflow-visible">
 			{#each yTicks as tick (tick)}
@@ -154,12 +154,23 @@
 					stroke-dasharray={tick === 0 ? undefined : '3 3'}
 					class={tick === 0 ? 'text-border' : 'text-border/60'}
 				/>
-				<text x={PAD_LEFT - 6} y={yFor(tick)} dy="0.32em" text-anchor="end" class="fill-muted-foreground text-3xs tabular-nums">
+				<text
+					x={PAD_LEFT - 6}
+					y={yFor(tick)}
+					dy="0.32em"
+					text-anchor="end"
+					class="fill-muted-foreground text-3xs tabular-nums"
+				>
 					{formatValue(tick)}
 				</text>
 			{/each}
 			{#each xTicks as tick, i (tick)}
-				<text x={xFor(tick)} y={height - 4} text-anchor={xTickAnchor(i)} class="fill-muted-foreground text-3xs tabular-nums">
+				<text
+					x={xFor(tick)}
+					y={height - 4}
+					text-anchor={xTickAnchor(i)}
+					class="fill-muted-foreground text-3xs tabular-nums"
+				>
 					{formatAxisTime(tick)}
 				</text>
 			{/each}
@@ -198,7 +209,7 @@
 					class="text-muted-foreground/50"
 				/>
 				{#each series as s (s.key)}
-					{@const value = s.values[hoverIndex]}
+					{const value = $derived(s.values[hoverIndex])}
 					{#if value !== null && value !== undefined}
 						<circle
 							cx={xFor(hoveredTime)}
@@ -228,17 +239,17 @@
 			<div
 				class="pointer-events-none absolute top-0 left-(--tooltip-x) z-10 -translate-x-1/2 -translate-y-full rounded-md border border-border/60 bg-popover px-2 py-1 text-xs whitespace-nowrap shadow-sm"
 				bind:offsetWidth={tooltipWidth}
-				style="--tooltip-x: {Math.min(Math.max(xFor(hoveredTime), tooltipWidth / 2), width - tooltipWidth / 2)}px;"
+				style:--tooltip-x="{Math.min(Math.max(xFor(hoveredTime), tooltipWidth / 2), width - tooltipWidth / 2)}px"
 			>
 				<div class="text-muted-foreground">{formatTooltipTime(hoveredTime)}</div>
 				{#each series as s (s.key)}
-					{@const value = s.values[hoverIndex]}
+					{const value = $derived(s.values[hoverIndex])}
 					<div class="flex items-center gap-1.5">
 						<span class="size-2 rounded-full bg-current {s.colorClass}"></span>
 						{#if series.length > 1}<span class="text-muted-foreground">{s.label}</span>{/if}
-						<span class="ml-auto font-semibold tabular-nums"
-							>{value === null || value === undefined ? '—' : formatValue(value)}</span
-						>
+						<span class="ml-auto font-semibold tabular-nums">
+							{value === null || value === undefined ? '—' : formatValue(value)}
+						</span>
 					</div>
 				{/each}
 			</div>
@@ -248,7 +259,7 @@
 		<!-- The tooltip is pointer-only; the latest values are announced instead. -->
 		<ul class="sr-only">
 			{#each series as s (s.key)}
-				{@const latest = s.values.findLast((v) => v !== null)}
+				{const latest = $derived(s.values.findLast((v) => v !== null))}
 				{#if latest !== undefined && latest !== null}
 					<li>{s.label}: {formatValue(latest)}</li>
 				{/if}

@@ -24,7 +24,6 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	kitfs "kit.getarcane.app/fs"
 
 	"getarcane.dev/arcane/v3/internal/common"
@@ -46,7 +45,6 @@ type (
 		projectService *projectInternal.ProjectService
 		swarmService   *swarmInternal.SwarmService
 		eventService   *eventInternal.EventService
-		limits         func(context.Context, *projectInternal.GitOpsSync) (int, int64, int64)
 		logError       func(context.Context, *projectInternal.GitOpsSync, types.Actor, string)
 		unregisterJob  func(context.Context, string)
 	}
@@ -106,7 +104,6 @@ type (
 		ProjectService *projectInternal.ProjectService
 		SwarmService   *swarmInternal.SwarmService
 		EventService   *eventInternal.EventService
-		Limits         func(context.Context, *projectInternal.GitOpsSync) (int, int64, int64)
 		LogError       func(context.Context, *projectInternal.GitOpsSync, types.Actor, string)
 		UnregisterJob  func(context.Context, string)
 	}
@@ -119,7 +116,6 @@ func New(p Params) *Service {
 		projectService: p.ProjectService,
 		swarmService:   p.SwarmService,
 		eventService:   p.EventService,
-		limits:         p.Limits,
 		logError:       p.LogError,
 		unregisterJob:  p.UnregisterJob,
 	}
@@ -194,6 +190,9 @@ func (s *Service) Pull(ctx, stageCtx context.Context, req PullRequest) (PullResu
 		req.Result.Success = true
 		req.Result.Message = "No repository changes to pull"
 		return PullResult{Result: req.Result}, nil
+	}
+	if err := s.projectService.DropRemovedSyncEnv(ctx, req.Sync); err != nil {
+		return PullResult{Result: req.Result}, s.failSync(ctx, req.Result, req.Sync, req.Actor, "Failed to drop removed sync variables", err)
 	}
 	run, _ := jobcontext.Run(ctx)
 	source := &preparedSyncSource{
@@ -576,6 +575,10 @@ func (s *Service) prepareSyncSource(ctx context.Context, sync *projectInternal.G
 		return source, s.failSync(ctx, result, sync, actor, "Failed to read compose override file", err)
 	}
 
+	if err = s.projectService.DropRemovedSyncEnv(ctx, sync); err != nil {
+		return source, s.failSync(ctx, result, sync, actor, "Failed to drop removed sync variables", err)
+	}
+
 	// A non-nil empty value means the variables were cleared; it still replaces the git layer so their old values go.
 	if sync.EnvContent != nil {
 		merged, mergeErr := projects.BuildEffectiveEnvContent(kit.FromPtr(source.envContent), *sync.EnvContent, nil)
@@ -632,7 +635,7 @@ func (s *Service) syncComposeFile(
 			bindingErr := common.Classify(common.ErrGitOpsSyncProjectBindingBroken, fmt.Errorf("GitOps sync project binding broken: sync %s references missing project %s", sync.ID, projectID))
 			return nil, false, s.failSync(ctx, result, sync, actor, "GitOps project binding broken", bindingErr)
 		}
-		_, changed, err := s.projectService.ApplyGitSyncProjectFiles(ctx, project.ID, source.composeContent, source.envContent, source.overrideContent, source.overrideFileName, actor)
+		_, changed, err := s.projectService.ApplyGitSyncProjectFiles(ctx, project.ID, source.composeContent, source.envContent, source.overrideContent, source.overrideFileName, sync, actor)
 		if err != nil {
 			return nil, false, s.failSync(ctx, result, sync, actor, "Failed to update project files", err)
 		}
@@ -643,6 +646,7 @@ func (s *Service) syncComposeFile(
 	// The non-suffixing create: a name collision means the binding is broken, never a "-N" duplicate.
 	project, err := s.projectService.CreateProject(ctx, projectInternal.CreateProjectOptions{
 		EnvContent:      source.envContent,
+		GitOpsSync:      sync,
 		Actor:           actor,
 		Name:            sync.ProjectName,
 		ComposeContent:  source.composeContent,
@@ -657,13 +661,7 @@ func (s *Service) syncComposeFile(
 	if err != nil {
 		return nil, false, s.failSync(ctx, result, sync, actor, "Failed to create project", err)
 	}
-	if err = s.db.WithContext(ctx).Model(&projectInternal.GitOpsSync{}).Where("id = ?", sync.ID).Update("project_id", project.ID).Error; err != nil {
-		return nil, false, s.failSync(ctx, result, sync, actor, "Failed to update sync with project ID", err)
-	}
-	if err = s.db.WithContext(ctx).Model(&projectInternal.Project{}).Where("id = ?", project.ID).Update("gitops_managed_by", sync.ID).Error; err != nil {
-		return nil, false, s.failSync(ctx, result, sync, actor, "Failed to mark project as GitOps-managed", err)
-	}
-	if _, _, err = s.projectService.ApplyGitSyncProjectFiles(ctx, project.ID, source.composeContent, source.envContent, source.overrideContent, source.overrideFileName, actor); err != nil {
+	if _, _, err = s.projectService.ApplyGitSyncProjectFiles(ctx, project.ID, source.composeContent, source.envContent, source.overrideContent, source.overrideFileName, sync, actor); err != nil {
 		return nil, false, s.failSync(ctx, result, sync, actor, "Failed to sync project env files", err)
 	}
 	slog.InfoContext(ctx, "Created project for GitOps sync", "projectName", sync.ProjectName, "projectId", project.ID)
@@ -900,6 +898,12 @@ func (s *Service) syncProjectDirectory(
 		return nil, nil, false, false, err
 	}
 	if stage.project != nil {
+		project, unlock, lockErr := s.projectService.LockMutableProjectWorkspace(ctx, "sync git project directory", stage.project.ID)
+		if lockErr != nil {
+			return nil, nil, false, false, lockErr
+		}
+		defer unlock()
+		stage.project = project
 		if prepareErr := prepareStageFromProject(ctx, projectsDir, stage); prepareErr != nil {
 			return nil, nil, false, false, prepareErr
 		}
@@ -919,6 +923,9 @@ func (s *Service) syncProjectDirectory(
 	}
 
 	if stage.project == nil {
+		if recordErr := s.projectService.RecordAppliedSyncEnv(ctx, sync); recordErr != nil {
+			return nil, nil, false, false, recordErr
+		}
 		project, createErr := s.createDirectorySyncProject(ctx, sync, stage, actor)
 		if createErr != nil {
 			return nil, nil, false, false, createErr
@@ -962,7 +969,7 @@ func prepareStageFromProject(ctx context.Context, projectsDir string, stage *sta
 
 func (s *Service) seedStageEnvFromCandidateDir(ctx context.Context, sync *projectInternal.GitOpsSync, projectsDir, stagePath string) error {
 	candidatePath := filepath.Join(projectsDir, projects.SanitizeProjectName(sync.ProjectName))
-	entry, err := (acfs.Host{}).Stat(ctx, candidatePath, acfstypes.StatOptions{FollowFinal: true})
+	entry, err := (acfs.Host{}).Stat(ctx, candidatePath, acfs.StatOptions{FollowFinal: true})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1056,7 +1063,7 @@ func (s *Service) recoverProject(ctx context.Context, sync *projectInternal.GitO
 			continue
 		}
 		candidatePath := filepath.Join(projectsDir, entry.Name)
-		composeEntry, statErr := acfs.Root{Path: projectsDir}.Stat(ctx, path.Join(entry.Path, composeFileName), acfstypes.StatOptions{FollowFinal: true})
+		composeEntry, statErr := acfs.Root{Path: projectsDir}.Stat(ctx, path.Join(entry.Path, composeFileName), acfs.StatOptions{FollowFinal: true})
 		switch {
 		case statErr == nil && !composeEntry.IsDirectory:
 			matches = append(matches, candidatePath)
@@ -1108,8 +1115,6 @@ func (s *Service) recoverProject(ctx context.Context, sync *projectInternal.GitO
 func (s *Service) walkAndParseSyncDirectory(ctx context.Context, sync *projectInternal.GitOpsSync, source *preparedSyncSource) ([]projects.SyncFile, error) {
 	slog.InfoContext(ctx, "Starting directory walk", "syncId", sync.ID, "composePath", sync.ComposePath)
 
-	maxFiles, maxTotalSize, maxBinarySize := s.limits(ctx, sync)
-
 	composeFileName := filepath.Base(sync.ComposePath)
 	selectedOverride := sync.TargetType != "swarm_stack" && strings.TrimSpace(sync.ComposeOverridePath) != ""
 	envContent := source.envContent
@@ -1123,9 +1128,9 @@ func (s *Service) walkAndParseSyncDirectory(ctx context.Context, sync *projectIn
 	}
 	walkResult, err := s.repoService.WalkDirectory(ctx, source.repoPath, sync.ComposePath, git.DirectoryWalkOptions{
 		Exclude:       excluded,
-		MaxFiles:      maxFiles,
-		MaxTotalSize:  maxTotalSize,
-		MaxBinarySize: maxBinarySize,
+		MaxFiles:      sync.MaxSyncFiles,
+		MaxTotalSize:  sync.MaxSyncTotalSize,
+		MaxBinarySize: sync.MaxSyncBinarySize,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to walk directory: %w", err)
@@ -1162,11 +1167,11 @@ func (s *Service) walkAndParseSyncDirectory(ctx context.Context, sync *projectIn
 
 	if selectedOverride {
 		content := kit.FromPtr(source.overrideContent)
-		if maxFiles > 0 && walkResult.TotalFiles >= maxFiles {
-			return nil, fmt.Errorf("file count limit exceeded (max %d files)", maxFiles)
+		if sync.MaxSyncFiles > 0 && walkResult.TotalFiles >= sync.MaxSyncFiles {
+			return nil, fmt.Errorf("file count limit exceeded (max %d files)", sync.MaxSyncFiles)
 		}
-		if maxTotalSize > 0 && walkResult.TotalSize+int64(len(content)) > maxTotalSize {
-			return nil, fmt.Errorf("total size limit exceeded (max %d bytes)", maxTotalSize)
+		if sync.MaxSyncTotalSize > 0 && walkResult.TotalSize+int64(len(content)) > sync.MaxSyncTotalSize {
+			return nil, fmt.Errorf("total size limit exceeded (max %d bytes)", sync.MaxSyncTotalSize)
 		}
 		syncFiles = append(syncFiles, projects.SyncFile{RelativePath: source.overrideFileName, Content: []byte(content)})
 	}
@@ -1191,7 +1196,7 @@ func (s *Service) applyDirectorySync(ctx context.Context, targetPath string, sta
 			if slices.Contains(stage.syncedFiles, removed) {
 				continue
 			}
-			if _, statErr := (acfs.Root{Path: targetPath}).Stat(ctx, "/"+removed, acfstypes.StatOptions{}); statErr == nil {
+			if _, statErr := (acfs.Root{Path: targetPath}).Stat(ctx, "/"+removed, acfs.StatOptions{}); statErr == nil {
 				return "", "", fmt.Errorf("failed to remove %s from the project", removed)
 			}
 		}
@@ -1283,17 +1288,12 @@ func (s *Service) updateDirectorySyncProject(ctx context.Context, sync *projectI
 		return nil, fmt.Errorf("failed to get projects directory: %w", rootErr)
 	}
 	if stage.partial {
-		unlock, lockErr := s.projectService.LockProject(ctx, "pull git changes", project.ID)
-		if lockErr != nil {
-			return nil, lockErr
-		}
-		defer unlock()
 		if verifyErr := verifyPullExpectations(ctx, projectPath, stage.expected); verifyErr != nil {
 			return nil, verifyErr
 		}
 	}
 
-	if entry, err := (acfs.Host{}).Stat(ctx, projectPath, acfstypes.StatOptions{FollowFinal: true}); err == nil {
+	if entry, err := (acfs.Host{}).Stat(ctx, projectPath, acfs.StatOptions{FollowFinal: true}); err == nil {
 		if !entry.IsDirectory {
 			return nil, fmt.Errorf("project path is not a directory: %s", projectPath)
 		}
@@ -1357,6 +1357,9 @@ func (s *Service) updateDirectorySyncProject(ctx context.Context, sync *projectI
 	}).Error; err != nil {
 		return nil, restore(fmt.Errorf("failed to update project metadata after directory sync: %w", err))
 	}
+	if err := s.projectService.RecordAppliedSyncEnv(ctx, sync); err != nil {
+		return nil, restore(err)
+	}
 
 	return project, nil
 }
@@ -1364,7 +1367,7 @@ func (s *Service) updateDirectorySyncProject(ctx context.Context, sync *projectI
 func verifyPullExpectations(ctx context.Context, projectPath string, expected map[string]string) error {
 	var changed []string
 	root := acfs.Root{Path: projectPath}
-	visit := func(child acfstypes.Entry) error {
+	visit := func(child acfs.Entry) error {
 		if _, planned := expected[strings.TrimPrefix(child.Path, "/")]; !child.IsDirectory && !planned {
 			changed = append(changed, strings.TrimPrefix(child.Path, "/"))
 		}
@@ -1374,7 +1377,7 @@ func verifyPullExpectations(ctx context.Context, projectPath string, expected ma
 		content, err := root.ReadFile(ctx, "/"+file)
 		switch {
 		case errors.Is(err, acfs.ErrIsDirectory):
-			if _, walkErr := root.Walk(ctx, "/"+file, acfstypes.WalkOptions{}, visit); walkErr != nil {
+			if _, walkErr := root.Walk(ctx, "/"+file, acfs.WalkOptions{}, visit); walkErr != nil {
 				return fmt.Errorf("failed to inspect %s before pulling: %w", file, walkErr)
 			}
 		case errors.Is(err, syscall.ENOTDIR):

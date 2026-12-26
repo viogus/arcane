@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { onDestroy, untrack } from 'svelte';
@@ -74,11 +73,11 @@
 	const queryClient = useQueryClient();
 	const isLoading = $state({ removing: false, testing: false, upgrading: false, toggling: false });
 	let showUpgradeDialog = $state(false);
-	let selectedEnvironmentForUpgrade = $state<Environment | null>(null);
-	let selectedVersionInfoForUpgrade = $state<VersionInfo | null>(null);
+	let selectedEnvironmentForUpgrade = $state.raw<Environment | null>(null);
+	let selectedVersionInfoForUpgrade = $state.raw<VersionInfo | null>(null);
 	let easyJoinDialogOpen = $state(false);
 	let easyJoinSession = $state(0);
-	let easyJoinTarget = $state<Environment | null>(null);
+	let easyJoinTarget = $state.raw<Environment | null>(null);
 	const easyJoinCandidates = useEasyJoinCandidates();
 
 	// Same live stats stream and states as the dashboard environments table.
@@ -93,6 +92,7 @@
 
 	const environmentTypeFilters: FilterOption[] = [
 		{ value: 'agent', label: m.environments_agent_label(), icon: EnvironmentsIcon },
+		{ value: 'docker-host', label: m.environments_docker_host_label(), icon: EnvironmentsIcon },
 		{ value: 'websocket', label: m.environments_agent_websocket_label(), icon: EnvironmentsIcon },
 		{ value: 'grpc', label: m.environments_agent_grpc_label(), icon: EnvironmentsIcon }
 	];
@@ -133,7 +133,7 @@
 			title: m.common_delete_title({ resource: m.resource_environment() }),
 			message: m.environments_delete_message({ name: hostname }),
 			confirm: {
-				label: m.common_remove(),
+				label: m.common_delete(),
 				destructive: true,
 				action: async () => {
 					isLoading.removing = true;
@@ -144,7 +144,7 @@
 						setLoadingState: () => {},
 						onSuccess: async () => {
 							toast.success(m.common_delete_success({ resource: `${m.resource_environment()} "${hostname}"` }));
-							await environmentStore.initialize(environmentStore.available.filter((environment) => environment.id !== id));
+							environmentStore.setAvailable(environmentStore.available.filter((environment) => environment.id !== id));
 							await queryClient.invalidateQueries({ queryKey: queryKeys.environments.all });
 						}
 					});
@@ -193,7 +193,7 @@
 						resource: `${m.resource_environment()} "${environment.name}"`
 					})
 				);
-				await environmentStore.initialize(
+				environmentStore.setAvailable(
 					environmentStore.available.map((available) => (available.id === updated.id ? updated : available))
 				);
 				await queryClient.invalidateQueries({ queryKey: queryKeys.environments.all });
@@ -222,8 +222,22 @@
 			cell: TemperatureCell
 		},
 		{ id: 'cpu', title: m.cpu_usage(), accessorFn: (row) => row, align: 'center', card: 'meter', cell: CPUCell },
-		{ id: 'memory', title: m.memory_usage(), accessorFn: (row) => row, align: 'center', card: 'meter', cell: MemoryCell },
-		{ id: 'disk', title: m.dashboard_meter_disk(), accessorFn: (row) => row, align: 'center', card: 'meter', cell: DiskCell },
+		{
+			id: 'memory',
+			title: m.memory_usage(),
+			accessorFn: (row) => row,
+			align: 'center',
+			card: 'meter',
+			cell: MemoryCell
+		},
+		{
+			id: 'disk',
+			title: m.dashboard_meter_disk(),
+			accessorFn: (row) => row,
+			align: 'center',
+			card: 'meter',
+			cell: DiskCell
+		},
 		{
 			accessorKey: 'status',
 			title: m.common_status(),
@@ -282,7 +296,7 @@
 		}
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 
 	const statusDotClass: Record<string, string> = {
 		online: 'bg-success',
@@ -291,7 +305,7 @@
 </script>
 
 {#snippet EnvironmentCell({ item }: { item: Environment })}
-	{@const statusValue = resolveEnvironmentStatus(item)}
+	{const statusValue = $derived(resolveEnvironmentStatus(item))}
 	<div class="flex items-center gap-3">
 		<div class="relative">
 			<div class="flex size-8 items-center justify-center rounded-lg bg-muted">
@@ -305,29 +319,29 @@
 			></div>
 		</div>
 		<div class="flex flex-col gap-0.5 leading-tight">
-			<button
-				type="button"
-				class="h-auto min-h-0 cursor-pointer p-0 text-left text-sm leading-tight font-medium text-foreground hover:underline"
-				onclick={() => goto(resolve('/(app)/agents/[id]', { id: item.id }))}
+			<a
+				class="text-sm leading-tight font-medium text-foreground hover:underline"
+				href={resolve('/(app)/agents/[id]', { id: item.id })}
 			>
 				{item.name}
-			</button>
+			</a>
 			<!-- Long manager URLs truncate so they do not widen every row. -->
-			<span class="max-w-64 truncate font-mono text-xs leading-tight text-muted-foreground" title={item.apiUrl}
-				>{item.apiUrl}</span
-			>
+			{const endpoint = $derived(item.dockerHost?.trim() || item.apiUrl)}
+			<span class="max-w-64 truncate font-mono text-xs leading-tight text-muted-foreground" title={endpoint}>
+				{endpoint}
+			</span>
 		</div>
 	</div>
 {/snippet}
 
 {#snippet StatusCell({ value }: { value: unknown })}
-	{@const statusValue = String(value)}
-	{@const variant = getEnvironmentStatusVariant(statusValue as Environment['status'])}
+	{const statusValue = $derived(String(value))}
+	{const variant = $derived(getEnvironmentStatusVariant(statusValue as Environment['status']))}
 	<Badge {variant} minWidth="20">{capitalizeFirstLetter(statusValue) || m.common_unknown()}</Badge>
 {/snippet}
 
 {#snippet TypeCell({ value }: { value: unknown })}
-	{@const env = value as Environment}
+	{const env = $derived(value as Environment)}
 	<Badge variant={getEnvironmentTypeVariant(env)} minWidth="20">{getEnvironmentTypeLabel(env)}</Badge>
 {/snippet}
 
@@ -336,7 +350,7 @@
 {/snippet}
 
 {#snippet TemperatureCell({ item, view }: { item: Environment; view: TableViewMode })}
-	{@const stats = liveStats.get(item.id)?.stats ?? null}
+	{const stats = $derived(liveStats.get(item.id)?.stats ?? null)}
 	<EnvironmentUsageCell
 		percent={getTemperatureMetric(stats)}
 		status={liveStats.status(item)}
@@ -358,7 +372,7 @@
 {/snippet}
 
 {#snippet MemoryCell({ item, view }: { item: Environment; view: TableViewMode })}
-	{@const stats = liveStats.get(item.id)?.stats ?? null}
+	{const stats = $derived(liveStats.get(item.id)?.stats ?? null)}
 	<EnvironmentUsageCell
 		percent={getMemoryMetric(stats)}
 		status={liveStats.status(item)}
@@ -371,7 +385,7 @@
 {/snippet}
 
 {#snippet DiskCell({ item, view }: { item: Environment; view: TableViewMode })}
-	{@const stats = liveStats.get(item.id)?.stats ?? null}
+	{const stats = $derived(liveStats.get(item.id)?.stats ?? null)}
 	<EnvironmentUsageCell
 		percent={getDiskMetric(stats)}
 		status={liveStats.status(item)}
@@ -390,16 +404,22 @@
 {/snippet}
 
 {#snippet LoadCell({ item }: { item: Environment })}
-	{@const stats = liveStats.get(item.id)?.stats}
-	{@const stale = liveStats.status(item) === 'stale'}
-	{#if stats}
-		<span class={['text-sm whitespace-nowrap tabular-nums', stale && 'opacity-60']} title={stale ? m.stats_stale() : undefined}>
+	{const stats = $derived(liveStats.get(item.id)?.stats)}
+	{const stale = $derived(liveStats.status(item) === 'stale')}
+	{const load1 = $derived(stats?.loadAverage1)}
+	{const load5 = $derived(stats?.loadAverage5)}
+	{const load15 = $derived(stats?.loadAverage15)}
+	{#if load1 !== undefined && load5 !== undefined && load15 !== undefined}
+		<span
+			class={['text-sm whitespace-nowrap tabular-nums', stale && 'opacity-60']}
+			title={stale ? m.stats_stale() : undefined}
+		>
 			<span class="text-muted-foreground">{m.load_average_1m()}</span>
-			{stats.loadAverage1.toFixed(2)}
+			{load1.toFixed(2)}
 			<span class="ml-1.5 text-muted-foreground">{m.load_average_5m()}</span>
-			{stats.loadAverage5.toFixed(2)}
+			{load5.toFixed(2)}
 			<span class="ml-1.5 text-muted-foreground">{m.load_average_15m()}</span>
-			{stats.loadAverage15.toFixed(2)}
+			{load15.toFixed(2)}
 		</span>
 	{:else}
 		{@render NoHostStats()}
@@ -407,8 +427,8 @@
 {/snippet}
 
 {#snippet NetworkCell({ item }: { item: Environment })}
-	{@const rate = liveStats.get(item.id)?.networkRate}
-	{@const stale = liveStats.status(item) === 'stale'}
+	{const rate = $derived(liveStats.get(item.id)?.networkRate)}
+	{const stale = $derived(liveStats.status(item) === 'stale')}
 	{#if rate}
 		<span
 			class={['flex flex-col text-xs whitespace-nowrap tabular-nums', stale && 'opacity-60']}
@@ -455,10 +475,10 @@
 			},
 			{
 				label: m.environments_api_url(),
-				getValue: (item: Environment) => item.apiUrl,
+				getValue: (item: Environment) => item.dockerHost?.trim() || item.apiUrl,
 				icon: StatsIcon,
 				iconVariant: 'gray' as const,
-				show: (mobileFieldVisibility['apiUrl'] ?? true) && !!item.apiUrl
+				show: (mobileFieldVisibility['apiUrl'] ?? true) && !!(item.dockerHost?.trim() || item.apiUrl)
 			},
 			{
 				label: m.temperature(),
@@ -468,7 +488,9 @@
 				},
 				icon: ThermometerIcon,
 				iconVariant: 'emerald' as const,
-				show: (mobileFieldVisibility['hostStats'] ?? true) && getTemperatureMetric(liveStats.get(item.id)?.stats ?? null) !== null
+				show:
+					(mobileFieldVisibility['hostStats'] ?? true) &&
+					getTemperatureMetric(liveStats.get(item.id)?.stats ?? null) !== null
 			},
 			{
 				// A dropped stream keeps its last readings, so the label says they stopped updating.
@@ -493,7 +515,7 @@
 
 {#snippet RowActions({ item }: { item: Environment })}
 	<RowActionsMenu name={item.name || item.id}>
-		<DropdownMenu.Item onclick={() => goto(resolve('/(app)/agents/[id]', { id: item.id }))}>
+		<DropdownMenu.Item href={resolve('/(app)/agents/[id]', { id: item.id })}>
 			<InspectIcon class="size-4" />
 			{m.common_view_details()}
 		</DropdownMenu.Item>
@@ -533,7 +555,11 @@
 
 			<DropdownMenu.Separator />
 
-			<DropdownMenu.Item variant="destructive" onclick={() => handleDeleteOne(item.id, item.name)} disabled={isLoading.removing}>
+			<DropdownMenu.Item
+				variant="destructive"
+				onclick={() => handleDeleteOne(item.id, item.name)}
+				disabled={isLoading.removing}
+			>
 				<TrashIcon class="size-4" />
 				{m.common_delete()}
 			</DropdownMenu.Item>

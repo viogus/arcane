@@ -115,6 +115,7 @@ func (h *WebSocketHandler) serveLogStream(
 		strconv.FormatBool(params.stream.Follow),
 		params.stream.Tail,
 		params.stream.Since,
+		c.QueryParam("resume"),
 		strconv.FormatBool(params.stream.Timestamps),
 	}, "|")
 	stream := h.getOrCreateLogStream(streamKey, func(onEmpty func(*wsLogStream)) *wsLogStream {
@@ -158,7 +159,7 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 	if !ok {
 		return err
 	}
-	if ps, hasPerms := middleware.PermissionsFromContext(c.Request().Context()); hasPerms && !ps.AllowsResource(authz.PermProjectsLogs, c.Param("id"), authz.ResourceTypeProject, projectID) {
+	if ps, _ := middleware.PermissionsFromContext(c.Request().Context()); !ps.AllowsResource(authz.PermProjectsLogs, c.Param("id"), authz.ResourceTypeProject, projectID) {
 		return c.JSON(http.StatusForbidden, map[string]any{"success": false, "error": "permission denied: " + authz.PermProjectsLogs})
 	}
 
@@ -168,6 +169,16 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 	}
 
 	params := parseLogStreamParams(c)
+	if resume := c.QueryParam("resume"); resume != "" {
+		if decodeErr := json.Unmarshal([]byte(resume), &params.stream.SinceBySource); decodeErr != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, "Invalid project log cursors")
+		}
+		for _, since := range params.stream.SinceBySource {
+			if _, parseErr := time.Parse(time.RFC3339Nano, since); parseErr != nil {
+				return echo.NewHTTPError(http.StatusBadRequest, "Invalid project log timestamp")
+			}
+		}
+	}
 	h.serveLogStream(c, types.WSKindProjectLogs, projectID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
 			c.Request().Context(),

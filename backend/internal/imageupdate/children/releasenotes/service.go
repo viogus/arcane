@@ -20,8 +20,9 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/v1"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
@@ -232,6 +233,9 @@ func ReleaseLinkFromLabels(labels map[string]string) string {
 }
 
 func (s *Service) ReleaseLink(ctx context.Context, imageRef string) string {
+	if common.HasDotSegment(imageRef) {
+		return ""
+	}
 	inspected, err := s.docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return c.ImageInspect(ctx, strings.TrimSpace(imageRef))
 	})

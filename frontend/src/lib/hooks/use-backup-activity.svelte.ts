@@ -1,26 +1,25 @@
 import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 import { onMount } from 'svelte';
-import { toast } from 'svelte-sonner';
 
-import { m } from '#lib/paraglide/messages.js';
 import { backupActivityIdsQuery } from '#lib/query/backups.js';
 import { STREAM_CHANNEL_ACTIVITIES } from '#lib/services/stream-service.js';
-import { clientStream } from '#lib/stores/client-stream.svelte.js';
+import { clientStream } from '#lib/stores/client-stream.js';
 import { LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
 import userStore from '#lib/stores/user-store.svelte.js';
 import type { Activity, ActivityStreamEvent } from '#lib/types/activity.js';
-import { extractApiErrorMessage } from '#lib/utils/api.js';
-import { tryCatch } from '#lib/utils/try-catch.js';
+import { refreshBackupHistory } from '#lib/utils/backups.js';
 
 export function useBackupActivity(
 	getEnvironmentId: () => string,
 	matches: (activity: Activity) => boolean,
-	onChange: () => Promise<unknown>,
+	onChange: (activeIds: string[]) => Promise<unknown>,
 	getResourceKey: () => string = () => '',
 	getDiscovery: () => ((environmentId: string) => Promise<string[]>) | undefined = () => undefined
 ) {
 	const queryClient = useQueryClient();
-	const activeQueryOptions = $derived(backupActivityIdsQuery(getEnvironmentId(), getResourceKey(), matches, getDiscovery()));
+	const activeQueryOptions = $derived(
+		backupActivityIdsQuery(getEnvironmentId(), getResourceKey(), matches, getDiscovery())
+	);
 	const queryKey = $derived(activeQueryOptions.queryKey);
 	const activeQuery = createQuery(() => ({
 		...activeQueryOptions,
@@ -30,12 +29,7 @@ export function useBackupActivity(
 	const activeIds = $derived(activeQuery.data ?? []);
 
 	function refreshHistory() {
-		void tryCatch(onChange()).then((result) => {
-			if (result.error === null) return;
-			toast.error(m.common_refresh_failed({ resource: m.backup_history() }), {
-				description: extractApiErrorMessage(result.error)
-			});
-		});
+		refreshBackupHistory(onChange(queryClient.getQueryData<string[]>(queryKey) ?? []));
 	}
 
 	onMount(() => {
@@ -59,11 +53,14 @@ export function useBackupActivity(
 				else if (event.activity) activities = [event.activity];
 				const relevant = activities.some(
 					(activity) =>
-						(activity.sourceEnvironmentId || activity.environmentId || event.environmentId || LOCAL_DOCKER_ENVIRONMENT_ID) ===
-							environmentId && matches(activity)
+						(activity.sourceEnvironmentId ||
+							activity.environmentId ||
+							event.environmentId ||
+							LOCAL_DOCKER_ENVIRONMENT_ID) === environmentId && matches(activity)
 				);
 				const activeSnapshot = event.type === 'snapshot' && activeIds.length > 0;
-				const activeMessage = event.type === 'message' && activeIds.includes(event.message?.activityId ?? event.activityId ?? '');
+				const activeMessage =
+					event.type === 'message' && activeIds.includes(event.message?.activityId ?? event.activityId ?? '');
 				if (!relevant && !activeSnapshot && !activeMessage) return;
 				const key = queryKey;
 				void queryClient.cancelQueries({ queryKey: key, exact: true });

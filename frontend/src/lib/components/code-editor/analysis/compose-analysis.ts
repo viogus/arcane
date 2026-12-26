@@ -1,4 +1,5 @@
 import type { Diagnostic } from '@codemirror/lint';
+import type { Text } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type { ErrorObject } from 'ajv';
 import {
@@ -148,9 +149,22 @@ function findContextInNode(
 	};
 }
 
-export function findYamlPositionContext(source: string, position: number): YamlPositionContext | null {
-	const doc = parseDocument(source, { strict: true, uniqueKeys: false, merge: true });
-	return findContextInNode((doc.contents as ParsedNode | null) ?? null, position, []);
+const parsedYaml = new WeakMap<Text, { source: string; doc: YamlDocLike }>();
+
+function getParsedYaml(text: Text) {
+	const cached = parsedYaml.get(text);
+	if (cached) return cached;
+
+	const source = text.toString();
+	const doc = parseDocument(source, { lineCounter: new LineCounter(), strict: true, uniqueKeys: false, merge: true });
+	const parsed = { source, doc };
+	parsedYaml.set(text, parsed);
+	return parsed;
+}
+
+export function findYamlPositionContext(text: Text, position: number): YamlPositionContext | null {
+	const { doc } = getParsedYaml(text);
+	return findContextInNode(doc.contents, position, []);
 }
 
 function escapeRegExp(value: string): string {
@@ -279,7 +293,11 @@ function buildTabDiagnostics(source: string): Diagnostic[] {
 	return diagnostics;
 }
 
-function addMissingHyphenQuickFix(fieldName: string, serviceName: string, range: { from: number; to: number }): Diagnostic {
+function addMissingHyphenQuickFix(
+	fieldName: string,
+	serviceName: string,
+	range: { from: number; to: number }
+): Diagnostic {
 	return {
 		from: range.from,
 		to: range.to,
@@ -410,14 +428,7 @@ export async function analyzeComposeContent(
 	_editorContext: EditorContext,
 	maxSchemaDiagnostics = MAX_SCHEMA_DIAGNOSTICS_DEFAULT
 ): Promise<AnalysisResult> {
-	const source = view.state.doc.toString();
-	const lineCounter = new LineCounter();
-	const doc = parseDocument(source, {
-		lineCounter,
-		strict: true,
-		uniqueKeys: false,
-		merge: true
-	}) as YamlDocLike;
+	const { source, doc } = getParsedYaml(view.state.doc);
 
 	const diagnostics: Diagnostic[] = [];
 	diagnostics.push(...buildTabDiagnostics(source));
@@ -463,11 +474,11 @@ export async function analyzeComposeContent(
 }
 
 export function resolveVariableSourceAtPosition(
-	source: string,
+	text: Text,
 	position: number,
 	editorContext: EditorContext
 ): { name: string; source: 'env' | 'global' | 'missing' } | null {
-	const ref = findVariableReferenceAtPosition(source, position);
+	const ref = findVariableReferenceAtPosition(parsedYaml.get(text)?.source ?? text.toString(), position);
 	if (!ref) return null;
 	const resolved = resolveVariableSource(ref.name, editorContext);
 	return {

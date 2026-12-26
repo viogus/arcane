@@ -173,23 +173,26 @@
 		{ id: 'username', label: m.common_user(), defaultVisible: true }
 	];
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet SummaryCell({ item }: { item: Event })}
-	<p class="line-clamp-1 max-w-event-summary min-w-48 text-sm font-medium break-words whitespace-normal" title={item.title}>
+	<p
+		class="line-clamp-1 max-w-event-summary min-w-48 text-sm font-medium break-words whitespace-normal"
+		title={item.title}
+	>
 		{item.title}
 	</p>
 {/snippet}
 
 {#snippet SeverityCell({ value }: { value: unknown })}
-	{@const severity = String(value ?? 'info')}
+	{const severity = $derived(String(value ?? 'info'))}
 	<Badge variant={eventSeverityVariant(severity)} minWidth="20">{eventSeverityLabel(severity)}</Badge>
 {/snippet}
 
 {#snippet TypeCell({ value }: { value: unknown })}
-	{@const type = String(value ?? '')}
-	{@const TypeIcon = eventTypeIcon(type)}
+	{const type = $derived(String(value ?? ''))}
+	{const TypeIcon = $derived(eventTypeIcon(type))}
 	<div class="flex min-w-0 items-center gap-2">
 		<TypeIcon class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 		<span class="text-sm whitespace-nowrap" title={type}>{eventTypeLabel(type)}</span>
@@ -197,13 +200,13 @@
 {/snippet}
 
 {#snippet ResourceCell({ item }: { item: Event })}
-	{@const href = resourceHref(item)}
+	{const href = $derived(resourceHref(item))}
 	{#if item.resourceName || item.resourceType}
 		<div class="min-w-0">
 			{#if href}
-				<a class="block truncate text-sm font-medium hover:underline" title={item.resourceName} {href}
-					>{item.resourceName ?? item.resourceId}</a
-				>
+				<a class="block truncate text-sm font-medium hover:underline" title={item.resourceName} {href}>
+					{item.resourceName ?? item.resourceId}
+				</a>
 			{:else}
 				<p class="truncate text-sm" title={item.resourceName}>{item.resourceName ?? '—'}</p>
 			{/if}
@@ -254,7 +257,9 @@
 		})}
 		title={(item: Event) => item.title}
 		href={(item: Event) => resourceHref(item) ?? undefined}
-		subtitle={(item: Event) => ((mobileFieldVisibility['timestamp'] ?? true) ? formatRelativeTime(item.timestamp) : null)}
+		subtitle={(item: Event) =>
+			(mobileFieldVisibility['timestamp'] ?? true) ? formatRelativeTime(item.timestamp) : null
+		}
 		badges={[
 			(item: Event) =>
 				(mobileFieldVisibility['severity'] ?? true)

@@ -11,11 +11,11 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
@@ -26,6 +26,7 @@ import (
 type (
 	Service struct {
 		settingsService *settingsInternal.SettingsService
+		mu              sync.RWMutex
 	}
 )
 
@@ -42,6 +43,8 @@ func (s *Service) Read(ctx context.Context) (*types.Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	files, revision, truncated, err := workspace.Read(ctx, root, s.options(ctx, ""))
 	if err != nil {
 		return nil, classifyWorkspaceError(fmt.Errorf("read build workspace: %w", err))
@@ -54,6 +57,8 @@ func (s *Service) Read(ctx context.Context) (*types.Workspace, error) {
 }
 
 func (s *Service) File(ctx context.Context, relativePath string) (*types.WorkspaceFileContent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	root, rel, entry, err := s.resolveFile(ctx, relativePath)
 	if err != nil {
 		return nil, err
@@ -86,7 +91,10 @@ func (s *Service) Update(ctx context.Context, manifest types.WorkspaceUpdateMani
 	if err != nil {
 		return nil, err
 	}
-	if applyErr := workspace.Apply(ctx, root, manifest.FileChanges, uploads, s.options(ctx, strings.TrimSpace(manifest.FileTreeRevision))); applyErr != nil {
+	s.mu.Lock()
+	applyErr := workspace.Apply(ctx, root, manifest.FileChanges, uploads, s.options(ctx, strings.TrimSpace(manifest.FileTreeRevision)))
+	s.mu.Unlock()
+	if applyErr != nil {
 		return nil, classifyApplyError(applyErr)
 	}
 	return s.Read(ctx)
@@ -106,7 +114,10 @@ func (s *Service) Upload(ctx context.Context, parentPath, filename string, conte
 	if err != nil {
 		return nil, err
 	}
-	if writeErr := workspace.WriteFile(ctx, root, path.Join(parent, name), content, size); writeErr != nil {
+	s.mu.RLock()
+	writeErr := workspace.WriteFile(ctx, root, path.Join(parent, name), content, size)
+	s.mu.RUnlock()
+	if writeErr != nil {
 		return nil, classifyApplyError(writeErr)
 	}
 	return s.Read(ctx)
@@ -122,21 +133,21 @@ func (s *Service) options(ctx context.Context, expectedRevision string) workspac
 	}
 }
 
-func (s *Service) resolveFile(ctx context.Context, relativePath string) (string, string, acfstypes.Entry, error) {
+func (s *Service) resolveFile(ctx context.Context, relativePath string) (string, string, acfs.Entry, error) {
 	root, err := s.resolveRoot(ctx)
 	if err != nil {
-		return "", "", acfstypes.Entry{}, err
+		return "", "", acfs.Entry{}, err
 	}
 	rel, err := kit.NormalizeRelativePath(relativePath)
 	if err != nil {
-		return "", "", acfstypes.Entry{}, common.Classify(common.ErrForbidden, fmt.Errorf("invalid build workspace path: %w", err))
+		return "", "", acfs.Entry{}, common.Classify(common.ErrForbidden, fmt.Errorf("invalid build workspace path: %w", err))
 	}
-	entry, err := acfs.Root{Path: root}.Stat(ctx, "/"+rel, acfstypes.StatOptions{})
+	entry, err := acfs.Root{Path: root}.Stat(ctx, "/"+rel, acfs.StatOptions{})
 	if err != nil {
-		return "", "", acfstypes.Entry{}, classifyWorkspaceError(fmt.Errorf("inspect build workspace file: %w", err))
+		return "", "", acfs.Entry{}, classifyWorkspaceError(fmt.Errorf("inspect build workspace file: %w", err))
 	}
 	if entry.IsDirectory {
-		return "", "", acfstypes.Entry{}, common.Classify(common.ErrBadRequest, errors.New("workspace path is a directory"))
+		return "", "", acfs.Entry{}, common.Classify(common.ErrBadRequest, errors.New("workspace path is a directory"))
 	}
 	return root, rel, entry, nil
 }

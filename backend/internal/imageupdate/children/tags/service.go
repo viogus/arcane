@@ -12,17 +12,18 @@ import (
 	"time"
 
 	"github.com/containerd/platforms"
-	mobyContainer "github.com/moby/moby/api/types/container"
-	mobyClient "github.com/moby/moby/client"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyClient "github.com/moby/moby/client"
+
 	kit "kit.getarcane.app"
+	"kit.getarcane.app/cache"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/pkg/utils/tagpolicy"
 	"kit.getarcane.app/updater/refs"
-	updatertypes "kit.getarcane.app/updater/types"
 
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
@@ -47,7 +48,7 @@ type (
 		Wanted             map[string]bool
 		SeedDigests        map[string]string
 		ClearDigestTracked func(context.Context, []string) error
-		TagPolicy          func(context.Context, string, map[string]string) updatertypes.Policy
+		TagPolicy          func(context.Context, string, map[string]string) updater.Policy
 		Save               func(context.Context, mobyContainer.Summary, *types.ImageUpdateResponse) error
 		Listed             []mobyContainer.Summary
 		Credentials        []types.ContainerRegistryCredential
@@ -68,8 +69,9 @@ type (
 
 	// scanDockerClient shares one timeout-bounded Docker client across a tag scan.
 	scanDockerClient struct {
-		client *mobyClient.Client
-		mu     sync.Mutex
+		client         *mobyClient.Client
+		imagePlatforms cache.Cache[string, platforms.Platform]
+		mu             sync.Mutex
 	}
 
 	// scanRegistryMemo memoizes successful lookups for one scan and coalesces concurrent misses per key.
@@ -143,7 +145,7 @@ func (s *Service) Check(ctx context.Context, req CheckRequest) (map[string]*type
 		tags: &scanRegistryMemo[[]string]{
 			values:      map[string][]string{},
 			failures:    map[string]error{},
-			keepFailure: func(err error) bool { return registryInternal.IsRateLimitErrorString(err.Error()) },
+			keepFailure: func(err error) bool { return registry.IsRateLimitErrorString(err.Error()) },
 		},
 		digests: &scanRegistryMemo[string]{
 			values:      seededDigests,
@@ -153,7 +155,7 @@ func (s *Service) Check(ctx context.Context, req CheckRequest) (map[string]*type
 		platformMatches: &scanRegistryMemo[bool]{
 			values:      map[string]bool{},
 			failures:    map[string]error{},
-			keepFailure: func(err error) bool { return registryInternal.IsRateLimitErrorString(err.Error()) },
+			keepFailure: func(err error) bool { return registry.IsRateLimitErrorString(err.Error()) },
 		},
 	}
 	defer adapter.dockerClient.close(ctx)
@@ -291,7 +293,7 @@ func (r tagRegistry) ImageDigest(ctx context.Context, imageRef string) (string, 
 	return r.digests.do(parsed.NormalizedRef, fetch)
 }
 
-func (r tagRegistry) AcceptTag(ctx context.Context, candidate updatertypes.TagCandidate) (bool, error) {
+func (r tagRegistry) AcceptTag(ctx context.Context, candidate updater.TagCandidate) (bool, error) {
 	parsed, err := refs.NormalizeReference(candidate.TargetRef)
 	if err != nil {
 		return false, err
@@ -300,7 +302,7 @@ func (r tagRegistry) AcceptTag(ctx context.Context, candidate updatertypes.TagCa
 	if err != nil {
 		return false, err
 	}
-	platform, err := registryInternal.ImagePlatform(ctx, dockerClient, candidate)
+	platform, err := registryInternal.ImagePlatform(ctx, dockerClient, candidate, &r.dockerClient.imagePlatforms)
 	if err != nil {
 		return false, err
 	}
@@ -428,10 +430,20 @@ func AttachContainerUpdates(results, containerUpdates map[string]*types.ImageUpd
 			scoped[id] = containerUpdates[id]
 		}
 		promoted := func() *types.ImageUpdateResponse {
-			if index := slices.IndexFunc(ids, func(id string) bool { return containerUpdates[id].HasUpdate }); !result.HasUpdate && index >= 0 {
-				return containerUpdates[ids[index]]
+			if result.HasUpdate {
+				return result
 			}
-			return result
+			selected := result
+			for _, id := range ids {
+				update := containerUpdates[id]
+				if update.HasUpdate {
+					return update
+				}
+				if selected.Error == "" && update.Error != "" {
+					selected = update
+				}
+			}
+			return selected
 		}()
 		attached[imageRef] = &types.ImageUpdateResponse{ //exhaustruct:enforce
 			ImageUpdate: cmp.Or(result.ImageUpdate, &types.ImageUpdateResponse{ //exhaustruct:enforce
@@ -469,7 +481,7 @@ func AttachContainerUpdates(results, containerUpdates map[string]*types.ImageUpd
 			LatestDigest:     result.LatestDigest,
 			CurrentCreated:   promoted.CurrentCreated,
 			LatestCreated:    promoted.LatestCreated,
-			Error:            result.Error,
+			Error:            cmp.Or(result.Error, promoted.Error),
 			BlockedReason:    promoted.BlockedReason,
 			AuthMethod:       result.AuthMethod,
 			AuthUsername:     result.AuthUsername,

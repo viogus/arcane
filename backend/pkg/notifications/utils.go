@@ -1,6 +1,7 @@
 package notifications
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -23,17 +24,14 @@ func parseWebhookURL(rawURL, defaultScheme, label string) (*url.URL, error) {
 		return nil, fmt.Errorf("%s is empty", label)
 	}
 
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", label, err)
+	candidate := rawURL
+	if !strings.Contains(candidate, "://") {
+		candidate = defaultScheme + "://" + strings.TrimPrefix(candidate, "//")
 	}
 
-	if parsed.Host == "" && !strings.Contains(rawURL, "://") {
-		normalized := strings.TrimPrefix(rawURL, "//")
-		parsed, err = url.Parse(defaultScheme + "://" + normalized)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", label, err)
-		}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", label, err)
 	}
 
 	if parsed.Host == "" {
@@ -49,12 +47,12 @@ func parseWebhookURL(rawURL, defaultScheme, label string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func sendShoutrrr(provider, destinationURL, message string, params *shoutrrrTypes.Params) error {
+func sendShoutrrr(ctx context.Context, provider, destinationURL, message string, params *shoutrrrTypes.Params) error {
 	sender, err := shoutrrr.CreateSenderWithOptions(shoutrrrTypes.SenderOptions{}, destinationURL)
 	if err != nil {
 		return fmt.Errorf("failed to create shoutrrr %s sender: %w", provider, err)
 	}
-	for _, err := range sender.Send(message, params) {
+	for _, err := range sender.SendContext(ctx, message, params) {
 		if err != nil {
 			return fmt.Errorf("failed to send %s message via shoutrrr: %w", provider, err)
 		}

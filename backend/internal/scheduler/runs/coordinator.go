@@ -49,6 +49,7 @@ type (
 		owner             string
 		mu                sync.Mutex
 		enabled           atomic.Bool
+		recheck           atomic.Bool
 		stopping          bool
 		started           bool
 	}
@@ -125,7 +126,9 @@ func (q *Coordinator) Submit(ctx context.Context, request types.SchedulerRequest
 		return nil
 	})
 	if err == nil {
-		q.observeRun(ctx, result)
+		if result.ActivityID != "" {
+			q.observeRun(ctx, result)
+		}
 		q.signal()
 	}
 	return result, err

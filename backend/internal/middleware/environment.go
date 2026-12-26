@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/labstack/echo/v5"
 
@@ -154,14 +155,7 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	req.Header.Del(HeaderUpdateInitiatorID)
 	req.Header.Del(HeaderUpdateInitiatorName)
 	req.Header.Del(HeaderUpdateInitiatorDisplayName)
-	if req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/containers/") && strings.HasSuffix(req.URL.Path, "/update") &&
-		kit.FromPtr(user).ID != "" {
-		req.Header.Set(HeaderUpdateInitiatorID, user.ID)
-		req.Header.Set(HeaderUpdateInitiatorName, user.Username)
-		if displayName := kit.FromPtr(user.DisplayName); displayName != "" {
-			req.Header.Set(HeaderUpdateInitiatorDisplayName, displayName)
-		}
-	}
+	SetProxyInitiatorHeaders(req.Header, user)
 
 	resolved, err := m.resolver(ctx, envID)
 	if err != nil {
@@ -212,6 +206,29 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	}
 }
 
+// SetProxyInitiatorHeaders sends the server-resolved user so the agent records them instead of its proxy identity.
+func SetProxyInitiatorHeaders(header http.Header, user *types.Actor) {
+	if kit.FromPtr(user).ID == "" {
+		return
+	}
+	for name, value := range map[string]string{
+		HeaderUpdateInitiatorID:          user.ID,
+		HeaderUpdateInitiatorName:        user.Username,
+		HeaderUpdateInitiatorDisplayName: kit.FromPtr(user.DisplayName),
+	} {
+		// Control characters (a newline in a display name) make Go reject the whole outgoing request.
+		value = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, value)
+		if value != "" {
+			header.Set(name, value)
+		}
+	}
+}
+
 func (m *EnvironmentMiddleware) forward(c *echo.Context, tunnel *agent.AgentTunnel, route proxyRoute) (bool, error) {
 	req := c.Request()
 	ctx := req.Context()
@@ -237,6 +254,10 @@ func (m *EnvironmentMiddleware) forward(c *echo.Context, tunnel *agent.AgentTunn
 	slog.DebugContext(ctx, "Routing request through agent tunnel", "environmentId", route.envID, "path", strings.ReplaceAll(strings.ReplaceAll(req.URL.Path, "\n", ""), "\r", ""))
 	target := agent.MuxAgentBaseURL + path.Join(apiEnvironmentsPrefix, m.localID) + route.suffix + kit.Ternary(req.URL.RawQuery != "", "?"+req.URL.RawQuery, "")
 	if httpx.IsWebSocketUpgradeRequest(req) {
+		if perm := m.matcher.Lookup(req.Method, route.suffix, req.URL.Query()).OrElse(""); !route.perms.Allows(perm, route.envID) && !slices.Contains(capabilities, agent.TunnelCapabilityScopedWebSockets) {
+			slog.WarnContext(ctx, "Refusing to proxy a resource-scoped websocket to an agent that cannot enforce it", "environmentId", route.envID)
+			return false, writeProxyError(c, http.StatusBadGateway, "Agent must be upgraded to use this environment")
+		}
 		wsHeaders := http.Header{HeaderForwardedPermissions: req.Header.Values(HeaderForwardedPermissions)}
 		agent.SetAgentToken(wsHeaders, kit.FromPtr(route.accessToken))
 		// Cancelling the request context ends both proxy pumps.

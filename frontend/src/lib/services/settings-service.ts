@@ -34,6 +34,12 @@ function parseSettingValue(type: string, value: string): string | number | boole
 	}
 }
 
+export const gitSyncLimitKeys = new Set<SettingKey>([
+	'gitSyncMaxFiles',
+	'gitSyncMaxTotalSizeMb',
+	'gitSyncMaxBinarySizeMb'
+]);
+
 export const emptySettings: ResolvedSettings = { values: {} as Settings, meta: {}, runtime: {}, readOnly: false };
 
 class SettingsService extends BaseAPIService {
@@ -64,7 +70,10 @@ class SettingsService extends BaseAPIService {
 	}
 
 	async getPublicSettingsForEnvironment(scope: string, config: APIRequestConfig = {}): Promise<ResolvedSettings> {
-		const res = await this.api.get<SettingsSnapshot>(`/agents/${scope}/settings/public`, this.normalizeEnvironments(config));
+		const res = await this.api.get<SettingsSnapshot>(
+			`/agents/${scope}/settings/public`,
+			this.normalizeEnvironments(config)
+		);
 		return this.normalize(res.data);
 	}
 
@@ -83,11 +92,17 @@ class SettingsService extends BaseAPIService {
 		base: ResolvedSettings,
 		changes: Partial<Settings>
 	): Promise<ResolvedSettings> {
-		const patches: Record<SettingState['scope'], Record<string, string>> = { manager: {}, authentication: {}, environment: {} };
+		const patches: Record<SettingState['scope'], Record<string, string>> = {
+			manager: {},
+			authentication: {},
+			environment: {}
+		};
 		for (const [key, value] of Object.entries(changes)) {
 			const meta = base.meta[key as SettingKey];
 			const serialized = typeof value === 'object' ? JSON.stringify(value) : String(value);
-			if (!meta || meta.locked || value === undefined || serialized === meta.value) continue;
+			if (!meta || meta.locked || value === undefined) continue;
+			const settingAgentLimit = meta.source === 'default' && gitSyncLimitKeys.has(key as SettingKey);
+			if (serialized === meta.value && !settingAgentLimit) continue;
 			patches[meta.scope][key] = serialized;
 		}
 		const endpoints: Record<SettingState['scope'], string> = {
@@ -95,7 +110,9 @@ class SettingsService extends BaseAPIService {
 			authentication: '/settings/authentication',
 			environment: `/agents/${environmentId}/settings`
 		};
-		const pending = (Object.keys(patches) as SettingState['scope'][]).filter((scope) => Object.keys(patches[scope]).length > 0);
+		const pending = (Object.keys(patches) as SettingState['scope'][]).filter(
+			(scope) => Object.keys(patches[scope]).length > 0
+		);
 		if (pending.length === 0) return base;
 		for (const scope of pending) await this.api.patch(endpoints[scope], patches[scope]);
 		return this.getSettingsForEnvironmentMerged(environmentId);
@@ -105,7 +122,8 @@ class SettingsService extends BaseAPIService {
 		environmentId: string,
 		publicMain: Promise<ResolvedSettings>
 	): Promise<ResolvedSettings> {
-		if (userStore.hasPermission('environment-settings:read', environmentId)) return this.getSettingsForEnvironment(environmentId);
+		if (userStore.hasPermission('environment-settings:read', environmentId))
+			return this.getSettingsForEnvironment(environmentId);
 		if (environmentId === LOCAL_DOCKER_ENVIRONMENT_ID) return publicMain;
 		return this.getPublicSettingsForEnvironment(environmentId);
 	}
@@ -124,7 +142,10 @@ class SettingsService extends BaseAPIService {
 		}
 		const managerRuntime = (manager ?? main).runtime;
 		return this.normalize({
-			settings: [...Object.values(environment.meta).filter((meta) => meta.scope === 'environment'), ...appWideMeta.values()],
+			settings: [
+				...Object.values(environment.meta).filter((meta) => meta.scope === 'environment'),
+				...appWideMeta.values()
+			],
 			runtime: {
 				...environment.runtime,
 				frontendTracingEnabled: managerRuntime.frontendTracingEnabled,
@@ -142,7 +163,9 @@ class SettingsService extends BaseAPIService {
 		return {
 			...config,
 			onEnvironments: (entries) =>
-				onEnvironments(entries.map(({ environment, data }) => ({ environment, data: this.normalize(data as SettingsSnapshot) })))
+				onEnvironments(
+					entries.map(({ environment, data }) => ({ environment, data: this.normalize(data as SettingsSnapshot) }))
+				)
 		};
 	}
 

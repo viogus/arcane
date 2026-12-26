@@ -29,7 +29,7 @@
 ## Fork notes
 
 This repository is the **viogus fork** of Arcane: it publishes its own images
-(`ghcr.io/viogus/arcane`, `ghcr.io/viogus/arcane-agent`), tracks upstream 3.1.x on `main` with the
+(`ghcr.io/viogus/arcane`, `ghcr.io/viogus/arcane-agent`), tracks upstream 3.5.x on `main` with the
 2.x line kept on the `2.x` branch, and adds docker-host environments plus environment-scoped
 backups. Start with
 [FORK.md](./FORK.md) for images, deployment and the 2.x → 3.x upgrade notes.
@@ -37,6 +37,8 @@ backups. Start with
 ## Documentation
 
 For setup instructions, configuration details, and development guides, visit the **[official documentation site](https://getarcane.app)**.
+
+Learn how to [install and build plugins](https://getarcane.app/docs/plugins) or browse the [community plugins](https://github.com/getarcaneapp/plugins).
 
 ## Sponsors
 

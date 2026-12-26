@@ -41,7 +41,10 @@
 
 	const upgradeCheckEnvironments = $derived(
 		environmentStore.available.filter(
-			(env) => shouldLoadEnvironment(env) && hasPermission('environments:update', env.id) && hasPermission('system:read', env.id)
+			(env) =>
+				shouldLoadEnvironment(env) &&
+				hasPermission('environments:update', env.id) &&
+				hasPermission('system:read', env.id)
 		)
 	);
 
@@ -51,12 +54,9 @@
 		staleTime: 0
 	}));
 
-	const upgradeIsAvailable = $derived.by(() => {
-		if (debug) return true;
-		const result = upgradeAvailabilityQuery.data?.byEnvironment.find((entry) => entry.environment.id === environment.id)?.data;
-		return !!result?.canUpgrade && !result?.error;
-	});
-
+	const upgradeCheck = $derived(
+		upgradeAvailabilityQuery.data?.byEnvironment.find((entry) => entry.environment.id === environment.id)?.data
+	);
 	const checkingUpgrade = $derived(
 		!!(shouldCheckUpgrade && (upgradeAvailabilityQuery.isPending || upgradeAvailabilityQuery.isFetching))
 	);
@@ -81,7 +81,8 @@
 	});
 
 	const shouldShowUpgrade = $derived(
-		(versionInfo.updateAvailable && canUpgradePermission && upgradeIsAvailable) || (debug && canUpgradePermission)
+		canUpgradePermission &&
+			(debug || (versionInfo.updateAvailable && !!upgradeCheck?.canUpgrade && !upgradeCheck.error))
 	);
 
 	const upgradeButtonText = $derived.by(() => {
@@ -111,6 +112,8 @@
 		customLabel={upgradeButtonText}
 		icon={DownloadIcon}
 	/>
+{:else if render !== 'dialog' && shouldCheckUpgrade && !checkingUpgrade && upgradeCheck?.message}
+	<span class="max-w-xs text-xs">{upgradeCheck.message}</span>
 {/if}
 
 {#if render !== 'trigger'}

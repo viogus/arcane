@@ -5,7 +5,7 @@
 	import {
 		getAvailableMobileNavItems,
 		getNavigationTitleForPath,
-		navigationItems,
+		getNavigationItems,
 		type NavigationItem
 	} from '#lib/config/navigation-config.js';
 	import { SettingsIcon } from '#lib/icons/index.js';
@@ -58,7 +58,12 @@
 	}
 
 	const pages = $derived(
-		getAvailableMobileNavItems({ swarmEnabled, podmanStatuses, user: user ?? null, accessManifest: permissionsManifest })
+		getAvailableMobileNavItems({
+			swarmEnabled,
+			podmanStatuses,
+			user: user ?? null,
+			accessManifest: permissionsManifest
+		})
 	);
 
 	const categoriesQuery = createQuery(() => ({ ...settingsCategoriesQuery(), enabled: open }));
@@ -66,7 +71,8 @@
 		(categoriesQuery.data ?? [])
 			.filter(
 				(category) =>
-					!permissionsManifest?.accessSurfaces?.length || canReachAccessSurfaceUrl(permissionsManifest, category.url, user)
+					!permissionsManifest?.accessSurfaces?.length ||
+					canReachAccessSurfaceUrl(permissionsManifest, category.url, user)
 			)
 			.flatMap((category) => category.settings.map((setting) => ({ category, setting })))
 	);
@@ -99,8 +105,8 @@
 	const searchError = $derived(resourcesQuery.error ?? categoriesQuery.error);
 
 	function sectionLabel(item: NavigationItem): string | undefined {
-		if (navigationItems.swarmItems.includes(item)) return m.swarm();
-		if (navigationItems.podmanItems.includes(item)) return m.podman();
+		if (getNavigationItems().swarmItems.includes(item)) return m.swarm();
+		if (getNavigationItems().podmanItems.includes(item)) return m.podman();
 		return undefined;
 	}
 
@@ -164,8 +170,8 @@
 		{#each resourceGroups as group (group.name)}
 			<Command.Group heading={group.type.heading()}>
 				{#each group.items as { result, href } (`${result.environmentId}:${result.id}`)}
-					{@const name = result.name || result.id.replace('sha256:', '').slice(0, 12)}
-					{@const detail = group.type.detail ? group.type.detail(result) : result.detail}
+					{const name = $derived(result.name || result.id.replace('sha256:', '').slice(0, 12))}
+					{const detail = $derived(group.type.detail ? group.type.detail(result) : result.detail)}
 					<!-- The server already matched these rows, so the search term is a keyword to keep the client filter from hiding them. -->
 					<Command.LinkItem
 						{href}

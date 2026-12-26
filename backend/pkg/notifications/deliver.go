@@ -8,21 +8,33 @@ import (
 	"net/mail"
 	"regexp"
 
+	shoutrrrTypes "github.com/nicholas-fedor/shoutrrr/pkg/types"
+
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/types/v3"
 )
 
 type (
-	Content struct {
-		Text map[MessageFormat]string
+	// EmailRenderOptions controls custom email template rendering.
+	EmailRenderOptions struct {
+		Template types.EmailTemplate
+		// Strict returns an error when a custom part fails instead of falling back to the default.
+		Strict bool
+	}
 
-		RenderEmail func() (subject, html string, err error)
+	Content struct {
+		Text   map[MessageFormat]string
+		AppURL string
+
+		// RenderEmail falls back to the default subject and layout for any part of opts.Template that is empty or fails unless opts.Strict is set.
+		RenderEmail func(ctx context.Context, opts EmailRenderOptions) (subject, html string, err error)
 
 		Vars      map[string]string
 		Title     string
 		NtfyTitle string
 
 		DefaultTitle         string
+		Level                shoutrrrTypes.MessageLevel
 		RequireNtfyTopic     bool
 		ValidatePushoverUser bool
 	}
@@ -79,7 +91,7 @@ func deliverDiscord(ctx context.Context, config database.JSON, c Content) error 
 	if decryptStringCredentialErr := DecryptStringCredential(&discordConfig.Token); decryptStringCredentialErr != nil {
 		return decryptStringCredentialErr
 	}
-	if sendDiscordErr := SendDiscord(ctx, discordConfig, c.Text[MessageFormatMarkdown]); sendDiscordErr != nil {
+	if sendDiscordErr := SendDiscord(ctx, discordConfig, c.DefaultTitle, c.Text[MessageFormatMarkdown], c.Level); sendDiscordErr != nil {
 		return fmt.Errorf("failed to send Discord notification: %w", sendDiscordErr)
 	}
 	return nil
@@ -117,7 +129,7 @@ func deliverEmail(ctx context.Context, config database.JSON, c Content) error {
 	if c.RenderEmail == nil {
 		return errors.New("email rendering not configured for this notification")
 	}
-	subject, htmlBody, err := c.RenderEmail()
+	subject, htmlBody, err := c.RenderEmail(ctx, EmailRenderOptions{Template: emailConfig.EmailTemplate})
 	if err != nil {
 		return err
 	}
@@ -196,7 +208,8 @@ func deliverNtfy(ctx context.Context, config database.JSON, c Content) error {
 		return errors.New("ntfy topic is required")
 	}
 	ntfyConfig.Title = cmp.Or(ntfyConfig.Title, c.NtfyTitle)
-	if sendNtfyErr := SendNtfy(ctx, ntfyConfig, c.Text[MessageFormatNtfyMarkdown]); sendNtfyErr != nil {
+	ntfyConfig.AppURL = c.AppURL
+	if sendNtfyErr := SendNtfy(ctx, ntfyConfig, c.Text[MessageFormatNtfyMarkdown], c.Level); sendNtfyErr != nil {
 		return fmt.Errorf("failed to send Ntfy notification: %w", sendNtfyErr)
 	}
 	return nil
@@ -216,7 +229,7 @@ func deliverPushover(ctx context.Context, config database.JSON, c Content) error
 		}
 	}
 	pushoverConfig.Title = cmp.Or(pushoverConfig.Title, c.DefaultTitle)
-	if sendPushoverErr := SendPushover(ctx, pushoverConfig, c.Text[MessageFormatPlain]); sendPushoverErr != nil {
+	if sendPushoverErr := SendPushover(ctx, pushoverConfig, c.Text[MessageFormatPlain], c.Level); sendPushoverErr != nil {
 		return fmt.Errorf("failed to send Pushover notification: %w", sendPushoverErr)
 	}
 	return nil
@@ -228,7 +241,7 @@ func deliverGotify(ctx context.Context, config database.JSON, c Content) error {
 		return err
 	}
 	gotifyConfig.Title = cmp.Or(gotifyConfig.Title, c.DefaultTitle)
-	if sendGotifyErr := SendGotify(ctx, gotifyConfig, c.Text[MessageFormatPlain]); sendGotifyErr != nil {
+	if sendGotifyErr := SendGotify(ctx, gotifyConfig, c.Text[MessageFormatPlain], c.Level); sendGotifyErr != nil {
 		return fmt.Errorf("failed to send Gotify notification: %w", sendGotifyErr)
 	}
 	return nil
@@ -239,7 +252,7 @@ func deliverMatrix(ctx context.Context, config database.JSON, c Content) error {
 	if err != nil {
 		return err
 	}
-	if sendMatrixErr := SendMatrix(ctx, matrixConfig, c.Text[MessageFormatPlain]); sendMatrixErr != nil {
+	if sendMatrixErr := SendMatrix(ctx, matrixConfig, c.Text[MessageFormatPlain], c.Text[MessageFormatMarkdown]); sendMatrixErr != nil {
 		return fmt.Errorf("failed to send Matrix notification: %w", sendMatrixErr)
 	}
 	return nil

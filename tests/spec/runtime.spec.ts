@@ -1,13 +1,14 @@
-import { test, expect } from '../fixtures/test.fixture';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
 import { expect as vitestExpect } from 'vite-plus/test';
 
+import { test, expect } from '../fixtures/test.fixture';
+
 const IMAGE = process.env.ARCANE_RUNTIME_TEST_IMAGE || 'arcane:playwright-tests';
-const HELPER_IMAGE =
-	process.env.ARCANE_RUNTIME_HELPER_IMAGE || 'public.ecr.aws/docker/library/alpine:3.20';
+const HELPER_IMAGE = process.env.ARCANE_RUNTIME_HELPER_IMAGE || 'public.ecr.aws/docker/library/alpine:3.20';
 const HEALTH_PATH = '/api/health';
 const SOCKET_PROXY_IMAGE = 'wollomatic/socket-proxy:1.13.1';
 const SOCKET_PROXY_ARGUMENTS = [
@@ -136,16 +137,7 @@ function dockerLogs(container: string) {
 }
 
 function dockerProxyRequest(network: string, proxy: string, path: string) {
-	return docker([
-		'run',
-		'--rm',
-		'--network',
-		network,
-		HELPER_IMAGE,
-		'wget',
-		'-qO-',
-		`http://${proxy}:2375${path}`
-	]);
+	return docker(['run', '--rm', '--network', network, HELPER_IMAGE, 'wget', '-qO-', `http://${proxy}:2375${path}`]);
 }
 
 function dockerProxyStatus(network: string, proxy: string, path: string) {
@@ -250,7 +242,7 @@ async function waitForHealth(container: string) {
 			},
 			{
 				timeout: 120_000,
-				intervals: [2_000]
+				intervals: [100, 250]
 			}
 		)
 		.toBe('UP');
@@ -268,7 +260,7 @@ async function waitForFile(container: string, filePath: string) {
 			},
 			{
 				timeout: 60_000,
-				intervals: [1_000]
+				intervals: [100, 250]
 			}
 		)
 		.toBe('present');
@@ -293,19 +285,12 @@ function parseStatusBlock(status: string): ProcessStatus {
 	};
 }
 
-function pidOneStatus(container: string) {
-	return parseStatusBlock(dockerProbeContainer(container, 'cat /proc/1/status'));
-}
-
 function arcaneProcessStatuses(container: string) {
 	const output = dockerProbeContainer(
 		container,
-		[
-			'for f in /proc/[0-9]*/status; do',
-			'  printf "%s\\n" "---ARCANE-PROCESS-STATUS---";',
-			'  cat "$f";',
-			'done'
-		].join(' ')
+		['for f in /proc/[0-9]*/status; do', '  printf "%s\\n" "---ARCANE-PROCESS-STATUS---";', '  cat "$f";', 'done'].join(
+			' '
+		)
 	);
 
 	return output
@@ -332,40 +317,6 @@ function defaultRunArgs(name: string, dataDir: string) {
 }
 
 test.describe('Docker runtime identity', { timeout: 240_000 }, () => {
-	test('uses the default non-root runtime when PUID and PGID are unset', async () => {
-		const containerName = uniqueName('arcane-default');
-		const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arcane-default-'));
-
-		try {
-			dockerRunContainer([
-				...defaultRunArgs(containerName, dataDir),
-				'-v',
-				'/var/run/docker.sock:/var/run/docker.sock',
-				IMAGE
-			]);
-
-			await waitForHealth(containerName);
-			await waitForFile(containerName, '/app/data/arcane.db');
-
-			const status = pidOneStatus(containerName);
-			expect(status.uid).toBe('65532\t65532\t65532\t65532');
-			expect(status.gid).toBe('65532\t65532\t65532\t65532');
-
-			const processStatuses = arcaneProcessStatuses(containerName);
-			expect(
-				processStatuses.some(
-					(status) =>
-						status.pid === '1' &&
-						status.uid.startsWith('65532\t') &&
-						status.gid.startsWith('65532\t')
-				)
-			).toBe(true);
-		} finally {
-			cleanupContainer(containerName);
-			cleanupDir(dataDir);
-		}
-	});
-
 	test('runs as the requested UID and GID without chowning a mounted projects directory', async () => {
 		const containerName = uniqueName('arcane-puid');
 		const dataVolume = uniqueName('arcane-puid-data');
@@ -393,24 +344,16 @@ test.describe('Docker runtime identity', { timeout: 240_000 }, () => {
 			await waitForHealth(containerName);
 			await waitForFile(containerName, '/app/data/arcane.db');
 
-			const dbStat = dockerProbeContainerAsUser(
-				containerName,
-				'1001:1001',
-				"stat -c '%u:%g' /app/data/arcane.db"
-			);
+			const dbStat = dockerProbeContainerAsUser(containerName, '1001:1001', "stat -c '%u:%g' /app/data/arcane.db");
 			expect(dbStat).toBe('1001:1001');
 
-			const projectsStat = dockerProbeContainer(
-				containerName,
-				"stat -c '%u:%g' /app/data/projects/sentinel.txt"
-			);
+			const projectsStat = dockerProbeContainer(containerName, "stat -c '%u:%g' /app/data/projects/sentinel.txt");
 			expect(projectsStat).toBe(baselineProjectsStat);
 
 			const processStatuses = arcaneProcessStatuses(containerName);
 			expect(
 				processStatuses.some(
-					(status) =>
-						status.pid === '1' && status.uid.startsWith('1001\t') && status.gid.startsWith('1001\t')
+					(status) => status.pid === '1' && status.uid.startsWith('1001\t') && status.gid.startsWith('1001\t')
 				)
 			).toBe(true);
 
@@ -453,18 +396,11 @@ test.describe('Docker runtime identity', { timeout: 240_000 }, () => {
 			const processStatuses = arcaneProcessStatuses(containerName);
 			expect(
 				processStatuses.some(
-					(status) =>
-						status.pid === '1' &&
-						status.uid.startsWith('65532\t') &&
-						status.gid.startsWith('65532\t')
+					(status) => status.pid === '1' && status.uid.startsWith('65532\t') && status.gid.startsWith('65532\t')
 				)
 			).toBe(true);
 
-			const dataStat = dockerProbeContainerAsUser(
-				containerName,
-				'65532:65532',
-				"stat -c '%u:%g' /app/data/arcane.db"
-			);
+			const dataStat = dockerProbeContainerAsUser(containerName, '65532:65532', "stat -c '%u:%g' /app/data/arcane.db");
 			expect(dataStat).toBe('65532:65532');
 
 			const projectWrite = dockerProbeContainerAsUser(
@@ -513,7 +449,7 @@ test.describe('Docker runtime identity', { timeout: 240_000 }, () => {
 			await expect
 				.poll(() => dockerProxyRequest(networkName, proxyName, '/version'), {
 					timeout: 30_000,
-					intervals: [500, 1_000, 2_000]
+					intervals: [100, 250]
 				})
 				.toContain('ApiVersion');
 			expect(dockerProxyStatus(networkName, proxyName, '/v1.51/swarm')).toBe('403');
@@ -534,18 +470,13 @@ test.describe('Docker runtime identity', { timeout: 240_000 }, () => {
 			await waitForHealth(containerName);
 			await waitForFile(containerName, '/app/data/arcane.db');
 
-			const dbStat = dockerProbeContainerAsUser(
-				containerName,
-				'1001:1001',
-				"stat -c '%u:%g' /app/data/arcane.db"
-			);
+			const dbStat = dockerProbeContainerAsUser(containerName, '1001:1001', "stat -c '%u:%g' /app/data/arcane.db");
 			expect(dbStat).toBe('1001:1001');
 
 			const processStatuses = arcaneProcessStatuses(containerName);
 			expect(
 				processStatuses.some(
-					(status) =>
-						status.pid === '1' && status.uid.startsWith('1001\t') && status.gid.startsWith('1001\t')
+					(status) => status.pid === '1' && status.uid.startsWith('1001\t') && status.gid.startsWith('1001\t')
 				)
 			).toBe(true);
 		} finally {

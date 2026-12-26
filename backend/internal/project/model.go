@@ -92,6 +92,7 @@ type (
 		PreDeployEnv           *string    `json:"preDeployEnv,omitempty" gorm:"column:pre_deploy_env"`                  // KEY=VALUE lines, one per line; same format as .env files
 		PreDeployExtraMounts   *string    `json:"preDeployExtraMounts,omitempty" gorm:"column:pre_deploy_extra_mounts"` // docker -v style "src:tgt[:ro|:rw]" entries, one per line
 		EnvContent             *string    `json:"envContent,omitempty" gorm:"column:env_content"`
+		AppliedEnvContent      *string    `json:"-" gorm:"column:applied_env_content"`
 		PreDeployLastRunAt     *time.Time `json:"preDeployLastRunAt,omitempty" gorm:"column:pre_deploy_last_run_at" sortable:"true"`
 		PreDeployLastRunStatus *string    `json:"preDeployLastRunStatus,omitempty" gorm:"column:pre_deploy_last_run_status" sortable:"true"` // "success" | "failed" | "timeout"
 		PreDeployLastRunOutput *string    `json:"preDeployLastRunOutput,omitempty" gorm:"column:pre_deploy_last_run_output"`                 // truncated stdout+stderr
@@ -114,6 +115,7 @@ type (
 		// "deploy" is the original pull direction).
 		Mode                string               `json:"mode" gorm:"column:mode;default:'deploy'" sortable:"true" search:"mode,backup,deploy,direction"`
 		BackupDirectory     string               `json:"backupDirectory" gorm:"column:backup_directory" sortable:"true" search:"backup,directory,destination,folder"`
+		CommitMessage       string               `json:"commitMessage" gorm:"column:commit_message;not null;default:''"`
 		RedeployPolicy      string               `json:"redeployPolicy" gorm:"column:redeploy_policy;not null;default:'running'"`
 		BackupPaths         database.StringSlice `json:"backupPaths" gorm:"column:backup_paths;type:text"`
 		SyncInterval        int                  `json:"syncInterval" sortable:"true" search:"interval,frequency,schedule,cron,minutes"` // in minutes

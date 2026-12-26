@@ -19,17 +19,16 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
-	mobyContainer "github.com/moby/moby/api/types/container"
-	mobyClient "github.com/moby/moby/client"
 	"go.uber.org/fx"
 	"gorm.io/gorm"
 
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyClient "github.com/moby/moby/client"
+
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/builds/api"
 	"kit.getarcane.app/builds/pkg/contextsource"
-	buildtypes "kit.getarcane.app/builds/types"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/capture"
 	"kit.getarcane.app/concurrency"
@@ -37,7 +36,6 @@ import (
 	gitkit "kit.getarcane.app/git"
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/refs"
-	updatertypes "kit.getarcane.app/updater/types"
 
 	"getarcane.dev/arcane/v3/internal/build/children/workspace"
 	"getarcane.dev/arcane/v3/internal/common"
@@ -66,7 +64,7 @@ type (
 		gitRepository   *gitrepoInternal.GitRepositoryService
 		eventService    *eventInternal.EventService
 		workspace       *workspace.Service
-		builder         buildtypes.Builder
+		builder         api.Builder
 		gitProbeFn      func(context.Context, string, git.AuthConfig) error
 		gitCloneFn      func(context.Context, string, string, git.AuthConfig) (string, error)
 		gitCleanupFn    func(string) error
@@ -90,11 +88,19 @@ type (
 	}
 
 	SourceRebuildOptions struct {
-		Progress io.Writer
-		User     *types.Actor
+		RecordSource func(context.Context, string, mobyClient.ImageInspectResult, SourceCheck)
+		Progress     io.Writer
+		User         *types.Actor
 		// ScanCurrent gates an already-current image whatever its containers run, for callers
 		// that know they move older containers onto it.
 		ScanCurrent bool
+	}
+
+	sourceBuildCacheKey struct{}
+
+	sourceBuild struct {
+		source *contextsource.GitBuildContextSource
+		tags   []string
 	}
 
 	SourceCheck struct {
@@ -129,7 +135,7 @@ func NewBuildService(p BuildServiceParams) (*BuildService, error) {
 		workspace:       workspace.NewService(p.LocalSettings),
 	}
 
-	// registry.ContainerRegistryService already implements buildtypes.RegistryAuthProvider,
+	// registry.ContainerRegistryService already implements api.RegistryAuthProvider,
 	// so the builder consumes it directly instead of through forwarding methods on BuildService.
 	builder, err := api.NewService(api.Config{
 		SettingsProvider:     svc,
@@ -144,9 +150,9 @@ func NewBuildService(p BuildServiceParams) (*BuildService, error) {
 	return svc, nil
 }
 
-func (s *BuildService) BuildSettings() buildtypes.BuildSettings {
+func (s *BuildService) BuildSettings() api.BuildSettings {
 	localSettings := s.settings.GetSettingsConfig()
-	return buildtypes.BuildSettings{
+	return api.BuildSettings{
 		DepotProjectID:   localSettings.DepotProjectId.Value,
 		DepotToken:       localSettings.DepotToken.Value,
 		BuildProvider:    localSettings.BuildProvider.Value,
@@ -159,12 +165,12 @@ func (
 ) BuildImage(
 	ctx context.Context,
 	environmentID string,
-	req buildtypes.BuildRequest,
+	req types.BuildRequest,
 	progressWriter io.Writer,
 	serviceName string,
 	user *types.Actor,
 ) (
-	*buildtypes.BuildResult,
+	*api.BuildResult,
 	error,
 ) {
 	permissions, _ := middleware.PermissionsFromContext(ctx)
@@ -201,7 +207,7 @@ func (
 		}
 	}()
 	var (
-		result *buildtypes.BuildResult
+		result *api.BuildResult
 		err    error
 	)
 
@@ -209,7 +215,7 @@ func (
 		err = resolveErr
 	} else {
 		cleanupResolvedContext = cleanupFn
-		result, err = s.builder.BuildImage(ctx, resolvedReq, writer, serviceName)
+		result, err = s.builder.BuildImage(ctx, api.BuildRequest(resolvedReq), writer, serviceName)
 	}
 
 	completedAt := time.Now()
@@ -249,7 +255,7 @@ func (
 	return result, err
 }
 
-func (s *BuildService) logBuildFailureEvent(ctx context.Context, environmentID string, req buildtypes.BuildRequest, serviceName, buildRecordID string, err error, user *types.Actor) {
+func (s *BuildService) logBuildFailureEvent(ctx context.Context, environmentID string, req types.BuildRequest, serviceName, buildRecordID string, err error, user *types.Actor) {
 	if err == nil {
 		return
 	}
@@ -311,18 +317,18 @@ func (s *BuildService) effectiveBuildProvider(provider string) string {
 
 func (s *BuildService) resolveBuildRequest(
 	ctx context.Context,
-	req buildtypes.BuildRequest,
+	req types.BuildRequest,
 	progressWriter io.Writer,
 	serviceName string,
 	buildRecordID string,
-) (buildtypes.BuildRequest, func() error, error) {
+) (types.BuildRequest, func() error, error) {
 	source, ok, err := contextsource.ParseGitBuildContextSource(req.ContextDir)
 	if err != nil {
-		return buildtypes.BuildRequest{}, func() error { return nil }, err
+		return types.BuildRequest{}, func() error { return nil }, err
 	}
 	if !ok || source == nil {
 		if gitkit.IsSupportedRepositoryURL(req.ContextDir) {
-			return buildtypes.BuildRequest{}, func() error { return nil }, fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
+			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
 		}
 		return req, func() error { return nil }, nil
 	}
@@ -331,7 +337,7 @@ func (s *BuildService) resolveBuildRequest(
 
 	authConfig, matchedRepository, err := s.resolveGitBuildAuth(ctx, source.RepositoryURL)
 	if err != nil {
-		return buildtypes.BuildRequest{}, func() error { return nil }, err
+		return types.BuildRequest{}, func() error { return nil }, err
 	}
 	if matchedRepository {
 		writeBuildProgressStatus(ctx, progressWriter, serviceName, "using saved git credentials for "+source.RepositoryURL)
@@ -339,32 +345,32 @@ func (s *BuildService) resolveBuildRequest(
 	if gitkit.RequiresRemoteProbe(source.RepositoryURL) {
 		writeBuildProgressStatus(ctx, progressWriter, serviceName, "verifying remote git repository "+source.RepositoryURL)
 		if probeGitContextErr := s.gitProbeFn(ctx, source.RepositoryURL, authConfig); probeGitContextErr != nil {
-			return buildtypes.BuildRequest{}, func() error { return nil }, fmt.Errorf("failed to verify remote git repository %q: %w", source.RepositoryURL, probeGitContextErr)
+			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("failed to verify remote git repository %q: %w", source.RepositoryURL, probeGitContextErr)
 		}
 	}
 
 	repoPath, err := s.gitCloneFn(ctx, source.RepositoryURL, source.Ref, authConfig)
 	if err != nil {
-		return buildtypes.BuildRequest{}, func() error { return nil }, err
+		return types.BuildRequest{}, func() error { return nil }, err
 	}
 
 	contextDir := repoPath
 	if source.Subdir != "" {
 		if validatePathErr := git.ValidatePath(repoPath, filepath.FromSlash(source.Subdir)); validatePathErr != nil {
 			_ = s.cleanupGitContext(repoPath)
-			return buildtypes.BuildRequest{}, func() error { return nil }, fmt.Errorf("invalid git build context subdir: %w", validatePathErr)
+			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("invalid git build context subdir: %w", validatePathErr)
 		}
 		contextDir = filepath.Join(repoPath, filepath.FromSlash(source.Subdir))
 	}
 
-	entry, err := acfs.Root{Path: repoPath}.Stat(ctx, path.Join("/", source.Subdir), acfstypes.StatOptions{FollowFinal: true})
+	entry, err := acfs.Root{Path: repoPath}.Stat(ctx, path.Join("/", source.Subdir), acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		_ = s.cleanupGitContext(repoPath)
-		return buildtypes.BuildRequest{}, func() error { return nil }, fmt.Errorf("failed to stat resolved git build context: %w", err)
+		return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("failed to stat resolved git build context: %w", err)
 	}
 	if !entry.IsDirectory {
 		_ = s.cleanupGitContext(repoPath)
-		return buildtypes.BuildRequest{}, func() error { return nil }, errors.New("resolved git build context is not a directory")
+		return types.BuildRequest{}, func() error { return nil }, errors.New("resolved git build context is not a directory")
 	}
 
 	writeBuildProgressStatus(ctx, progressWriter, serviceName, "using remote build context "+source.Raw)
@@ -383,7 +389,7 @@ func (s *BuildService) resolveBuildRequest(
 		labels[imageref.SourceBuildLabel] = buildRecordID
 	}
 
-	return buildtypes.BuildRequest{ //exhaustruct:enforce
+	return types.BuildRequest{ //exhaustruct:enforce
 		BuildArgs:        req.BuildArgs,
 		Labels:           labels,
 		Ulimits:          req.Ulimits,
@@ -426,6 +432,32 @@ func (s *BuildService) resolveGitBuildAuth(ctx context.Context, rawURL string) (
 	return authConfig, true, nil
 }
 
+// WithSourceBuildCache shares build lookups across the passes of one container inventory.
+func WithSourceBuildCache(ctx context.Context) context.Context {
+	if ctx.Value(sourceBuildCacheKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sourceBuildCacheKey{}, &cache.Cache[string, sourceBuild]{CacheMisses: true})
+}
+
+func (s *BuildService) loadSourceBuild(ctx context.Context, buildID string) (sourceBuild, bool, error) {
+	load := func(id string) (sourceBuild, bool, error) {
+		var build ImageBuild
+		if err := s.db.WithContext(ctx).Select("context_dir", "tags").Where("id = ? AND status = ?", id, ImageBuildStatusSuccess).Limit(1).Find(&build).Error; err != nil {
+			return sourceBuild{}, false, fmt.Errorf("failed to load source build: %w", err)
+		}
+		source, isGit, err := contextsource.ParseGitBuildContextSource(build.ContextDir)
+		if err != nil || !isGit {
+			return sourceBuild{}, false, nil
+		}
+		return sourceBuild{source: source, tags: build.Tags}, true, nil
+	}
+	if builds, ok := ctx.Value(sourceBuildCacheKey{}).(*cache.Cache[string, sourceBuild]); ok {
+		return builds.GetOrLoad(buildID, load)
+	}
+	return load(buildID)
+}
+
 // SourceBuild returns the Git source of the successful build that labels name when imageRef
 // is one of that build's tags. Images that only inherit a stamped base's labels have none.
 func (s *BuildService) SourceBuild(ctx context.Context, imageRef string, labels map[string]string) (*contextsource.GitBuildContextSource, bool, error) {
@@ -433,23 +465,22 @@ func (s *BuildService) SourceBuild(ctx context.Context, imageRef string, labels 
 	if revision == "" || buildID == "" {
 		return nil, false, nil
 	}
-	var build ImageBuild
-	if err := s.db.WithContext(ctx).Omit("output").Where("id = ? AND status = ?", buildID, ImageBuildStatusSuccess).Limit(1).Find(&build).Error; err != nil {
-		return nil, false, fmt.Errorf("failed to load source build: %w", err)
+	build, found, err := s.loadSourceBuild(ctx, buildID)
+	if err != nil || !found {
+		return nil, false, err
 	}
 	wanted := refs.NormalizeImageUpdateRef(imageRef)
-	source, isGit, err := contextsource.ParseGitBuildContextSource(build.ContextDir)
-	if err != nil || !isGit || wanted == "" || !slices.ContainsFunc(build.Tags, func(tag string) bool { return refs.NormalizeImageUpdateRef(tag) == wanted }) {
+	if wanted == "" || !slices.ContainsFunc(build.tags, func(tag string) bool { return refs.NormalizeImageUpdateRef(tag) == wanted }) {
 		return nil, false, nil
 	}
-	return source, true, nil
+	return build.source, true, nil
 }
 
 // TagPolicy returns the update selection policy of a container running imageRef. A tag of a
 // Git build recorded here updates by rebuilding from its source, so it keeps digest selection.
-func (s *BuildService) TagPolicy(ctx context.Context, imageRef string, labels map[string]string) updatertypes.Policy {
+func (s *BuildService) TagPolicy(ctx context.Context, imageRef string, labels map[string]string) updater.Policy {
 	policy := updater.DefaultLabelPolicy().TagPolicy(labels)
-	if labels[imageref.SourceBuildLabel] == "" || policy == (updatertypes.Policy{}) {
+	if labels[imageref.SourceBuildLabel] == "" || policy == (updater.Policy{}) {
 		return policy
 	}
 	_, found, err := s.SourceBuild(ctx, imageRef, labels)
@@ -459,7 +490,7 @@ func (s *BuildService) TagPolicy(ctx context.Context, imageRef string, labels ma
 	if !found {
 		return policy
 	}
-	return updatertypes.Policy{Strategy: "digest", Constraint: "", TagPattern: ""}
+	return updater.Policy{Strategy: "digest", Constraint: "", TagPattern: ""}
 }
 
 func (s *BuildService) CheckSource(ctx context.Context, imageRef string, labels map[string]string) (SourceCheck, error) {
@@ -492,6 +523,9 @@ func (s *BuildService) RebuildFromSource(
 	options SourceRebuildOptions,
 ) (handled bool, err error) {
 	inspect := func(ref string) (mobyClient.ImageInspectResult, error) {
+		if common.HasDotSegment(ref) {
+			return mobyClient.ImageInspectResult{}, common.ErrDotSegmentReference
+		}
 		return s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 			return dockerClient.ImageInspect(ctx, ref)
 		})
@@ -531,7 +565,11 @@ func (s *BuildService) RebuildFromSource(
 		return check.Tracked, err
 	}
 	if !check.HasUpdate {
-		return true, s.gateSourceImage(ctx, imageRef, replaced.ID, options, true)
+		err = s.gateSourceImage(ctx, imageRef, replaced.ID, options, true)
+		if err == nil && options.RecordSource != nil {
+			options.RecordSource(ctx, imageRef, replaced, check)
+		}
+		return true, err
 	}
 
 	var build ImageBuild
@@ -546,7 +584,7 @@ func (s *BuildService) RebuildFromSource(
 		})
 	})
 	defer s.holdReplacedImage(ctx, imageRef, replaced.ID)()
-	result, err := s.BuildImage(ctx, build.EnvironmentID, buildtypes.BuildRequest{ //exhaustruct:enforce
+	result, err := s.BuildImage(ctx, build.EnvironmentID, types.BuildRequest{ //exhaustruct:enforce
 		BuildArgs:        build.BuildArgs.ToStringMap(),
 		Labels:           build.Labels.ToStringMap(),
 		Ulimits:          build.Ulimits.ToStringMap(),
@@ -582,13 +620,23 @@ func (s *BuildService) RebuildFromSource(
 	if err != nil {
 		return true, fmt.Errorf("failed to inspect rebuilt image: %w", err)
 	}
-	if rebuilt.ID == replaced.ID {
-		return true, s.gateSourceImage(ctx, imageRef, rebuilt.ID, options, true)
+	current := rebuilt.ID == replaced.ID
+	if err = s.gateSourceImage(ctx, imageRef, rebuilt.ID, options, current); err != nil {
+		if !current {
+			s.restoreReplacedImage(ctx, tags, replaced.ID, rebuilt.ID)
+		}
+		return true, err
 	}
-	if err = s.gateSourceImage(ctx, imageRef, rebuilt.ID, options, false); err != nil {
-		s.restoreReplacedImage(ctx, tags, replaced.ID, rebuilt.ID)
+	if options.RecordSource != nil {
+		// The Git head may have moved while the build was running.
+		fresh, checkErr := s.CheckSource(ctx, imageRef, kit.FromPtr(rebuilt.Config).Labels)
+		if checkErr != nil {
+			slog.WarnContext(ctx, "failed to check rebuilt image source", "imageRef", imageRef, "error", checkErr)
+		} else if fresh.Tracked {
+			options.RecordSource(ctx, imageRef, rebuilt, fresh)
+		}
 	}
-	return true, err
+	return true, nil
 }
 
 // gateSourceImage holds the image a source rebuild leaves on imageRef to the update gate. An
@@ -777,7 +825,7 @@ func (s *BuildService) GetImageBuildByID(ctx context.Context, environmentID, bui
 	return new(buildToRecord(build, true)), nil
 }
 
-func (s *BuildService) createBuildRecord(ctx context.Context, environmentID string, req buildtypes.BuildRequest, user *types.Actor) (*ImageBuild, error) {
+func (s *BuildService) createBuildRecord(ctx context.Context, environmentID string, req types.BuildRequest, user *types.Actor) (*ImageBuild, error) {
 	buildArgs := database.JSONFromMap(req.BuildArgs)
 	labels := database.JSONFromMap(req.Labels)
 	ulimits := database.JSONFromMap(req.Ulimits)
@@ -846,7 +894,9 @@ func (s *BuildService) completeBuildRecord(
 		"provider":         provider,
 	}
 
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return s.db.WithContext(writeCtx).Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&ImageBuild{}).Where("id = ?", buildID).Updates(updates)
 		if result.Error != nil {
 			return fmt.Errorf("failed to update build record: %w", result.Error)
@@ -872,15 +922,24 @@ func (s *BuildService) PruneHistory(ctx context.Context, retentionDays int) (int
 	expired := s.db.WithContext(ctx).Model(&ImageBuild{}).
 		Where("status IN ?", []ImageBuildStatus{ImageBuildStatusSuccess, ImageBuildStatusFailed}).
 		Where("COALESCE(completed_at, updated_at, created_at) < ?", time.Now().Add(-time.Duration(retentionDays)*24*time.Hour))
-	for _, image := range stamped.Items {
-		if len(image.RepoTags) > 0 {
-			expired = expired.Where("id <> ?", image.Labels[imageref.SourceBuildLabel])
-		}
-	}
 	var buildIDs []string
 	if err = expired.Pluck("id", &buildIDs).Error; err != nil {
 		return 0, fmt.Errorf("failed to find builds older than retention window: %w", err)
 	}
+	if len(buildIDs) == 0 {
+		return 0, nil
+	}
+
+	protected := make(map[string]struct{}, len(stamped.Items))
+	for _, image := range stamped.Items {
+		if len(image.RepoTags) > 0 {
+			protected[image.Labels[imageref.SourceBuildLabel]] = struct{}{}
+		}
+	}
+	buildIDs = slices.DeleteFunc(buildIDs, func(id string) bool {
+		_, keep := protected[id]
+		return keep
+	})
 
 	var deleted int64
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

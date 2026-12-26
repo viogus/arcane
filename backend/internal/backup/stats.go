@@ -12,6 +12,7 @@ import (
 	mobyClient "github.com/moby/moby/client"
 
 	"getarcane.dev/arcane/v3/internal/database"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 )
 
@@ -50,13 +51,16 @@ func (e *Engine) Stats(ctx context.Context) ([]RepositoryStats, error) {
 	return stats, nil
 }
 
-func (e *Engine) RefreshStats(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, password string) error {
+func (e *Engine) RefreshStats(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, access RepositoryAccess) error {
+	if e.backupsDisabled {
+		return rustic.ErrDisabled
+	}
 	ctx, release, err := e.TryHoldRepository(ctx, repository.ID)
 	if err != nil {
 		return err
 	}
 	defer release()
-	info, err := e.runContainer(ctx, dockerClient, repository, password, []string{"repoinfo", "--json"})
+	info, err := e.runContainer(ctx, dockerClient, repository, access.Password, []string{"repoinfo", "--json"})
 	if err != nil && strings.Contains(err.Error(), rusticRepositoryMissingMessage) {
 		if deleteErr := e.db.WithContext(ctx).Where("id = ?", repository.ID).Delete(&RepositoryStats{}).Error; deleteErr != nil {
 			return fmt.Errorf("failed to clear backup repository stats: %w", deleteErr)
@@ -70,9 +74,12 @@ func (e *Engine) RefreshStats(ctx context.Context, dockerClient *mobyClient.Clie
 	if decodeErr := json.Unmarshal([]byte(info), &decoded); decodeErr != nil {
 		return fmt.Errorf("failed to decode backup repository info: %w", decodeErr)
 	}
-	snapshots, err := e.ListSnapshots(ctx, dockerClient, repository, password)
-	if err != nil {
-		return fmt.Errorf("failed to list backup repository snapshots: %w", err)
+	snapshots := access.Snapshots
+	if snapshots == nil {
+		snapshots, err = e.ListSnapshots(ctx, dockerClient, repository, access.Password)
+		if err != nil {
+			return fmt.Errorf("failed to list backup repository snapshots: %w", err)
+		}
 	}
 	var stored, raw, logical int64
 	for _, file := range decoded.Files.Repo {
@@ -131,7 +138,7 @@ func (e *Engine) refreshQueuedStats(id string) {
 	defer cancel()
 	stop := context.AfterFunc(e.ctx, cancel)
 	defer stop()
-	err := e.RefreshStats(ctx, queued.client, queued.repository, queued.password)
+	err := e.RefreshStats(ctx, queued.client, queued.repository, RepositoryAccess{Password: queued.password})
 	switch {
 	case errors.Is(err, ErrRepositoryBusy):
 		e.mu.Lock()

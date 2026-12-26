@@ -2,6 +2,7 @@ import { toast } from 'svelte-sonner';
 
 import { markActivityToastShown } from '#lib/components/activity/activity-completion-toasts.js';
 import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
+import { m } from '#lib/paraglide/messages.js';
 import { isSessionCancelledError, runWithActivityBatchId } from '#lib/services/api-service.js';
 import { activityStore } from '#lib/stores/activity.store.svelte.js';
 import type { Activity } from '#lib/types/activity.js';
@@ -11,6 +12,7 @@ import { activityToastOptions, extractActivityId } from '#lib/utils/activity-toa
 import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 import { parseEnvironmentRowKey, parseRowKey } from '#lib/utils/environments.js';
 import { streamCacheBuster } from '#lib/utils/streaming.js';
+import type { TableBulkActionConfig } from '#lib/utils/table-action-types.js';
 import { tryCatch } from '#lib/utils/try-catch.js';
 
 export interface BulkOperationMessages {
@@ -162,10 +164,14 @@ export type BulkConfirmAndRunOptions<T> = Omit<RunBulkOperationOptions<T>, 'run'
 		message: string;
 		confirmLabel: string;
 		destructive?: boolean;
+		button?: ConfirmDialogOptions['confirm']['button'];
 		checkboxes?: BulkConfirmCheckbox[];
 	};
 
-function rowRunner<T>(options: BulkConfirmRun<T>, checkboxStates: Record<string, boolean>): (key: string) => Promise<T> {
+function rowRunner<T>(
+	options: BulkConfirmRun<T>,
+	checkboxStates: Record<string, boolean>
+): (key: string) => Promise<T> {
 	if ('runInEnvironment' in options) {
 		return (key) => {
 			const { id, environmentId } = parseEnvironmentRowKey(key);
@@ -175,6 +181,25 @@ function rowRunner<T>(options: BulkConfirmRun<T>, checkboxStates: Record<string,
 	return (key) => options.run(parseRowKey(key).id, checkboxStates);
 }
 
+/** The confirmation and result wording for removing the selected rows one at a time. */
+export function bulkRemoveOptions(ids: string[], resource: string) {
+	const selected = `${ids.length} ${resource}(s)`;
+	return {
+		ids,
+		title: m.common_remove_title({ resource: selected }),
+		message: m.common_remove_message({ resource: selected }),
+		confirmLabel: m.common_remove(),
+		destructive: true,
+		messages: {
+			success: (count: number) => m.common_delete_success({ resource: `${count} ${resource}(s)` }),
+			partial: (_success: number, _total: number, failed: number) =>
+				m.common_delete_failed({ resource: `${failed} items` }),
+			failure: () => m.common_delete_failed({ resource: `${ids.length} items` })
+		},
+		sequential: true
+	};
+}
+
 export function bulkConfirmAndRun<T>(options: BulkConfirmAndRunOptions<T>): void {
 	const {
 		ids,
@@ -182,6 +207,7 @@ export function bulkConfirmAndRun<T>(options: BulkConfirmAndRunOptions<T>): void
 		message,
 		confirmLabel,
 		destructive = false,
+		button,
 		checkboxes,
 		messages,
 		setLoading,
@@ -202,6 +228,7 @@ export function bulkConfirmAndRun<T>(options: BulkConfirmAndRunOptions<T>): void
 		confirm: {
 			label: confirmLabel,
 			destructive,
+			button,
 			action: async (checkboxStates) => {
 				await runBulkOperation({
 					ids,
@@ -221,11 +248,36 @@ export function bulkConfirmAndRun<T>(options: BulkConfirmAndRunOptions<T>): void
 	});
 }
 
+/** Confirms and runs one of a table's configured bulk actions. */
+export function bulkConfirmTableAction<TLoadingKey extends string>(
+	ids: string[],
+	config: TableBulkActionConfig<TLoadingKey>,
+	table: {
+		setLoading: (key: TLoadingKey, loading: boolean) => void;
+		onComplete: () => void | Promise<unknown>;
+		clearSelection: () => void;
+	}
+): void {
+	bulkConfirmAndRun({
+		ids,
+		title: config.title(ids.length),
+		message: config.message(ids.length),
+		confirmLabel: config.label,
+		destructive: config.destructive ?? false,
+		runInEnvironment: (id, environmentId) => config.run(id, environmentId),
+		messages: { success: config.success, partial: config.partial, failure: config.failure },
+		setLoading: (loading) => table.setLoading(config.loadingKey, loading),
+		onComplete: () => table.onComplete(),
+		clearSelection: table.clearSelection
+	});
+}
+
 export interface ConfirmAndRunOptions<T> {
 	title: string;
 	message: string;
 	confirmLabel: string;
 	destructive?: boolean;
+	button?: ConfirmDialogOptions['confirm']['button'];
 	setLoading?: (loading: boolean) => void;
 	run: (checkboxStates: Record<string, boolean>) => Promise<T>;
 	failureMessage: string;
@@ -238,6 +290,7 @@ export function confirmAndRun<T>({
 	message,
 	confirmLabel,
 	destructive = false,
+	button,
 	setLoading,
 	run,
 	failureMessage,
@@ -251,6 +304,7 @@ export function confirmAndRun<T>({
 		confirm: {
 			label: confirmLabel,
 			destructive,
+			button,
 			action: async (checkboxStates) => {
 				// Flip loading before awaiting `run`, not after: these back row
 				// spinners, and the request is the part worth showing progress for.

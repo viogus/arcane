@@ -13,8 +13,8 @@ import (
 
 	composeloader "github.com/compose-spec/compose-go/v2/loader"
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
-	"github.com/samber/mo"
 
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	"kit.getarcane.app/fs"
 
@@ -359,7 +359,7 @@ func ParseComposeServices(ctx context.Context, composeContent string) []string {
 }
 
 func ResolveTemplateIconURL(ctx context.Context, composeContent, envContent string) *string {
-	if strings.TrimSpace(composeContent) == "" {
+	if !strings.Contains(composeContent, arcaneBlockKey) {
 		return nil
 	}
 
@@ -406,5 +406,5 @@ func ResolveTemplateIconURL(ctx context.Context, composeContent, envContent stri
 	}
 
 	icon, _, _, _ := parseArcaneBlock(ctx, project.Extensions[arcaneBlockKey])
-	return mo.EmptyableToOption(strings.TrimSpace(icon.Icon)).ToPointer()
+	return kit.NonZeroPtr(strings.TrimSpace(icon.Icon))
 }

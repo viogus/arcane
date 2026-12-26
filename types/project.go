@@ -13,10 +13,9 @@ import (
 
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/go-units"
+
 	mobyRegistry "github.com/moby/moby/api/types/registry"
 	mobyClient "github.com/moby/moby/client"
-
-	buildtypes "kit.getarcane.app/builds/types"
 )
 
 type (
@@ -578,10 +577,9 @@ type (
 	}
 
 	ComposeImageOperations struct {
-		Exists        func(context.Context, string) (bool, error)
-		LastTagged    func(context.Context, string) (time.Time, error)
+		Inspect       func(context.Context, string) (exists bool, lastTagged time.Time, err error)
 		Pull          func(context.Context, string, io.Writer) error
-		Build         func(context.Context, buildtypes.BuildRequest, io.Writer, string) error
+		Build         func(context.Context, BuildRequest, io.Writer, string) error
 		BuildProvider string
 	}
 
@@ -628,6 +626,7 @@ type (
 		AuthConfigs map[string]mobyRegistry.AuthConfig
 		ComposeTarget
 		WaitTimeout     time.Duration
+		ImagesPrepared  bool
 		RemoveOrphans   bool
 		ForceRecreate   bool
 		RecreateVolumes bool
@@ -665,8 +664,6 @@ type (
 	ComposeCoordinator interface {
 		Deploy(ctx context.Context, request ComposeDeployment) (*composeTypes.Project, error)
 		UpdateServices(ctx context.Context, request ComposeServiceUpdate) error
-		PullServices(ctx context.Context, model *composeTypes.Project, services []string, operations ComposeImageOperations, progress io.Writer) error
-		EnsureImagesPresent(ctx context.Context, model *composeTypes.Project, progress io.Writer, operations ComposeImageOperations) error
 		BuildServices(ctx context.Context, projectID string, model *composeTypes.Project, options ProjectBuildOptions, progress io.Writer, operations ComposeImageOperations) error
 	}
 

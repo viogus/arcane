@@ -12,6 +12,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/image/children/patch"
 	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
 	vulnerabilityInternal "getarcane.dev/arcane/v3/internal/vulnerability"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/types/v3"
 )
 
@@ -23,7 +24,7 @@ func (s *ImageService) patchScheduledImage(ctx context.Context, target patch.Tar
 			return patchSlot{}, fmt.Errorf("refresh %s: %w", target.ImageName, err)
 		}
 		if id != target.Previous.OriginalImageID {
-			scan, err = s.vulnerabilityService.ScanImageAndWait(ctx, types.LocalDockerEnvironmentID, id, types.SystemUser)
+			scan, err = s.vulnerabilityService.ScanImageAndWait(ctx, envcontext.EnvironmentIDOrDefault(ctx), id, types.SystemUser)
 			if err != nil {
 				return patchSlot{}, fmt.Errorf("scan upstream image: %w", err)
 			}

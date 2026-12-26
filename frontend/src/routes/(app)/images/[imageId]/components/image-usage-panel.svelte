@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 	import { DetailSection } from '#lib/components/resource-detail/index.js';
 	import ResourceName from '#lib/components/resource-name.svelte';
@@ -11,7 +12,12 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { containerInventoryQuery } from '#lib/query/containers.js';
 	import { projectListForEnvironmentQuery } from '#lib/query/projects.js';
-	import { swarmEnvironmentsQuery, swarmStackListQuery, swarmStatusQuery, swarmTaskListQuery } from '#lib/query/swarm.js';
+	import {
+		swarmEnvironmentsQuery,
+		swarmStackListQuery,
+		swarmStatusQuery,
+		swarmTaskListQuery
+	} from '#lib/query/swarm.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
 	import type { ContainerSummary } from '#lib/types/container.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
@@ -30,7 +36,7 @@
 	const containersQuery = createQuery(() => containerInventoryQuery(environmentId));
 
 	const usageGroups = $derived.by(() => {
-		const groups = new Map<string, { name: string; kind: 'compose' | 'swarm'; containers: ContainerSummary[] }>();
+		const groups = new SvelteMap<string, { name: string; kind: 'compose' | 'swarm'; containers: ContainerSummary[] }>();
 		for (const container of containersQuery.data?.data ?? []) {
 			if (container.imageId !== imageId) continue;
 			const name = getManagedByLabel(container.labels);
@@ -56,14 +62,17 @@
 		) ?? false
 	);
 	const projectsQuery = createQuery(() => ({
-		...projectListForEnvironmentQuery(environmentId, { pagination: { page: 1, limit: -1 }, filters: { archived: 'all' } }),
+		...projectListForEnvironmentQuery(environmentId, {
+			pagination: { page: 1, limit: -1 },
+			filters: { archived: 'all' }
+		}),
 		enabled:
 			canListProjects &&
 			(canResolveProjects || hasProjectContainerReadGrant) &&
 			usageGroups.some(([, group]) => group.kind === 'compose')
 	}));
 	const readableContainerProjects = $derived.by(() => {
-		const names = new Set<string>();
+		const names = new SvelteSet<string>();
 		if (!canListProjects || !hasProjectContainerReadGrant || !projectsQuery.isSuccess) return names;
 		for (const { id, composeName, dirName, name } of projectsQuery.data.data) {
 			if (!userHasPermission(userStore.current, 'containers:read', environmentId, { type: 'project', id })) continue;
@@ -76,7 +85,7 @@
 		return names;
 	});
 	const projectIdsByName = $derived.by(() => {
-		const idsByName = new Map<string, string | null>();
+		const idsByName = new SvelteMap<string, string | null>();
 		for (const { composeName, name, id } of projectsQuery.data?.data ?? []) {
 			const projectName = composeName || name;
 			const previousId = idsByName.get(projectName);
@@ -85,11 +94,11 @@
 		return idsByName;
 	});
 	const projectIdsByContainer = $derived.by(() => {
-		const projects = new Map<string, Set<string>>();
+		const projects = new SvelteMap<string, Set<string>>();
 		for (const project of projectsQuery.data?.data ?? []) {
 			for (const { containerId } of project.runtimeServices ?? []) {
 				if (!containerId) continue;
-				const ids = projects.get(containerId) ?? new Set<string>();
+				const ids = projects.get(containerId) ?? new SvelteSet<string>();
 				ids.add(project.id);
 				projects.set(containerId, ids);
 			}
@@ -140,11 +149,11 @@
 		enabled: swarmManagersQuery.isEnabled && swarmManagersQuery.isSuccess && swarmManagers.length > 0
 	}));
 	const matchingTaskIdsByManager = $derived.by(() => {
-		const matches = new Map<string, Set<string>>();
+		const matches = new SvelteMap<string, Set<string>>();
 		if (!swarmTasksQuery.isEnabled || !swarmTasksQuery.isSuccess) return matches;
 		for (const { id, environmentId: managerId } of swarmTasksQuery.data.data) {
 			if (!swarmTaskIds.has(id)) continue;
-			const taskIds = matches.get(managerId) ?? new Set<string>();
+			const taskIds = matches.get(managerId) ?? new SvelteSet<string>();
 			taskIds.add(id);
 			matches.set(managerId, taskIds);
 		}
@@ -165,7 +174,9 @@
 		),
 		enabled: !!stackEnvironment
 	}));
-	const swarmStackNames = $derived(new Set(swarmStacksQuery.isSuccess ? swarmStacksQuery.data.data.map(({ name }) => name) : []));
+	const swarmStackNames = $derived(
+		new Set(swarmStacksQuery.isSuccess ? swarmStacksQuery.data.data.map(({ name }) => name) : [])
+	);
 	const environmentParam = $derived(encodeURIComponent(environmentId));
 
 	function canReadContainer(container: ContainerSummary): boolean {
@@ -173,7 +184,8 @@
 		const composeName = container.labels?.[COMPOSE_PROJECT_LABEL]?.trim().toLowerCase();
 		return (
 			userHasPermission(userStore.current, 'containers:read', environmentId, { type: 'container', id: container.id }) ||
-			(!!name && userHasPermission(userStore.current, 'containers:read', environmentId, { type: 'container', id: name })) ||
+			(!!name &&
+				userHasPermission(userStore.current, 'containers:read', environmentId, { type: 'container', id: name })) ||
 			(!!composeName && readableContainerProjects.has(composeName))
 		);
 	}
@@ -198,7 +210,10 @@
 				name: encodeURIComponent(group.name)
 			});
 		}
-		if (!projectId || !userHasPermission(userStore.current, 'projects:read', environmentId, { type: 'project', id: projectId }))
+		if (
+			!projectId ||
+			!userHasPermission(userStore.current, 'projects:read', environmentId, { type: 'project', id: projectId })
+		)
 			return;
 		return resolve(`/(app)/projects/[projectId]?env=${environmentParam}`, { projectId });
 	}
@@ -218,13 +233,14 @@
 		{:else}
 			<div class="space-y-4">
 				{#each usageGroups as [key, group] (key)}
-					{@const kindLabel = group.kind === 'compose' ? m.compose() : m.swarm()}
-					{@const projectId = group.kind === 'compose' ? composeProjectId(group) : undefined}
-					{@const href = groupHref(group, projectId)}
+					{const kindLabel = $derived(group.kind === 'compose' ? m.compose() : m.swarm())}
+					{const projectId = $derived(group.kind === 'compose' ? composeProjectId(group) : undefined)}
+					{const href = $derived(groupHref(group, projectId))}
 					<div role="group" aria-label={`${group.name} (${kindLabel})`} class="rounded-lg border">
 						<div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b bg-muted/40 px-6 py-3">
 							<h4 class="min-w-0 font-semibold break-all">
 								{#if href}
+									<!-- oxvelte-disable-next-line svelte/no-navigation-without-resolve -- groupHref resolves both route types. -->
 									<a {href} class="inline-flex items-center gap-1.5 text-primary-text hover:underline">
 										{group.name}
 										<ArrowRightIcon class="size-4 shrink-0" aria-hidden="true" />
@@ -249,11 +265,13 @@
 								{#each group.containers as container (container.id)}
 									<Table.Row>
 										<Table.Cell class="break-all whitespace-normal">
-											{@const name = getContainerDisplayName(container)}
+											{const name = $derived(getContainerDisplayName(container))}
 											{#if canReadContainer(container)}
 												<ResourceName
 													{name}
-													href={resolve(`/(app)/containers/[containerId]?env=${environmentParam}`, { containerId: container.id })}
+													href={resolve(`/(app)/containers/[containerId]?env=${environmentParam}`, {
+														containerId: container.id
+													})}
 												/>
 											{:else}
 												{name}

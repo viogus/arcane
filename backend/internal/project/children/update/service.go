@@ -17,17 +17,15 @@ import (
 
 	"github.com/compose-spec/compose-go/v2/template"
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
-	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
 	"go.yaml.in/yaml/v4"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/pkg/utils/tagpolicy"
 	"kit.getarcane.app/updater/refs"
-	updatertypes "kit.getarcane.app/updater/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
@@ -62,11 +60,11 @@ type (
 	}
 
 	ImageChangeRequest struct {
-		Effective          *composeTypes.Project
-		Changes            map[string]updatertypes.ServiceImageChange
-		PinnedImages       map[string]string
-		BeforeComposeWrite func([]byte) error
-		ProjectPath        string
+		Effective    *composeTypes.Project
+		Changes      map[string]updater.ServiceImageChange
+		PinnedImages map[string]string
+		BeforeWrite  func(model *composeTypes.Project, services []string, compose []byte) error
+		ProjectPath  string
 	}
 
 	ImageEdits struct {
@@ -154,7 +152,7 @@ func (s *Service) Prepare(req RenameRequest) *types.ProjectRenameJournal {
 		NewName:    newName,
 		OldPath:    filepath.Clean(req.OldPath),
 		NewPath:    filepath.Clean(filepath.Join(req.ProjectsDirectory, newDirName)),
-		OldDirName: mo.PointerToOption(req.OldDirName).ToPointer(),
+		OldDirName: kit.PointerToOption(req.OldDirName).ToPointer(),
 		NewDirName: newDirName,
 		Phase:      types.ProjectRenameJournalPhaseStarted,
 		Volumes: func() []types.VolumeJournalVolume {
@@ -385,7 +383,7 @@ func PersistProjectServiceImages(ctx context.Context, projectPath, logical strin
 }
 
 func checkProjectServiceImagesSource(ctx context.Context, projectPath, logical string, original []byte) (os.FileMode, error) {
-	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, logical, acfstypes.StatOptions{})
+	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, logical, acfs.StatOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("inspect Compose source: %w", err)
 	}
@@ -433,7 +431,7 @@ func validateImageUpdateSource(node *yaml.Node) error {
 	return nil
 }
 
-func PrepareProjectServiceImages(source []byte, effective *composeTypes.Project, changes map[string]updatertypes.ServiceImageChange) (ImageEdits, error) {
+func PrepareProjectServiceImages(source []byte, effective *composeTypes.Project, changes map[string]updater.ServiceImageChange) (ImageEdits, error) {
 	var document yaml.Node
 	decoder := yaml.NewDecoder(bytes.NewReader(source))
 	if err := decoder.Decode(&document); err != nil {
@@ -520,7 +518,7 @@ func PrepareProjectServiceImages(source []byte, effective *composeTypes.Project,
 	}, nil
 }
 
-func imageFollowers(servicesNode *yaml.Node, effective *composeTypes.Project, changes map[string]updatertypes.ServiceImageChange, env map[string]string) []string {
+func imageFollowers(servicesNode *yaml.Node, effective *composeTypes.Project, changes map[string]updater.ServiceImageChange, env map[string]string) []string {
 	var followers []string
 	for i := 0; i+1 < len(servicesNode.Content); i += 2 {
 		name := servicesNode.Content[i].Value
@@ -601,13 +599,14 @@ func EnsureProjectEnvReadable(ctx context.Context, projectsDirectory, projectPat
 	)
 }
 
-func (s *Service) ImageChanges(ctx context.Context, effective *composeTypes.Project, servicesToUpdate []string, gitOpsManaged bool) (map[string]updatertypes.ServiceImageChange, error) {
+func (s *Service) ImageChanges(ctx context.Context, effective *composeTypes.Project, servicesToUpdate []string, gitOpsManaged bool) (map[string]updater.ServiceImageChange, error) {
 	policy := updater.DefaultLabelPolicy()
 	selected := projects.NormalizeBuildSelections(servicesToUpdate)
-	changes := make(map[string]updatertypes.ServiceImageChange)
+	changes := make(map[string]updater.ServiceImageChange)
+	tagsByRepository := make(map[string][]string)
 	for _, key := range effective.ServiceNames() {
 		service := effective.Services[key]
-		if !projects.ServiceSelected(selected, key) || imageref.IsUpdateCheckDisabled(service.Labels) {
+		if !projects.ServiceSelected(selected, key) || imageref.IsUpdateCheckDisabled(service.Labels) || projects.NormalizePullPolicy(service.PullPolicy) == composeTypes.PullPolicyNever {
 			continue
 		}
 		configuredPolicy := policy.TagPolicy(service.Labels)
@@ -632,7 +631,7 @@ func (s *Service) ImageChanges(ctx context.Context, effective *composeTypes.Proj
 		case refs.IsDigestPinnedReference(service.Image) || refs.IsImageIDLikeReference(service.Image):
 			return nil, fmt.Errorf("service %s has an immutable image reference", service.Name)
 		}
-		parsed, tags, err := s.imageTags(ctx, service.Name, service.Image)
+		parsed, tags, err := s.imageTags(ctx, service.Name, service.Image, tagsByRepository)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +640,7 @@ func (s *Service) ImageChanges(ctx context.Context, effective *composeTypes.Proj
 			return nil, fmt.Errorf("select service %s image tag: %w", service.Name, err)
 		}
 		if selected != parsed.Tag {
-			changes[key] = updatertypes.ServiceImageChange{
+			changes[key] = updater.ServiceImageChange{
 				ExpectedRef: service.Image,
 				TargetRef:   parsed.RegistryHost + "/" + parsed.Repository + ":" + selected,
 			}
@@ -696,12 +695,15 @@ func (s *Service) ApplyImageChanges(ctx context.Context, req ImageChangeRequest)
 		if _, sourceErr := checkProjectServiceImagesSource(ctx, projectPath, logical, original); sourceErr != nil {
 			return nil, sourceErr
 		}
+		effective = updated
 		envContent = content
 	}
+	var compose []byte
 	if !bytes.Equal(original, edits.Compose) {
-		if captureErr := req.BeforeComposeWrite(edits.Compose); captureErr != nil {
-			return nil, captureErr
-		}
+		compose = edits.Compose
+	}
+	if beforeErr := req.BeforeWrite(effective, services, compose); beforeErr != nil {
+		return nil, beforeErr
 	}
 	if len(edits.Env) > 0 {
 		if persistErr := s.persistEnv(ctx, projectPath, envContent); persistErr != nil {
@@ -714,7 +716,7 @@ func (s *Service) ApplyImageChanges(ctx context.Context, req ImageChangeRequest)
 	return services, nil
 }
 
-func (s *Service) followerImages(ctx context.Context, effective, updated *composeTypes.Project, changes map[string]updatertypes.ServiceImageChange, edits ImageEdits) ([]string, error) {
+func (s *Service) followerImages(ctx context.Context, effective, updated *composeTypes.Project, changes map[string]updater.ServiceImageChange, edits ImageEdits) ([]string, error) {
 	assignments := make([]string, 0, len(edits.Env))
 	for _, name := range slices.Sorted(maps.Keys(edits.Env)) {
 		assignments = append(assignments, name+"="+edits.Env[name])
@@ -725,6 +727,7 @@ func (s *Service) followerImages(ctx context.Context, effective, updated *compos
 		checked = append(checked, refs.NormalizeImageUpdateRef(change.TargetRef))
 	}
 	policy := updater.DefaultLabelPolicy()
+	tagsByRepository := make(map[string][]string)
 	var followers []string
 	for _, name := range slices.Sorted(maps.Keys(updated.Services)) {
 		service := updated.Services[name]
@@ -738,6 +741,9 @@ func (s *Service) followerImages(ctx context.Context, effective, updated *compos
 		followers = append(followers, name)
 		if service.Build != nil || refs.IsDigestPinnedReference(service.Image) {
 			continue
+		}
+		if projects.NormalizePullPolicy(service.PullPolicy) == composeTypes.PullPolicyNever {
+			return nil, fmt.Errorf("cannot set %s: service %s also uses it, and its pull_policy is never; update %s manually", edit, name, name)
 		}
 		parsed, err := refs.NormalizeReference(service.Image)
 		if err != nil {
@@ -758,7 +764,7 @@ func (s *Service) followerImages(ctx context.Context, effective, updated *compos
 		if slices.Contains(checked, refs.NormalizeImageUpdateRef(service.Image)) {
 			continue
 		}
-		_, tags, err := s.imageTags(ctx, name, service.Image)
+		_, tags, err := s.imageTags(ctx, name, service.Image, tagsByRepository)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"cannot set %s: service %s also uses it, and Arcane could not check that %s is published: %w",
@@ -776,14 +782,19 @@ func (s *Service) followerImages(ctx context.Context, effective, updated *compos
 	return followers, nil
 }
 
-func (s *Service) imageTags(ctx context.Context, name, image string) (*refs.Reference, []string, error) {
+func (s *Service) imageTags(ctx context.Context, name, image string, tagsByRepository map[string][]string) (*refs.Reference, []string, error) {
 	parsed, err := refs.NormalizeReference(image)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse service %s image: %w", name, err)
+	}
+	repository := parsed.RegistryHost + "/" + parsed.Repository
+	if tags, ok := tagsByRepository[repository]; ok {
+		return parsed, tags, nil
 	}
 	tags, err := s.registryService.ListImageTags(ctx, image, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list service %s image tags: %w", name, err)
 	}
+	tagsByRepository[repository] = tags
 	return parsed, tags, nil
 }

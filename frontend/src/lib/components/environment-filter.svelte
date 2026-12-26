@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { invalidateAll } from '$app/navigation';
+	import { refreshAll } from '$app/navigation';
 	import { mergeProps } from 'bits-ui';
 
 	import * as Command from '#lib/components/ui/command/index.js';
@@ -18,7 +18,7 @@
 
 	const environments = $derived(environmentStore.filterable);
 	const filter = $derived(environmentStore.filter);
-	const picked = $derived(environments.filter((env) => filter.includes(env.id)));
+	const picked = $derived(filter.length === 0 ? [] : environmentStore.shown);
 	const title = $derived(picked.length === 0 ? m.all_environments() : picked.map((env) => env.name).join(', '));
 	const subtitle = $derived(
 		picked.length === 0
@@ -30,7 +30,7 @@
 	function apply(environmentIds: string[]) {
 		environmentStore.setFilter(environmentIds);
 		// The root load reads Swarm and Podman status for the shown environments only.
-		void invalidateAll();
+		void refreshAll();
 	}
 
 	function showAll() {
@@ -42,6 +42,35 @@
 		apply(filter.includes(environmentId) ? filter.filter((id) => id !== environmentId) : [...filter, environmentId]);
 	}
 </script>
+
+{#snippet environmentOption(environment: (typeof environments)[number])}
+	{const isPicked = $derived(filter.includes(environment.id))}
+	<Command.Item
+		value={environment.id}
+		keywords={[environment.name]}
+		onSelect={() => toggle(environment.id)}
+		data-testid={`environment-filter-option-${environment.id}`}
+	>
+		<div
+			class={cn(
+				'flex size-4 shrink-0 items-center justify-center rounded-sm border border-primary',
+				isPicked ? 'bg-primary text-primary-foreground' : 'opacity-50 [&_svg]:invisible'
+			)}
+			aria-hidden="true"
+		>
+			<CheckIcon class="size-6 text-foreground" />
+		</div>
+		<span
+			class="size-2 shrink-0 rounded-full bg-(--environment-color)"
+			style:--environment-color={environmentColor(environment.id)}
+			aria-hidden="true"
+		></span>
+		<span class="min-w-0 flex-1 truncate">{environment.name}</span>
+		{#if !isEnvironmentOnline(environment)}
+			<span class="shrink-0 text-xs text-muted-foreground">{m.common_offline()}</span>
+		{/if}
+	</Command.Item>
+{/snippet}
 
 <!-- With one environment there is nothing to narrow. -->
 {#if environments.length > 1}
@@ -124,32 +153,7 @@
 					<Command.Separator />
 					<Command.Group>
 						{#each environments as environment (environment.id)}
-							{@const isPicked = filter.includes(environment.id)}
-							<Command.Item
-								value={environment.id}
-								keywords={[environment.name]}
-								onSelect={() => toggle(environment.id)}
-								data-testid={`environment-filter-option-${environment.id}`}
-							>
-								<div
-									class={cn(
-										'flex size-4 shrink-0 items-center justify-center rounded-sm border border-primary',
-										isPicked ? 'bg-primary text-primary-foreground' : 'opacity-50 [&_svg]:invisible'
-									)}
-									aria-hidden="true"
-								>
-									<CheckIcon class="size-6 text-foreground" />
-								</div>
-								<span
-									class="size-2 shrink-0 rounded-full bg-(--environment-color)"
-									style:--environment-color={environmentColor(environment.id)}
-									aria-hidden="true"
-								></span>
-								<span class="min-w-0 flex-1 truncate">{environment.name}</span>
-								{#if !isEnvironmentOnline(environment)}
-									<span class="shrink-0 text-xs text-muted-foreground">{m.common_offline()}</span>
-								{/if}
-							</Command.Item>
+							{@render environmentOption(environment)}
 						{/each}
 					</Command.Group>
 				</Command.List>

@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import { z } from 'zod/v4';
 
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import KeyValueEditor from '#lib/components/form/key-value-editor.svelte';
 	import TextInputWithLabel from '#lib/components/form/text-input-with-label.svelte';
+	import LabelsField from '#lib/components/sheets/labels-field.svelte';
+	import { describeExisting } from '#lib/components/sheets/sheet-description.js';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
 	import * as Accordion from '#lib/components/ui/accordion/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
@@ -18,7 +21,6 @@
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { destinationEnvironmentId, type EnvironmentRow } from '#lib/utils/environments.js';
 	import { keyValueRowsToRecord, recordToKeyValueRows } from '#lib/utils/form-parsers.js';
-	import { formatRelativeTime } from '#lib/utils/formatting.js';
 	import { preventDefault } from '#lib/utils/settings.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -42,49 +44,53 @@
 	let labels = $state(recordToKeyValueRows(initial?.labels));
 	let value = $state('');
 	let submitting = $state(false);
+	const touched = $state({ name: false, value: false });
 
 	const environmentId = $derived(
 		existing?.environmentId ?? destinationEnvironmentId(pickedEnvironmentId, 'podman-secrets:create', environments)
 	);
-	const canManage = $derived(hasPermission(existing ? 'podman-secrets:update' : 'podman-secrets:create', environmentId));
+	const canManage = $derived(
+		hasPermission(existing ? 'podman-secrets:update' : 'podman-secrets:create', environmentId)
+	);
 	const valueLabel = $derived(existing ? m.podman_secrets_new_value_label() : m.value());
 
-	const description = $derived.by(() => {
-		if (!existing) return m.podman_secrets_subtitle();
-		return [
-			existing.spec.name,
-			existing.environmentName,
-			existing.spec.driver.name,
-			`${m.common_created()} ${formatRelativeTime(existing.createdAt) || m.common_unknown()}`,
-			`${m.common_updated()} ${formatRelativeTime(existing.updatedAt) || m.common_unknown()}`
-		]
-			.filter(Boolean)
-			.join(' · ');
+	const formSchema = z.object({
+		name: z
+			.string()
+			.trim()
+			.min(1, { error: () => m.swarm_secrets_name_required() }),
+		value: z.string().min(1, { error: () => m.common_field_required({ field: valueLabel }) }),
+		driver: z.string().trim()
 	});
+	const validation = $derived(formSchema.safeParse({ name, value, driver }));
+	const errors = $derived(validation.error ? z.flattenError(validation.error).fieldErrors : {});
+
+	const description = $derived(
+		existing
+			? describeExisting(
+					[existing.spec.name, existing.environmentName, existing.spec.driver.name],
+					existing.createdAt,
+					existing.updatedAt
+				)
+			: m.podman_secrets_subtitle()
+	);
 
 	async function handleSubmit() {
-		const trimmedName = name.trim();
-		if (!trimmedName) {
-			toast.error(m.swarm_secrets_name_required());
-			return;
-		}
-		if (!value) {
-			toast.error(m.common_field_required({ field: valueLabel }));
-			return;
-		}
+		if (!validation.success) return;
+		const values = validation.data;
 		const request = {
-			data: value,
-			driver: driver.trim() || undefined,
+			data: values.value,
+			driver: values.driver || undefined,
 			driverOptions: keyValueRowsToRecord(driverOptions),
 			labels: keyValueRowsToRecord(labels)
 		};
-		const resourceName = `${m.swarm_secret()} "${trimmedName}"`;
+		const resourceName = `${m.swarm_secret()} "${values.name}"`;
 		submitting = true;
 		let saved: Promise<PodmanSecret | PodmanSecretCreateResponse>;
 		if (existing) {
-			saved = podmanService.updateSecret(trimmedName, request, environmentId);
+			saved = podmanService.updateSecret(values.name, request, environmentId);
 		} else {
-			saved = podmanService.createSecret({ ...request, name: trimmedName }, environmentId);
+			saved = podmanService.createSecret({ ...request, name: values.name }, environmentId);
 		}
 		await handleApiResultWithCallbacks({
 			result: await tryCatch(saved),
@@ -92,7 +98,9 @@
 			setLoadingState: (loading) => (submitting = loading),
 			onSuccess: async () => {
 				toast.success(
-					existing ? m.common_update_success({ resource: resourceName }) : m.swarm_secrets_create_success({ name: trimmedName })
+					existing
+						? m.common_update_success({ resource: resourceName })
+						: m.swarm_secrets_create_success({ name: values.name })
 				);
 				await onSaved();
 			}
@@ -107,7 +115,7 @@
 	{description}
 	contentClass="sm:max-w-150"
 >
-	<form onsubmit={preventDefault(handleSubmit)} class="grid gap-4 py-6">
+	<form novalidate onsubmit={preventDefault(handleSubmit)} class="grid gap-4 py-6">
 		{#if !existing}
 			<EnvironmentDestinationSelect
 				bind:value={() => environmentId, (next) => (pickedEnvironmentId = next)}
@@ -122,15 +130,15 @@
 			label={m.common_name()}
 			placeholder={m.swarm_secrets_name_placeholder()}
 			bind:value={name}
+			error={touched.name ? errors.name?.[0] : undefined}
+			onblur={() => (touched.name = true)}
 			helpText={existing ? m.swarm_secrets_name_locked() : undefined}
 			disabled={!!existing || submitting || !canManage}
 			required={!existing}
 		/>
 
 		<div class="space-y-2.5">
-			<Label for="podman-secret-value">
-				{valueLabel}<span class="ml-0.5 text-destructive">*</span>
-			</Label>
+			<Label for="podman-secret-value">{valueLabel}<span class="ml-0.5 text-destructive">*</span></Label>
 			<Textarea
 				id="podman-secret-value"
 				rows={6}
@@ -142,7 +150,12 @@
 				bind:value
 				placeholder={existing ? m.podman_secrets_new_value_placeholder() : m.swarm_secrets_data_placeholder()}
 				disabled={submitting || !canManage}
+				aria-invalid={touched.value && !!errors.value}
+				onblur={() => (touched.value = true)}
 			/>
+			{#if touched.value && errors.value}
+				<p class="text-xs font-medium text-destructive">{errors.value[0]}</p>
+			{/if}
 			<p class="text-xs text-muted-foreground">
 				{existing ? m.podman_secrets_new_value_help() : m.swarm_secrets_value_help()}
 			</p>
@@ -171,19 +184,7 @@
 							/>
 						</div>
 
-						<div class="space-y-2.5">
-							<div>
-								<Label>{m.common_labels()}</Label>
-								<p class="mt-0.5 text-xs text-muted-foreground">{m.common_labels_description({ resource: m.swarm_secret() })}</p>
-							</div>
-							<KeyValueEditor
-								bind:rows={labels}
-								keyPlaceholder={m.swarm_secrets_label_key_placeholder()}
-								valuePlaceholder={m.swarm_secrets_label_value_placeholder()}
-								addLabel={m.add_label()}
-								disabled={submitting || !canManage}
-							/>
-						</div>
+						<LabelsField bind:rows={labels} resource={m.swarm_secret()} disabled={submitting || !canManage} />
 					</div>
 				</Accordion.Content>
 			</Accordion.Item>
@@ -195,8 +196,8 @@
 			bind:open
 			cancelDisabled={submitting}
 			showSubmit={canManage}
-			submitAction={existing ? 'save' : 'create'}
-			submitDisabled={submitting || !name.trim() || !value}
+			editing={!!existing}
+			submitDisabled={submitting || !validation.success}
 			submitLoading={submitting}
 			onSubmit={handleSubmit}
 			submitLabel={existing ? m.common_save_changes() : m.create_secret()}

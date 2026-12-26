@@ -1,6 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
-	import type { ResolvedPathname } from '$app/types';
 	import { flushSync } from 'svelte';
 
 	import {
@@ -10,7 +8,6 @@
 		type ArcaneButtonSize,
 		type ArcaneButtonTone
 	} from '#lib/components/arcane-button/index.js';
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
 	import * as ButtonGroup from '#lib/components/ui/button-group/index.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
@@ -110,14 +107,6 @@
 		return button.icon ?? (actionConfigs[button.action] as ActionConfig).IconComponent;
 	}
 
-	function activate(target: { onclick?: () => void; href?: ResolvedPathname }) {
-		if (target.href) {
-			void goto(target.href);
-			return;
-		}
-		target.onclick?.();
-	}
-
 	function buttonProps(button: ActionButton) {
 		return {
 			action: button.action,
@@ -136,7 +125,7 @@
 </script>
 
 {#snippet itemBody(button: ActionButton)}
-	{@const Icon = iconFor(button)}
+	{const Icon = $derived(iconFor(button))}
 	{#if button.loading}
 		<Spinner class="size-4" />
 	{:else if Icon}
@@ -149,13 +138,14 @@
 {/snippet}
 
 {#snippet menuEntries(button: ActionButton)}
-	{@const parentDisabled = !!(button.disabled || button.loading)}
+	{const parentDisabled = $derived(!!(button.disabled || button.loading))}
 	{#each button.menuItems ?? [] as item (item.id)}
-		{@const ItemIcon = item.icon}
+		{const ItemIcon = $derived(item.icon)}
 		<DropdownMenu.Item
 			variant={item.destructive ? 'destructive' : 'default'}
 			disabled={parentDisabled || item.disabled}
-			onclick={() => activate(item)}
+			onclick={item.onclick}
+			href={item.href}
 		>
 			{#if ItemIcon}
 				<ItemIcon class="size-4" />
@@ -172,7 +162,8 @@
 			variant={button.destructive ? 'destructive' : 'default'}
 			disabled={button.disabled || button.loading}
 			title={button.disabledReason}
-			onclick={() => activate(button)}
+			onclick={button.onclick}
+			href={button.href}
 		>
 			{@render itemBody(button)}
 		</DropdownMenu.Item>
@@ -198,14 +189,7 @@
 
 {#snippet inlineButton(button: ActionButton)}
 	{#if button.iconOnly}
-		<ArcaneTooltip.Root>
-			<ArcaneTooltip.Trigger>
-				{#snippet child({ props })}
-					<ArcaneButton {...props} {...buttonProps(button)} size="icon" class={iconSize} />
-				{/snippet}
-			</ArcaneTooltip.Trigger>
-			<ArcaneTooltip.Content>{button.label}</ArcaneTooltip.Content>
-		</ArcaneTooltip.Root>
+		<ArcaneButton {...buttonProps(button)} size="icon" class={iconSize} />
 	{:else if hasMenu(button) && (button.onclick || button.href)}
 		<ButtonGroup.Root>
 			{@render plainButton(button)}
@@ -276,7 +260,12 @@
 								action="base"
 								tone="outline"
 								{size}
-								class={cn('max-sm:size-9 max-sm:p-0', compact && 'size-9 p-0', menuIsMobileOnly && `${foldBreakpoint}:hidden`)}
+								class={cn(
+									'max-sm:size-9 max-sm:p-0',
+									compact && 'size-9 p-0',
+									menuIsMobileOnly && `${foldBreakpoint}:hidden`
+								)}
+								title={compact ? m.common_more_actions() : undefined}
 								aria-label={m.common_more_actions()}
 							>
 								{#if compact}
@@ -306,7 +295,9 @@
 							</DropdownMenu.Group>
 						{/if}
 						{#if secondary.length > 0 && menuGroups.length > 0}
-							<DropdownMenu.Separator class={secondaryLabelled.length > 0 && secondariesInline ? 'lg:hidden' : 'sm:hidden'} />
+							<DropdownMenu.Separator
+								class={secondaryLabelled.length > 0 && secondariesInline ? 'lg:hidden' : 'sm:hidden'}
+							/>
 						{/if}
 
 						{#each menuGroups as group, i (group.key)}

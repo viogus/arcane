@@ -126,7 +126,7 @@ type (
 	}
 
 	ContainerGenerateComposeRequest struct {
-		ContainerIDs []string `json:"containerIds" minItems:"1" doc:"IDs of the containers to convert"`
+		ContainerIDs []string `json:"containerIds" minItems:"1" nullable:"false" doc:"IDs of the containers to convert"`
 	}
 
 	ContainerGenerateComposeResponse struct {
@@ -253,9 +253,12 @@ type (
 	ContainerResourceSample struct {
 		SampleTime time.Time `json:"sampleTime"`
 		// CPUPercent is nil until two samples exist to measure CPU use between.
-		CPUPercent       *float64 `json:"cpuPercent,omitempty"`
-		MemoryUsageBytes uint64   `json:"memoryUsageBytes"`
-		MemoryLimitBytes uint64   `json:"memoryLimitBytes"`
+		CPUPercent *float64 `json:"cpuPercent,omitempty"`
+		// Network rates are nil until two samples exist, or when the counters reset between them.
+		NetworkRxBytesPerSecond *float64 `json:"networkRxBytesPerSecond,omitempty"`
+		NetworkTxBytesPerSecond *float64 `json:"networkTxBytesPerSecond,omitempty"`
+		MemoryUsageBytes        uint64   `json:"memoryUsageBytes"`
+		MemoryLimitBytes        uint64   `json:"memoryLimitBytes"`
 
 		BlockReadBytes  uint64 `json:"blockReadBytes"`
 		BlockWriteBytes uint64 `json:"blockWriteBytes"`
@@ -323,21 +326,23 @@ type (
 		NetworkSettings ContainerNetworkSettings `json:"networkSettings"`
 		Labels          map[string]string        `json:"labels,omitempty"`
 
-		ComposeInfo      *ContainerComposeInfo `json:"composeInfo,omitempty"`
-		UpdateInfo       *ImageUpdateInfo      `json:"updateInfo,omitempty"`
-		Hardened         *HardenedImageInfo    `json:"hardened,omitempty"`
-		ActivityID       *string               `json:"activityId,omitempty"`
-		ID               string                `json:"id"`
-		Name             string                `json:"name"`
-		Image            string                `json:"image"`
-		ImageID          string                `json:"imageId"`
-		Created          string                `json:"created"`
-		IconLightURL     string                `json:"iconLightUrl,omitempty"`
-		IconDarkURL      string                `json:"iconDarkUrl,omitempty"`
-		Ports            []ContainerPort       `json:"ports"`
-		Mounts           []ContainerMount      `json:"mounts"`
-		HostConfig       ContainerHostConfig   `json:"hostConfig"`
-		RedeployDisabled bool                  `json:"redeployDisabled,omitempty"`
+		ComposeInfo  *ContainerComposeInfo `json:"composeInfo,omitempty"`
+		UpdateInfo   *ImageUpdateInfo      `json:"updateInfo,omitempty"`
+		Hardened     *HardenedImageInfo    `json:"hardened,omitempty"`
+		ActivityID   *string               `json:"activityId,omitempty"`
+		ID           string                `json:"id"`
+		Name         string                `json:"name"`
+		Image        string                `json:"image"`
+		ImageID      string                `json:"imageId"`
+		Created      string                `json:"created"`
+		IconLightURL string                `json:"iconLightUrl,omitempty"`
+		IconDarkURL  string                `json:"iconDarkUrl,omitempty"`
+		Ports        []ContainerPort       `json:"ports"`
+		Mounts       []ContainerMount      `json:"mounts"`
+		// SecretEnvKeys names the environment variables whose values come from a secret provider.
+		SecretEnvKeys    []string            `json:"secretEnvKeys,omitempty"`
+		HostConfig       ContainerHostConfig `json:"hostConfig"`
+		RedeployDisabled bool                `json:"redeployDisabled,omitempty"`
 
 		AutoUpdateEnabled bool `json:"autoUpdateEnabled"`
 		// AutoUpdateInclude reports that the environment's auto-update mode is include, so only
@@ -450,10 +455,11 @@ type (
 const (
 	ContainerSortCPUUsage    = "cpuUsage"
 	ContainerSortMemoryUsage = "memoryUsage"
+	ContainerSortNetworkRate = "networkRate"
 )
 
 func IsContainerResourceSort(sort string) bool {
-	return sort == ContainerSortCPUUsage || sort == ContainerSortMemoryUsage
+	return sort == ContainerSortCPUUsage || sort == ContainerSortMemoryUsage || sort == ContainerSortNetworkRate
 }
 
 func NewContainerSummary(c mobyContainer.Summary) ContainerSummary {

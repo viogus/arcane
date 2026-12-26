@@ -121,6 +121,14 @@
 	{/if}
 </div>
 
+<FormInput
+	label={m.commit_message()}
+	type="text"
+	placeholder={m.commit_message_placeholder({ project: '{project}' })}
+	helpText={m.commit_message_description({ project: '{project}', user: '{user}' })}
+	bind:input={inputs.commitMessage}
+/>
+
 <div class={isNewProject ? 'hidden' : 'space-y-2'}>
 	<div class="flex h-56 flex-col overflow-hidden rounded-md border border-border/50">
 		{#if !selectedProjectId}
@@ -189,7 +197,9 @@
 {#if showBackupSummary}
 	<div class="space-y-1 text-xs text-muted-foreground">
 		<p>
-			{bidirectional ? m.syncs_files_with({ count: backupPaths.length }) : m.commits_files_to({ count: backupPaths.length })}
+			{bidirectional
+				? m.syncs_files_with({ count: backupPaths.length })
+				: m.commits_files_to({ count: backupPaths.length })}
 			<span class="font-mono break-all text-foreground">{backupSummaryDestination}</span>
 		</p>
 		<p class="font-mono break-all">{backupPaths.join(', ')}</p>

@@ -1,24 +1,26 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
-	import type { BulkAction, ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
+	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
+	import { EmptyState } from '#lib/components/states/index.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { EditIcon, ShieldAlertIcon, TrashIcon, UsersIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import { queryKeys } from '#lib/query/query-keys.js';
 	import { groupService } from '#lib/services/group-service.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
 	import type { Paginated } from '#lib/types/base.js';
 	import type { Group } from '#lib/types/group.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
+
+	import { removeSelectedAction } from '../../remove-selected-action.js';
+	import { invalidateGroupQueries } from '../group-data.js';
 
 	let {
 		groups,
@@ -54,18 +56,14 @@
 			run: (groupId) => groupService.delete(groupId),
 			messages: {
 				success: (count) => m.common_bulk_delete_success({ count, resource: m.groups() }),
-				partial: (success, total, failed) => m.common_bulk_delete_partial({ success, total, failed, resource: m.groups() }),
+				partial: (success, total, failed) =>
+					m.common_bulk_delete_partial({ success, total, failed, resource: m.groups() }),
 				failure: () => m.common_bulk_delete_failed({ count: ids.length, resource: m.groups() })
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
 			onComplete: async ({ success }) => {
 				if (success > 0) {
-					await Promise.all([
-						queryClient.invalidateQueries({ queryKey: queryKeys.groups.root }),
-						queryClient.invalidateQueries({ queryKey: queryKeys.users.all }),
-						queryClient.invalidateQueries({ queryKey: queryKeys.roles.root }),
-						queryClient.invalidateQueries({ queryKey: queryKeys.auth.currentUser() })
-					]);
+					await invalidateGroupQueries(queryClient);
 				}
 			},
 			clearSelection: () => (selectedIds = []),
@@ -85,12 +83,7 @@
 			failureMessage: m.common_delete_failed({ resource: `${m.group()} "${safeName}"` }),
 			onSuccess: async () => {
 				toast.success(m.common_delete_success({ resource: `${m.group()} "${safeName}"` }));
-				await Promise.all([
-					queryClient.invalidateQueries({ queryKey: queryKeys.groups.root }),
-					queryClient.invalidateQueries({ queryKey: queryKeys.users.all }),
-					queryClient.invalidateQueries({ queryKey: queryKeys.roles.root }),
-					queryClient.invalidateQueries({ queryKey: queryKeys.auth.currentUser() })
-				]);
+				await invalidateGroupQueries(queryClient);
 			}
 		});
 	}
@@ -114,25 +107,24 @@
 		{ id: 'roleAssignments', label: m.group_role_assignments(), defaultVisible: true }
 	];
 
-	const bulkActions = $derived.by<BulkAction[]>(() => [
-		{
-			id: 'remove',
-			label: m.common_remove_selected_count({ count: selectedIds?.length ?? 0 }),
-			action: 'remove',
+	const bulkActions = $derived([
+		removeSelectedAction({
+			count: selectedIds?.length ?? 0,
 			onclick: handleDeleteSelected,
 			loading: isLoading.removing,
-			disabled: isLoading.removing || (selectedIds?.length ?? 0) === 0 || !isAdmin,
-			icon: TrashIcon
-		}
+			disabled: isLoading.removing || (selectedIds?.length ?? 0) === 0 || !isAdmin
+		})
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet NameCell({ item }: { item: Group })}
-	<div class="flex items-center gap-2">
+	{#if isAdmin}
+		<a class="font-medium hover:underline" href={resolve('/(app)/system/groups/[id]', { id: item.id })}>{item.name}</a>
+	{:else}
 		<span class="font-medium">{item.name}</span>
-	</div>
+	{/if}
 {/snippet}
 
 {#snippet DescriptionCell({ item }: { item: Group })}
@@ -151,12 +143,20 @@
 	<span class="tabular-nums">{m.role_assignments_count({ count: item.roleAssignmentCount })}</span>
 {/snippet}
 
-{#snippet GroupMobileCardSnippet({ item, mobileFieldVisibility }: { item: Group; mobileFieldVisibility: MobileFieldVisibility })}
+{#snippet GroupMobileCardSnippet({
+	item,
+	mobileFieldVisibility
+}: {
+	item: Group;
+	mobileFieldVisibility: MobileFieldVisibility;
+})}
 	<UniversalMobileCard
 		{item}
 		icon={{ component: UsersIcon, variant: 'blue' }}
 		title={(item: Group) => item.name}
-		subtitle={(item: Group) => ((mobileFieldVisibility['description'] ?? true) && item.description ? item.description : null)}
+		subtitle={(item: Group) =>
+			(mobileFieldVisibility['description'] ?? true) && item.description ? item.description : null
+		}
 		fields={[
 			{
 				label: m.group_members(),
@@ -174,6 +174,7 @@
 			}
 		]}
 		rowActions={RowActions}
+		href={isAdmin ? (item: Group) => resolve('/(app)/system/groups/[id]', { id: item.id }) : undefined}
 	/>
 {/snippet}
 
@@ -181,7 +182,7 @@
 	{#if isAdmin}
 		<RowActionsMenu name={item.name}>
 			<IfPermitted adminOnly>
-				<DropdownMenu.Item onclick={() => goto(resolve('/(app)/system/groups/[id]', { id: item.id }))}>
+				<DropdownMenu.Item href={resolve('/(app)/system/groups/[id]', { id: item.id })}>
 					<EditIcon class="size-4" />
 					{m.common_edit()}
 				</DropdownMenu.Item>
@@ -210,4 +211,8 @@
 	{mobileFields}
 	rowActions={RowActions}
 	mobileCard={GroupMobileCardSnippet}
-/>
+>
+	{#snippet emptyState()}
+		<EmptyState icon={UsersIcon} title={m.no_groups_yet()} description={m.create_group_to_share_roles()} />
+	{/snippet}
+</ArcaneTable>

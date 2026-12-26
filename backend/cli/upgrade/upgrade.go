@@ -12,10 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyNetwork "github.com/moby/moby/api/types/network"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/spf13/cobra"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/docker"
@@ -23,6 +25,7 @@ import (
 	"kit.getarcane.app/sys/cgroup"
 	"kit.getarcane.app/updater/labels"
 
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/config/schema"
 	"getarcane.dev/arcane/v3/pkg/imageref"
@@ -92,8 +95,12 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		}
 		targetContainer = inspectResult.Container
 	}
+	containerConfig := kit.FromPtr(targetContainer.Config)
+	if labels.IsSwarmTask(containerConfig.Labels) {
+		return common.ErrSwarmSelfUpgrade
+	}
 	env := map[string]string{}
-	for _, entry := range kit.FromPtr(targetContainer.Config).Env {
+	for _, entry := range containerConfig.Env {
 		name, value, _ := strings.Cut(entry, "=")
 		env[name] = value
 	}
@@ -116,7 +123,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	if imageToPull != newImage {
 		var pullImageErr error
 		tagErr := imageref.PullAsTag(ctx, dockerClient, imageToPull, newImage, func(ctx context.Context) error {
-			pullImageErr = pullImage(ctx, dockerClient, imageToPull)
+			pullImageErr = errors.Join(imageref.Pull(ctx, dockerClient, imageToPull, mobyClient.ImagePullOptions{}, os.Stdout))
 			return pullImageErr
 		})
 		if pullImageErr != nil {
@@ -125,7 +132,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		if tagErr != nil {
 			return fmt.Errorf("failed to tag pulled image: %w", tagErr)
 		}
-	} else if pullImageErr := pullImage(ctx, dockerClient, imageToPull); pullImageErr != nil {
+	} else if pullImageErr := errors.Join(imageref.Pull(ctx, dockerClient, imageToPull, mobyClient.ImagePullOptions{}, os.Stdout)); pullImageErr != nil {
 		return fmt.Errorf("failed to pull image: %w", pullImageErr)
 	}
 
@@ -411,14 +418,20 @@ func pulledImageAlreadyRunning(ctx context.Context, dockerClient *mobyClient.Cli
 	return inspect.ID == runningImageID, inspect.ID
 }
 
-func pullImage(ctx context.Context, dockerClient *mobyClient.Client, imageName string) error {
-	reader, err := dockerClient.ImagePull(ctx, imageName, mobyClient.ImagePullOptions{})
-	if err != nil {
-		return err
+func logPreservedBindMounts(ctx context.Context, hostConfig *mobyContainer.HostConfig, points []mobyContainer.MountPoint) {
+	for _, point := range points {
+		if point.Type != mobyMount.TypeBind || point.Destination == "" {
+			continue
+		}
+		path := point.Source + ":" + point.Destination
+		if slices.ContainsFunc(hostConfig.Mounts, func(m mobyMount.Mount) bool {
+			return m.Type == mobyMount.TypeBind && m.Target == point.Destination
+		}) || slices.ContainsFunc(hostConfig.Binds, func(bind string) bool {
+			return bind == path || strings.HasPrefix(bind, path+":")
+		}) {
+			slog.InfoContext(ctx, "Preserving bind mount", "destination", point.Destination)
+		}
 	}
-	defer func() { _ = reader.Close() }()
-
-	return docker.RenderJSONMessageStream(reader, os.Stdout)
 }
 
 func UpgradeContainer(ctx context.Context, dockerClient *mobyClient.Client, oldContainer mobyContainer.InspectResponse, newImage, expectedImageID string, environment map[string]string) error {
@@ -460,6 +473,8 @@ func UpgradeContainer(ctx context.Context, dockerClient *mobyClient.Client, oldC
 		return fmt.Errorf("preserve volumes of container %s: %w", originalName, err)
 	}
 
+	logPreservedBindMounts(ctx, hostConfig, oldContainer.Mounts)
+
 	nm := hostConfig.NetworkMode
 	if nm.IsHost() || nm.IsContainer() {
 		containerConfig.Hostname = ""
@@ -499,6 +514,11 @@ func UpgradeContainer(ctx context.Context, dockerClient *mobyClient.Client, oldC
 			EndpointsConfig: compat.SanitizeContainerCreateEndpointSettingsForDockerAPI(endpoints, apiVersion),
 		}
 		hostConfig.NetworkMode = selfcontainer.AttachedNetworkMode(hostConfig.NetworkMode, networkConfig.EndpointsConfig)
+		if !nm.IsHost() && !nm.IsNone() {
+			for _, name := range slices.Sorted(maps.Keys(networkConfig.EndpointsConfig)) {
+				slog.InfoContext(ctx, "Preserving network", "network", name)
+			}
+		}
 	}
 
 	fmt.Println("PROGRESS:65:Renaming old container")

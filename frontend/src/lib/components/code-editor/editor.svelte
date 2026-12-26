@@ -15,6 +15,7 @@
 		javascript: 'none',
 		typescript: 'none',
 		markdown: 'none',
+		html: 'none',
 		systemd: 'none',
 		plaintext: 'none'
 	};
@@ -24,16 +25,20 @@
 		env: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/properties')).properties)],
 		json: async () => [(await import('@codemirror/lang-json')).json()],
 		toml: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/toml')).toml)],
-		dockerfile: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/dockerfile')).dockerFile)],
+		dockerfile: async () => [
+			StreamLanguage.define((await import('@codemirror/legacy-modes/mode/dockerfile')).dockerFile)
+		],
 		shell: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/shell')).shell)],
 		javascript: async () => [(await import('@codemirror/lang-javascript')).javascript({ jsx: true })],
 		typescript: async () => [(await import('@codemirror/lang-javascript')).javascript({ typescript: true, jsx: true })],
 		markdown: async () => [(await import('@codemirror/lang-markdown')).markdown()],
+		html: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/xml')).html)],
 		systemd: async () => [StreamLanguage.define((await import('@codemirror/legacy-modes/mode/properties')).properties)],
 		plaintext: () => Promise.resolve([])
 	};
 
 	const loadedLanguageExtensions = new SvelteMap<CodeLanguage, Extension[]>([['plaintext', []]]);
+	// oxvelte-disable-next-line svelte/prefer-svelte-reactivity -- Loading a language must not retrigger editor effects.
 	const languageExtensionPromises = new Map<CodeLanguage, Promise<Extension[]>>();
 
 	function loadLanguageExtension(lang: CodeLanguage): Promise<Extension[]> {
@@ -57,11 +62,17 @@
 </script>
 
 <script lang="ts">
-	import { browser } from '$app/env';
-	import { autocompletion, type Completion, type CompletionContext } from '@codemirror/autocomplete';
+	import { acceptCompletion, autocompletion, type Completion, type CompletionContext } from '@codemirror/autocomplete';
 	import { foldAll, unfoldAll, foldKeymap, indentUnit } from '@codemirror/language';
-	import { linter, lintGutter, nextDiagnostic, previousDiagnostic, type Diagnostic, type LintSource } from '@codemirror/lint';
-	import { EditorState } from '@codemirror/state';
+	import {
+		linter,
+		lintGutter,
+		nextDiagnostic,
+		previousDiagnostic,
+		type Diagnostic,
+		type LintSource
+	} from '@codemirror/lint';
+	import { EditorState, Prec } from '@codemirror/state';
 	import { keymap, hoverTooltip, EditorView, ViewPlugin, closeHoverTooltips, hasHoverTooltips } from '@codemirror/view';
 	import { mode } from 'mode-watcher';
 	import { onMount, untrack } from 'svelte';
@@ -79,11 +90,11 @@
 	import { analyzeEnvContent } from './analysis/env-analysis';
 	import { quadletCompletions, quadletHover } from './analysis/quadlet';
 	import type { DiagnosticSummary, EditorContext, OutlineItem } from './analysis/types';
-	import { createDefaultSummary, ENV_SNIPPETS, YAML_SNIPPETS } from './editor-constants';
+	import { ENV_SNIPPETS, YAML_SNIPPETS } from './editor-constants';
 	import { createEnterIndentKeymap } from './enter-indentation';
 	import { focusScrollGuard } from './focus-scroll-guard';
 	import { createMergeHostAttachment, type MergeAttachmentParams } from './merge-editor.svelte.js';
-	import { getEditorStatusHost, hasEditorStatusHost } from './status-context';
+	import { createDefaultSummary, getEditorStatusHost, hasEditorStatusHost } from './status-context';
 	import { createArcaneTheme } from './theme';
 
 	type ComposeAnalysisModule = typeof import('./analysis/compose-analysis');
@@ -121,6 +132,7 @@
 		diffOpen = $bindable(false),
 		commandPaletteOpen = $bindable(false),
 		statusBar = true,
+		'aria-label': ariaLabel,
 		'aria-describedby': ariaDescribedby
 	}: {
 		value?: string;
@@ -141,15 +153,16 @@
 		diffOpen?: boolean;
 		commandPaletteOpen?: boolean;
 		statusBar?: boolean;
+		'aria-label'?: string;
 		'aria-describedby'?: string;
 	} = $props();
 	void hasErrors;
 
 	const statusHost = hasEditorStatusHost() ? getEditorStatusHost() : null;
 
-	let activeOutlineItems = $state<OutlineItem[]>([]);
-	let activeView = $state<EditorView | null>(null);
-	let schemaState = $state<ComposeSchemaContext | null>(null);
+	let activeOutlineItems = $state.raw<OutlineItem[]>([]);
+	let activeView = $state.raw<EditorView | null>(null);
+	let schemaState = $state.raw<ComposeSchemaContext | null>(null);
 	let shortcutsEnabled = $derived(userStore.current?.preferences?.keyboardShortcutsEnabled !== false);
 	const tabWidth = $derived(userStore.current?.preferences?.editorTabWidth ?? 2);
 	let schemaHoverSuppressedUntil = 0;
@@ -169,6 +182,7 @@
 		diffActive: isDiffActive,
 		readOnly,
 		language,
+		label: ariaLabel,
 		value,
 		baseline: originalValue ?? ''
 	} satisfies MergeAttachmentParams);
@@ -280,7 +294,9 @@
 	}
 
 	function isSchemaHoverSuppressed(view: EditorView): boolean {
-		return hasNonEmptySelection(view) || nativeSelectionTouchesEditor(view) || performance.now() < schemaHoverSuppressedUntil;
+		return (
+			hasNonEmptySelection(view) || nativeSelectionTouchesEditor(view) || performance.now() < schemaHoverSuppressedUntil
+		);
 	}
 
 	function closeActiveSchemaHoverForSelection(view: EditorView) {
@@ -291,7 +307,7 @@
 	}
 
 	function persistEditorState(view: EditorView) {
-		if (!browser || !storageKey) return;
+		if (!storageKey) return;
 		try {
 			const payload = {
 				head: view.state.selection.main.head,
@@ -304,7 +320,7 @@
 	}
 
 	function restoreEditorState(view: EditorView) {
-		if (!browser || !storageKey) return;
+		if (!storageKey) return;
 		try {
 			const raw = sessionStorage.getItem(storageKey);
 			if (!raw) return;
@@ -474,7 +490,10 @@
 		return items;
 	});
 
-	const schemaCompletions = async (context: CompletionContext, yamlContext: YamlPositionContext): Promise<Completion[]> => {
+	const schemaCompletions = async (
+		context: CompletionContext,
+		yamlContext: YamlPositionContext
+	): Promise<Completion[]> => {
 		const schemaModule = await loadComposeSchemaModule();
 		const schema = await schemaModule.getComposeSchemaContext();
 		schemaState = schema;
@@ -488,7 +507,10 @@
 		const prefix = before?.text ?? '';
 
 		if (yamlContext.atKey) {
-			return [...YAML_SNIPPETS, ...schemaModule.getCompletionOptionsForPath(schema.schema, yamlContext.parentPath, prefix)];
+			return [
+				...YAML_SNIPPETS,
+				...schemaModule.getCompletionOptionsForPath(schema.schema, yamlContext.parentPath, prefix)
+			];
 		}
 
 		return schemaModule.getEnumValueCompletions(schema.schema, yamlContext.path);
@@ -496,9 +518,8 @@
 
 	const composeCompletionSource = async (context: CompletionContext) => {
 		if (language !== 'yaml' || effectiveValidationMode !== 'compose' || readOnly) return null;
-		const source = context.state.doc.toString();
 		const analysisModule = await loadComposeAnalysisModule();
-		const yamlContext = analysisModule.findYamlPositionContext(source, context.pos);
+		const yamlContext = analysisModule.findYamlPositionContext(context.state.doc, context.pos);
 		if (!yamlContext) return null;
 
 		const before = context.matchBefore(/[\w.-]*/);
@@ -550,9 +571,9 @@
 	const yamlHover = hoverTooltip(
 		async (view, position) => {
 			if (language !== 'yaml' || effectiveValidationMode !== 'compose' || isSchemaHoverSuppressed(view)) return null;
-			const source = view.state.doc.toString();
+			const text = view.state.doc;
 			const analysisModule = await loadComposeAnalysisModule();
-			const variableRef = analysisModule.resolveVariableSourceAtPosition(source, position, effectiveEditorContext);
+			const variableRef = analysisModule.resolveVariableSourceAtPosition(text, position, effectiveEditorContext);
 			if (variableRef) {
 				return {
 					pos: position,
@@ -565,7 +586,7 @@
 				};
 			}
 
-			const yamlContext = analysisModule.findYamlPositionContext(source, position);
+			const yamlContext = analysisModule.findYamlPositionContext(text, position);
 			if (!yamlContext || !yamlContext.currentKey) return null;
 
 			const schemaModule = await loadComposeSchemaModule();
@@ -744,6 +765,7 @@
 		javascript: createEnterIndentKeymap('javascript'),
 		typescript: createEnterIndentKeymap('typescript'),
 		markdown: createEnterIndentKeymap('markdown'),
+		html: createEnterIndentKeymap('html'),
 		systemd: createEnterIndentKeymap('systemd'),
 		plaintext: createEnterIndentKeymap('plaintext')
 	};
@@ -779,12 +801,12 @@
 		];
 
 		if (!readOnly) {
-			extensions.push(enterIndentKeymaps[lang]);
+			extensions.push(Prec.highest(keymap.of([{ key: 'Tab', run: acceptCompletion }])), enterIndentKeymaps[lang]);
 		}
 
 		extensions.push(...(options.languageExtensions ?? activeLanguageExtensions));
 		// Popups cover the small editing area on touch devices.
-		const popups = !isTouchDevice.current;
+		const completionOptions = { activateOnTyping: !isTouchDevice.current, interactionDelay: 0 };
 		switch (lang) {
 			case 'yaml':
 				if (!readOnly && !lightweight && effectiveValidationMode === 'compose') {
@@ -792,11 +814,11 @@
 						lintGutter(),
 						linter(yamlLinter, { delay: 140 }),
 						autocompletion({
-							activateOnTyping: popups,
+							...completionOptions,
 							override: [composeCompletionSource]
 						})
 					);
-					if (popups) {
+					if (completionOptions.activateOnTyping) {
 						extensions.push(yamlHover);
 					}
 				}
@@ -816,11 +838,14 @@
 							{ delay: 140 }
 						),
 						autocompletion({
-							activateOnTyping: popups,
-							override: [(context) => (editorContext.quadlet ? quadletCompletions(context, editorContext.quadlet) : null)]
+							...completionOptions,
+							override: [
+								(context) => (editorContext.quadlet ? quadletCompletions(context, editorContext.quadlet) : null)
+							]
 						})
 					);
-					if (popups) extensions.push(quadletHover(() => editorContext.quadlet, isSchemaHoverSuppressed));
+					if (completionOptions.activateOnTyping)
+						extensions.push(quadletHover(() => editorContext.quadlet, isSchemaHoverSuppressed));
 				}
 				break;
 			case 'env':
@@ -829,7 +854,7 @@
 						lintGutter(),
 						linter(envLinter, { delay: 140 }),
 						autocompletion({
-							activateOnTyping: popups,
+							...completionOptions,
 							override: [envCompletionSource]
 						})
 					);
@@ -872,7 +897,10 @@
 		theme,
 		indentUnit.of(' '.repeat(tabWidth)),
 		EditorState.tabSize.of(tabWidth),
-		...(ariaDescribedby ? [EditorView.contentAttributes.of({ 'aria-describedby': ariaDescribedby })] : [])
+		EditorView.contentAttributes.of({
+			...(ariaLabel && { 'aria-label': ariaLabel }),
+			...(ariaDescribedby && { 'aria-describedby': ariaDescribedby })
+		})
 	]);
 
 	const styles = $derived({
@@ -948,7 +976,7 @@
 	});
 </script>
 
-<div class="arcane-code-editor {autoHeight ? 'auto-height' : 'full-height'}">
+<div class={['arcane-code-editor', autoHeight ? 'auto-height' : 'full-height']}>
 	<ContextMenu.Root>
 		<ContextMenu.Trigger>
 			{#snippet child({ props })}
@@ -956,7 +984,9 @@
 					{#if isDiffActive}
 						<div class="merge-shell">
 							<div class="merge-pane-header">
-								<div class="merge-pane-label merge-pane-label-new">{readOnly ? m.selected_version() : m.new_editable()}</div>
+								<div class="merge-pane-label merge-pane-label-new">
+									{readOnly ? m.selected_version() : m.new_editable()}
+								</div>
 								<div class="merge-pane-label merge-pane-label-old">{m.original_read_only()}</div>
 							</div>
 							<div class="merge-legend">
@@ -986,8 +1016,10 @@
 								{#each activeOutlineItems as item (item.id)}
 									<button
 										type="button"
-										class="w-full rounded-sm px-2 py-1 text-left text-xs hover:bg-primary/18"
-										class:pl-4={item.level === 1}
+										class={[
+											'w-full rounded-sm px-2 py-1 text-left text-xs hover:bg-primary/18',
+											item.level === 1 && 'pl-4'
+										]}
 										onclick={() => jumpToOutlineItem(item)}
 									>
 										{item.label}
@@ -1014,7 +1046,9 @@
 				</ContextMenu.Item>
 			{/each}
 			<ContextMenu.Separator />
-			<ContextMenu.Item onSelect={() => (commandPaletteOpen = true)}>{m.compose_editor_command_palette()}</ContextMenu.Item>
+			<ContextMenu.Item onSelect={() => (commandPaletteOpen = true)}>
+				{m.compose_editor_command_palette()}
+			</ContextMenu.Item>
 		</ContextMenu.Content>
 	</ContextMenu.Root>
 

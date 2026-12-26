@@ -2,13 +2,13 @@
 	import { refreshAll } from '$app/navigation';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
+	import { z } from 'zod/v4';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import { PortBadge } from '#lib/components/badges/index.js';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import SearchableSelect from '#lib/components/form/searchable-select.svelte';
-	import { KeyValueCard, KeyValueGrid } from '#lib/components/resource-detail/index.js';
-	import * as Card from '#lib/components/ui/card/index.js';
+	import { DetailCard, KeyValueCard, KeyValueGrid } from '#lib/components/resource-detail/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { NetworksIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
@@ -20,6 +20,7 @@
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { getCustomHostname } from '#lib/utils/docker.js';
 	import { withOccurrenceKeys } from '#lib/utils/formatting.js';
+	import { createForm } from '#lib/utils/settings.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	interface Props {
@@ -35,9 +36,16 @@
 	const canConnect = $derived(hasPermission('networks:connect', envId));
 	const canDisconnect = $derived(hasPermission('networks:disconnect', envId));
 
-	let connectNetwork = $state('');
-	let connectAliases = $state('');
-	let connectIp = $state('');
+	const connectSchema = z.object({
+		network: z.string().min(1, m.common_select_option()),
+		aliases: z.string(),
+		ipv4Address: z
+			.string()
+			.trim()
+			.pipe(z.union([z.literal(''), z.ipv4(m.invalid_ipv4_address())]))
+	});
+	const connectForm = createForm(connectSchema, { network: '', aliases: '', ipv4Address: '' });
+	const networkChosen = $derived(connectSchema.shape.network.safeParse(connectForm.inputs.network.value).success);
 	let connectPending = $state(false);
 	const disconnectPending = $state<Record<string, boolean>>({});
 
@@ -62,28 +70,29 @@
 		await refreshAll();
 	}
 
-	async function connectToNetwork() {
-		const aliases = connectAliases
+	async function connectToNetwork(data: z.infer<typeof connectSchema>) {
+		const aliases = data.aliases
 			.split(',')
 			.map((alias) => alias.trim())
 			.filter(Boolean);
 		await networkService.connectContainer(
-			connectNetwork,
+			data.network,
 			{
 				containerId: container.id,
 				aliases: aliases.length > 0 ? aliases : undefined,
-				ipv4Address: connectIp.trim() || undefined
+				ipv4Address: data.ipv4Address || undefined
 			},
 			envId
 		);
 		toast.success(m.network_connect_success());
-		connectNetwork = '';
-		connectAliases = '';
-		connectIp = '';
+		connectForm.reset();
 		await refreshContainer(envId, container.id);
 	}
 
-	async function disconnectFromNetwork(networkReference: string, target: { containerId: string; environmentId: string }) {
+	async function disconnectFromNetwork(
+		networkReference: string,
+		target: { containerId: string; environmentId: string }
+	) {
 		await networkService.disconnectContainer(
 			networkReference,
 			{ containerId: target.containerId, force: false },
@@ -94,10 +103,11 @@
 	}
 
 	async function handleConnect() {
-		if (!connectNetwork) return;
+		const data = connectForm.validate();
+		if (!data) return;
 		connectPending = true;
 		try {
-			const connected = await tryCatch(connectToNetwork());
+			const connected = await tryCatch(connectToNetwork(data));
 			await handleApiResultWithCallbacks({ result: connected, message: m.network_connect_failed() });
 		} finally {
 			connectPending = false;
@@ -113,6 +123,7 @@
 			confirm: {
 				label: m.common_disconnect(),
 				destructive: true,
+				button: 'confirm',
 				action: async () => {
 					disconnectPending[networkName] = true;
 					try {
@@ -128,121 +139,108 @@
 </script>
 
 <div class="space-y-6">
-	<Card.Root id="container-port-mappings">
-		<!-- fallow-ignore-next-line code-duplication -- container vs swarm-service network; typed props diverge across the boundary -->
-		<Card.Header icon={NetworksIcon}>
-			<div class="flex flex-col space-y-1.5">
-				<Card.Title>
-					<h2>
-						{m.common_port_mappings()}
-					</h2>
-				</Card.Title>
-			</div>
-		</Card.Header>
-		<Card.Content>
-			{#if container.ports && container.ports.length > 0}
-				<!-- fallow-ignore-next-line code-duplication -- container vs swarm-service network; typed props diverge across the boundary -->
-				<PortBadge ports={container.ports} environmentId={envId} />
-			{:else}
-				<div class="rounded-lg border border-dashed py-12 text-center text-muted-foreground">
-					<div class="text-sm">{m.containers_no_ports()}</div>
-				</div>
-			{/if}
-		</Card.Content>
-	</Card.Root>
+	<DetailCard
+		id="container-port-mappings"
+		icon={NetworksIcon}
+		title={m.common_port_mappings()}
+		empty={!container.ports || container.ports.length === 0}
+		emptyMessage={m.containers_no_ports()}
+	>
+		<PortBadge ports={container.ports} environmentId={envId} />
+	</DetailCard>
 
-	<Card.Root>
-		<Card.Header icon={NetworksIcon}>
-			<div class="flex flex-col space-y-1.5">
-				<Card.Title>
-					<h2>
-						{m.resource_networks_cap()}
-					</h2>
-				</Card.Title>
-				<Card.Description>{m.containers_networks_description()}</Card.Description>
-			</div>
-		</Card.Header>
-		<Card.Content>
-			{#if container.networkSettings?.networks && Object.keys(container.networkSettings.networks).length > 0}
-				<div class="divide-y divide-border/60">
-					<!-- fallow-ignore-next-line code-duplication -- container vs swarm-service network; typed props diverge across the boundary -->
-					{#each Object.entries(container.networkSettings.networks) as [networkName, rawNetworkConfig] (networkName)}
-						<section class="py-5 first:pt-0 last:pb-0">
-							<div class="flex items-center gap-3 pb-1">
-								<NetworksIcon class="size-4 shrink-0 text-info" />
-								<div class="min-w-0 flex-1">
-									<div class="text-sm font-semibold break-all text-foreground">{networkName}</div>
-									<div class="text-xs text-muted-foreground">{m.network_interface()}</div>
-								</div>
-								{#if canDisconnect}
-									<ArcaneButton
-										action="base"
-										tone="outline"
-										customLabel={m.common_disconnect()}
-										loading={disconnectPending[networkName]}
-										disabled={disconnectPending[networkName]}
-										onclick={() => handleDisconnect(networkName, rawNetworkConfig.networkId || networkName)}
-										class="shrink-0 text-destructive hover:text-destructive"
-									/>
-								{/if}
-							</div>
+	<DetailCard
+		icon={NetworksIcon}
+		title={m.resource_networks_cap()}
+		description={m.containers_networks_description()}
+		empty={!container.networkSettings?.networks || Object.keys(container.networkSettings.networks).length === 0}
+		emptyMessage={m.containers_no_networks_connected()}
+	>
+		<div class="divide-y divide-border/60">
+			{#each Object.entries(container.networkSettings.networks) as [networkName, rawNetworkConfig] (networkName)}
+				<section class="py-5 first:pt-0 last:pb-0">
+					<div class="flex items-center gap-3 pb-1">
+						<NetworksIcon class="size-4 shrink-0 text-info" />
+						<div class="min-w-0 flex-1">
+							<div class="text-sm font-semibold break-all text-foreground">{networkName}</div>
+							<div class="text-xs text-muted-foreground">{m.network_interface()}</div>
+						</div>
+						{#if canDisconnect}
+							<ArcaneButton
+								action="base"
+								tone="outline"
+								customLabel={m.common_disconnect()}
+								loading={disconnectPending[networkName]}
+								disabled={disconnectPending[networkName]}
+								onclick={() => handleDisconnect(networkName, rawNetworkConfig.networkId || networkName)}
+								class="shrink-0 text-destructive hover:text-destructive"
+							/>
+						{/if}
+					</div>
 
-							<KeyValueGrid>
-								{#each [{ label: m.containers_ip_address(), value: rawNetworkConfig.ipAddress || m.common_na() }, { label: m.common_gateway(), value: rawNetworkConfig.gateway || m.common_na() }, { label: m.containers_mac_address(), value: rawNetworkConfig.macAddress || m.common_na() }, { label: m.common_subnet(), value: rawNetworkConfig.ipPrefixLen ? `${rawNetworkConfig.ipAddress}/${rawNetworkConfig.ipPrefixLen}` : m.common_na() }] as field (field.label)}
-									<KeyValueCard label={field.label} valueTitle={m.common_click_to_select()}>{field.value}</KeyValueCard>
+					<KeyValueGrid>
+						{#each
+							[
+								{ label: m.containers_ip_address(), value: rawNetworkConfig.ipAddress || m.common_na() },
+								{ label: m.common_gateway(), value: rawNetworkConfig.gateway || m.common_na() },
+								{ label: m.containers_mac_address(), value: rawNetworkConfig.macAddress || m.common_na() },
+								{
+									label: m.common_subnet(),
+									value: rawNetworkConfig.ipPrefixLen
+										? `${rawNetworkConfig.ipAddress}/${rawNetworkConfig.ipPrefixLen}`
+										: m.common_na()
+								}
+							] as field (field.label)
+						}
+							<KeyValueCard label={field.label} valueTitle={m.common_click_to_select()}>{field.value}</KeyValueCard>
+						{/each}
+
+						{#if rawNetworkConfig.globalIPv6Address}
+							<KeyValueCard label={m.ipv6_address()} valueTitle={m.common_click_to_select()}>
+								{rawNetworkConfig.globalIPv6PrefixLen
+									? `${rawNetworkConfig.globalIPv6Address}/${rawNetworkConfig.globalIPv6PrefixLen}`
+									: rawNetworkConfig.globalIPv6Address}
+							</KeyValueCard>
+							<KeyValueCard label={m.ipv6_gateway()} valueTitle={m.common_click_to_select()}>
+								{rawNetworkConfig.ipv6Gateway || m.common_na()}
+							</KeyValueCard>
+						{/if}
+
+						{#if rawNetworkConfig.networkId}
+							<KeyValueCard
+								label={m.network_id()}
+								valueTitle={m.common_click_to_select()}
+								class="lg:col-span-2 2xl:col-span-3"
+							>
+								{rawNetworkConfig.networkId}
+							</KeyValueCard>
+						{/if}
+
+						{#if rawNetworkConfig.endpointId}
+							<KeyValueCard
+								label={m.container_endpoint_id()}
+								valueTitle={m.common_click_to_select()}
+								class="lg:col-span-2 2xl:col-span-3"
+							>
+								{rawNetworkConfig.endpointId}
+							</KeyValueCard>
+						{/if}
+
+						{#if rawNetworkConfig.aliases && rawNetworkConfig.aliases.length > 0}
+							<KeyValueCard label={m.containers_aliases()} stacked class="lg:col-span-2 2xl:col-span-3">
+								{#each withOccurrenceKeys(rawNetworkConfig.aliases) as alias (alias.key)}
+									<div class="cursor-pointer font-mono break-all select-all" title={m.common_click_to_select()}>
+										{alias.value}
+									</div>
 								{/each}
+							</KeyValueCard>
+						{/if}
+					</KeyValueGrid>
+				</section>
+			{/each}
+		</div>
 
-								{#if rawNetworkConfig.globalIPv6Address}
-									<KeyValueCard label={m.ipv6_address()} valueTitle={m.common_click_to_select()}>
-										{rawNetworkConfig.globalIPv6PrefixLen
-											? `${rawNetworkConfig.globalIPv6Address}/${rawNetworkConfig.globalIPv6PrefixLen}`
-											: rawNetworkConfig.globalIPv6Address}
-									</KeyValueCard>
-									<KeyValueCard label={m.ipv6_gateway()} valueTitle={m.common_click_to_select()}>
-										{rawNetworkConfig.ipv6Gateway || m.common_na()}
-									</KeyValueCard>
-								{/if}
-
-								{#if rawNetworkConfig.networkId}
-									<KeyValueCard
-										label={m.network_id()}
-										valueTitle={m.common_click_to_select()}
-										class="lg:col-span-2 2xl:col-span-3"
-									>
-										{rawNetworkConfig.networkId}
-									</KeyValueCard>
-								{/if}
-
-								{#if rawNetworkConfig.endpointId}
-									<KeyValueCard
-										label={m.container_endpoint_id()}
-										valueTitle={m.common_click_to_select()}
-										class="lg:col-span-2 2xl:col-span-3"
-									>
-										{rawNetworkConfig.endpointId}
-									</KeyValueCard>
-								{/if}
-
-								{#if rawNetworkConfig.aliases && rawNetworkConfig.aliases.length > 0}
-									<KeyValueCard label={m.containers_aliases()} stacked class="lg:col-span-2 2xl:col-span-3">
-										{#each withOccurrenceKeys(rawNetworkConfig.aliases) as alias (alias.key)}
-											<div class="cursor-pointer font-mono break-all select-all" title={m.common_click_to_select()}>
-												{alias.value}
-											</div>
-											<!-- fallow-ignore-next-line code-duplication -- container vs swarm-service network; typed props diverge across the boundary -->
-										{/each}
-									</KeyValueCard>
-								{/if}
-							</KeyValueGrid>
-						</section>
-					{/each}
-				</div>
-			{:else}
-				<div class="rounded-lg border border-dashed py-12 text-center text-muted-foreground">
-					<div class="text-sm">{m.containers_no_networks_connected()}</div>
-				</div>
-			{/if}
-
+		{#snippet footer()}
 			{#if canConnect}
 				<div class="mt-5 space-y-3 border-t border-border/60 pt-5">
 					<div>
@@ -252,7 +250,7 @@
 					<div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
 						<SearchableSelect
 							items={connectableNetworks}
-							bind:value={connectNetwork}
+							bind:value={connectForm.inputs.network.value}
 							showCheckboxes={false}
 							disabled={connectPending}
 							class="min-w-44 flex-1"
@@ -260,23 +258,34 @@
 						<Input
 							type="text"
 							placeholder={m.containers_aliases()}
-							bind:value={connectAliases}
+							bind:value={connectForm.inputs.aliases.value}
 							disabled={connectPending}
 							mono
 							class="flex-1"
 							title={m.aliases_note()}
 						/>
-						<Input type="text" placeholder={m.static_ip()} bind:value={connectIp} disabled={connectPending} mono class="flex-1" />
+						<Input
+							type="text"
+							placeholder={m.static_ip()}
+							bind:value={connectForm.inputs.ipv4Address.value}
+							aria-invalid={!!connectForm.inputs.ipv4Address.error}
+							disabled={connectPending}
+							mono
+							class="flex-1"
+						/>
 						<ArcaneButton
 							action="base"
 							tone="outline"
 							customLabel={m.common_connect()}
 							loading={connectPending}
-							disabled={connectPending || !connectNetwork}
+							disabled={connectPending || !networkChosen}
 							onclick={handleConnect}
 							class="shrink-0"
 						/>
 					</div>
+					{#if connectForm.inputs.ipv4Address.error}
+						<p class="text-xs text-destructive">{connectForm.inputs.ipv4Address.error}</p>
+					{/if}
 				</div>
 			{/if}
 
@@ -285,6 +294,6 @@
 					<KeyValueCard label={m.hostname()} valueTitle={m.common_click_to_select()}>{customHostname}</KeyValueCard>
 				</KeyValueGrid>
 			{/if}
-		</Card.Content>
-	</Card.Root>
+		{/snippet}
+	</DetailCard>
 </div>

@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { goto, refreshAll } from '$app/navigation';
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { ResolvedPathname } from '$app/types';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -9,12 +10,11 @@
 	import CodePanel from '#lib/components/code-panel.svelte';
 	import ComposeCreateMenu from '#lib/components/compose-create-menu.svelte';
 	import ComposeFileEditorPanel from '#lib/components/compose-file-editor-panel.svelte';
-	import DockerRunConverterDialog from '#lib/components/compose/docker-run-converter-dialog.svelte';
-	import TemplateSelectionDialog from '#lib/components/dialogs/template-selection-dialog.svelte';
+	import ComposeCreateDialogs from '#lib/components/compose/compose-create-dialogs.svelte';
+	import TemplateLoadNotices from '#lib/components/compose/template-load-notices.svelte';
 	import EditorTabStrip from '#lib/components/editor-tab-strip.svelte';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import ResizableSplit from '#lib/components/resizable-split.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
 	import * as Select from '#lib/components/ui/select/index.js';
@@ -22,13 +22,14 @@
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
 	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
-	import { AlertIcon, ArrowLeftIcon, CreateFileIcon, TrashIcon } from '#lib/icons/index.js';
+	import { ArrowLeftIcon, CreateFileIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { swarmService } from '#lib/services/swarm-service.js';
 	import type { SwarmSyncFile } from '#lib/types/swarm.js';
 	import type { SwarmStackSourceUpdate, SwarmStackSourceWritable } from '#lib/types/ui/swarm.js';
 	import {
+		composeWorkspaceTabs,
 		createComposeEditorSchema,
 		createComposeTemplateDialogFlow,
 		submitComposeResourceForm,
@@ -43,7 +44,6 @@
 		planWorkspaceFileMove,
 		planWorkspaceFileRename,
 		validateWorkspaceFileName,
-		workspaceFileBasename,
 		workspaceFileLanguage
 	} from '#lib/utils/workspace-files.js';
 
@@ -94,7 +94,7 @@
 	const submitLoadingLabel = $derived(isEditMode ? m.common_saving() : m.common_action_creating());
 
 	const initialFormData = untrack(getInitialFormData);
-	const form = createForm<typeof formSchema>(formSchema, initialFormData);
+	const form = createForm(formSchema, initialFormData);
 	let inputs = $derived(form.inputs);
 
 	let composeOpen = $state(true);
@@ -128,7 +128,12 @@
 	}
 
 	const initialStackFileContents = untrack(() =>
-		Object.fromEntries((data.sourceFiles ?? []).map((file) => [file.relativePath, decodeStackFileContent(file.content)]))
+		Object.fromEntries(
+			(data.sourceFiles ?? []).map((file) => [file.relativePath, decodeStackFileContent(file.content)])
+		)
+	);
+	const initialStackFileSources = untrack(() =>
+		Object.fromEntries((data.sourceFiles ?? []).map((file) => [file.relativePath, file.content]))
 	);
 
 	const stackWorkspace = new WorkspaceDraftState({
@@ -201,15 +206,7 @@
 		override: 'text-purple',
 		env: 'text-success'
 	};
-	const stackTabs = $derived(
-		stackOpenTabs.map((key) => ({
-			key,
-			label: fixedTabNames[key] ?? workspaceFileBasename(key.slice(5)),
-			title: fixedTabNames[key] ?? key.slice(5),
-			iconClass: fixedTabIconClass[key] ?? 'text-muted-foreground',
-			pending: false
-		}))
-	);
+	const stackTabs = $derived(composeWorkspaceTabs(stackOpenTabs, fixedTabNames, fixedTabIconClass));
 
 	function addOverride() {
 		overrideActive = true;
@@ -245,13 +242,18 @@
 		stackWorkspace.createFile(parentPath, name);
 	}
 
+	function stackFileSource(relativePath: string): string {
+		const text = stackWorkspace.contents[relativePath] ?? '';
+		const initialPath = stackWorkspace.initialPaths[relativePath] ?? '';
+		const source = initialStackFileSources[initialPath];
+		if (source !== undefined && text === initialStackFileContents[initialPath]) return source;
+		return encodeStackFileContent(text);
+	}
+
 	function buildStackFilePayload(): SwarmSyncFile[] {
 		return stackWorkspace.files
 			.filter((file) => !file.isDirectory)
-			.map((file) => ({
-				relativePath: file.relativePath,
-				content: encodeStackFileContent(stackWorkspace.contents[file.relativePath] ?? '')
-			}));
+			.map((file) => ({ relativePath: file.relativePath, content: stackFileSource(file.relativePath) }));
 	}
 
 	const globalVariableMap = $derived(globalVariablesToMap(data.globalVariables));
@@ -289,14 +291,22 @@
 					destinationId
 				),
 			failureMessage: (name) => m.common_create_failed({ resource: `${m.swarm_stack()} "${name}"` }),
-			onSuccess: async (_result, { name }) => {
-				toast.success(m.common_create_success({ resource: `${m.swarm_stack()} "${name}"` }));
-				await queryClient.invalidateQueries({ queryKey: queryKeys.swarm.stackSource(destinationId, name) });
-				if (leaveGuard.allowLeave()) {
-					goto(resolve('/(app)/swarm/stacks'), { refreshAll: true });
-				}
-			}
+			onSuccess: (_result, { name }) =>
+				finishStackSubmit(
+					m.common_create_success({ resource: `${m.swarm_stack()} "${name}"` }),
+					name,
+					resolve('/(app)/swarm/stacks')
+				)
 		});
+	}
+
+	async function finishStackSubmit(message: string, name: string, href: ResolvedPathname) {
+		toast.success(message);
+		await queryClient.invalidateQueries({ queryKey: queryKeys.swarm.stackSource(destinationId, name) });
+		if (leaveGuard.allowLeave()) {
+			// oxvelte-disable-next-line svelte/no-navigation-without-resolve -- Callers pass a resolved stack route.
+			goto(href, { refreshAll: true });
+		}
 	}
 
 	async function handleSaveStackSource() {
@@ -323,16 +333,14 @@
 					destinationId
 				),
 			failureMessage: (name) => m.common_update_failed({ resource: `${m.swarm_stack()} "${name}"` }),
-			onSuccess: async (_result, { name }) => {
-				toast.success(m.common_update_success({ resource: `${m.swarm_stack()} "${name}"` }));
-				await queryClient.invalidateQueries({ queryKey: queryKeys.swarm.stackSource(destinationId, name) });
-				if (leaveGuard.allowLeave()) {
-					goto(
-						resolve(`/(app)/swarm/stacks/[name]?env=${encodeURIComponent(destinationId)}`, { name: encodeURIComponent(name) }),
-						{ refreshAll: true }
-					);
-				}
-			}
+			onSuccess: (_result, { name }) =>
+				finishStackSubmit(
+					m.common_update_success({ resource: `${m.swarm_stack()} "${name}"` }),
+					name,
+					resolve(`/(app)/swarm/stacks/[name]?env=${encodeURIComponent(destinationId)}`, {
+						name: encodeURIComponent(name)
+					})
+				)
 		});
 	}
 
@@ -367,7 +375,7 @@
 	const leaveGuard = useUnsavedChangesGuard(() => hasChanges);
 
 	const canSubmit = $derived(
-		!!inputs.name.value && !!inputs.composeContent.value && !ui.saving && !ui.converting && !ui.isLoadingTemplateContent
+		formSchema.safeParse(form.data()).success && !ui.saving && !ui.converting && !ui.isLoadingTemplateContent
 	);
 </script>
 
@@ -411,25 +419,21 @@
 
 			<div class="flex items-center gap-2">
 				<ComposeCreateMenu
-					tooltipOpen={!inputs.name.value && !ui.saving && !ui.converting && !ui.isLoadingTemplateContent ? undefined : false}
+					tooltipOpen={
+						!inputs.name.value && !ui.saving && !ui.converting && !ui.isLoadingTemplateContent ? undefined : false
+					}
 					tooltipVisible={inputs.name.value === ''}
-					tooltipTitle={m.compose_project_name_tooltip_title()}
-					tooltipDescription={m.compose_project_name_tooltip_description()}
-					tooltipExample={m.compose_project_name_tooltip_example()}
 					createDisabled={!canSubmit}
 					createLoading={ui.saving}
 					createLabel={submitLabel}
 					createLoadingLabel={submitLoadingLabel}
 					onCreate={() => handleSubmit()}
 					itemsDisabled={ui.saving || ui.converting || ui.isLoadingTemplateContent}
-					useTemplateLabel={m.common_use_template()}
-					onUseTemplate={() => (ui.showTemplateDialog = true)}
-					convertLabel={m.compose_convert_from_docker_run()}
-					onConvert={() => (ui.showConverterDialog = true)}
-					fromGitLabel={m.git_from_git_repo()}
-					onFromGit={() =>
-						goto(resolve(`/(app)/gitops?action=create&targetType=swarm_stack&env=${encodeURIComponent(destinationId)}`))}
-					createTemplateLabel={m.templates_create_template()}
+					bind:templateOpen={ui.showTemplateDialog}
+					bind:converterOpen={ui.showConverterDialog}
+					fromGitHref={resolve(
+						`/(app)/gitops?action=create&targetType=swarm_stack&env=${encodeURIComponent(destinationId)}`
+					)}
 					createTemplateDisabled={!canSubmit || ui.creatingTemplate}
 					createTemplateLoading={ui.creatingTemplate}
 					onCreateTemplate={handleCreateTemplate}
@@ -445,19 +449,15 @@
 					{@render stackNameControl('block')}
 				</div>
 
-				<form class="flex h-full min-h-0 flex-1 flex-col gap-3 px-2 pb-4 sm:px-6" onsubmit={preventDefault(handleSubmit)}>
-					{#if loadNotices.length > 0}
-						<Alert.Root variant="warning" size="sm">
-							<AlertIcon class="size-4" />
-							<Alert.Description>
-								{#each loadNotices as notice (notice)}
-									<p>{notice}</p>
-								{/each}
-							</Alert.Description>
-						</Alert.Root>
-					{/if}
+				<form
+					class="flex h-full min-h-0 flex-1 flex-col gap-3 px-2 pb-4 sm:px-6"
+					onsubmit={preventDefault(handleSubmit)}
+				>
+					<TemplateLoadNotices notices={loadNotices} />
 					{#if !isEditMode}
-						<div class="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3">
+						<div
+							class="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-3 rounded-lg border border-border bg-card px-4 py-3"
+						>
 							<div class="flex items-center gap-2">
 								<Checkbox
 									id="swarm-stack-prune"
@@ -475,7 +475,9 @@
 								<Label for="swarm-stack-registry-auth" weight="normal">{m.swarm_stack_registry_auth()}</Label>
 							</div>
 							<div class="flex min-w-56 items-center gap-2">
-								<Label for="swarm-stack-resolve-image" weight="normal" class="shrink-0">{m.swarm_stack_resolve_image()}</Label>
+								<Label for="swarm-stack-resolve-image" weight="normal" class="shrink-0">
+									{m.swarm_stack_resolve_image()}
+								</Label>
 								<Select.Root type="single" bind:value={deployOptions.resolveImage}>
 									<Select.Trigger id="swarm-stack-resolve-image" class="h-8 min-w-32">
 										<span class="truncate">
@@ -541,12 +543,9 @@
 								>
 									{#snippet actions()}
 										<ComposeFileEditorPanel
-											outlineOpen={treeOutlineOpen}
-											outlineLabel={m.compose_editor_toggle_outline()}
-											onToggleOutline={() => (treeOutlineOpen = !treeOutlineOpen)}
+											bind:outlineOpen={treeOutlineOpen}
 											showDiff={false}
-											commandPaletteLabel={m.compose_editor_command_palette()}
-											onOpenCommandPalette={() => (treeCommandPaletteOpen = true)}
+											bind:commandPaletteOpen={treeCommandPaletteOpen}
 										/>
 									{/snippet}
 									{#key activeStackTab}
@@ -602,7 +601,7 @@
 												bind:commandPaletteOpen={treeCommandPaletteOpen}
 											/>
 										{:else if activeStackTab.startsWith('file:')}
-											{@const relativePath = activeStackTab.slice(5)}
+											{const relativePath = $derived(activeStackTab.slice(5))}
 											<CodePanel
 												variant="plain"
 												open={true}
@@ -627,16 +626,11 @@
 	</div>
 </div>
 
-<DockerRunConverterDialog
-	bind:open={ui.showConverterDialog}
-	environmentId={destinationId}
+<ComposeCreateDialogs
+	bind:converterOpen={ui.showConverterDialog}
+	bind:templateOpen={ui.showTemplateDialog}
 	bind:converting={ui.converting}
-	onConverted={composeHandlers.handleDockerRunConverted}
-/>
-
-<TemplateSelectionDialog
-	bind:open={ui.showTemplateDialog}
+	environmentId={destinationId}
 	templates={data.composeTemplates || []}
-	onSelect={composeHandlers.handleTemplateSelect}
-	onDownloadSuccess={refreshAll}
+	handlers={composeHandlers}
 />

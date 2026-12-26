@@ -13,12 +13,15 @@ import (
 	"strings"
 
 	"github.com/containerd/errdefs"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/capture"
 	"kit.getarcane.app/docker"
 
+	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
@@ -67,14 +70,12 @@ func (e *Engine) fetchContainer(ctx context.Context, definition types.ProviderDe
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to Docker: %w", err)
 	}
+	if common.HasDotSegment(image) {
+		return nil, fmt.Errorf("failed to pull provider image %s: %w", image, common.ErrDotSegmentReference)
+	}
 	if _, inspectErr := dockerClient.ImageInspect(ctx, image); inspectErr != nil {
-		pull, pullErr := dockerClient.ImagePull(ctx, image, mobyClient.ImagePullOptions{})
-		if pullErr != nil {
+		if pullErr := errors.Join(imageref.Pull(ctx, dockerClient, image, mobyClient.ImagePullOptions{}, io.Discard)); pullErr != nil {
 			return nil, fmt.Errorf("failed to pull provider image %s: %w", image, pullErr)
-		}
-		defer func() { _ = pull.Close() }()
-		if renderErr := docker.RenderJSONMessageStream(pull, io.Discard); renderErr != nil {
-			return nil, fmt.Errorf("failed to pull provider image %s: %w", image, renderErr)
 		}
 	}
 
@@ -130,7 +131,8 @@ func (e *Engine) fetchContainer(ctx context.Context, definition types.ProviderDe
 	if format == formatDotenv {
 		values, parseErr := projects.ParseProjectEnvContent(stdout.String(), nil)
 		if parseErr != nil {
-			return nil, fmt.Errorf("container output is not valid dotenv: %w", parseErr)
+			// The parse error quotes the offending line, which can hold a secret value.
+			return nil, errors.New("container output is not valid dotenv")
 		}
 		entries := make([]types.EnvVariable, 0, len(values))
 		for _, key := range slices.Sorted(maps.Keys(values)) {

@@ -8,7 +8,7 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 
 | Branch | Tracks          | Notes                                                                          |
 | ------ | --------------- | ------------------------------------------------------------------------------ |
-| `main` | upstream 3.2.x  | Current line. Carries the fork features below.                                 |
+| `main` | upstream 3.5.x  | Current line. Carries the fork features below.                                 |
 | `2.x`  | upstream 2.17.x | Frozen maintenance line, the former `main`. Only versioned images are updated. |
 
 `main` moved to the v3 line once the v3 images were published; 2.x deployments stay on the
@@ -19,19 +19,20 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 
 | Image                         | Tags                       |
 | ----------------------------- | -------------------------- |
-| `ghcr.io/viogus/arcane`       | `latest`, `3.1.1-cdf.1`, … |
-| `ghcr.io/viogus/arcane-agent` | `latest`, `3.1.1-cdf.1`, … |
+| `ghcr.io/viogus/arcane`       | `latest`, `3.5.0-cdf.1`, … |
+| `ghcr.io/viogus/arcane-agent` | `latest`, `3.5.0-cdf.1`, … |
 
-- `+` is not valid in a Docker tag, so a build labelled `3.1.1+cdf.1` is published as
-  `3.1.1-cdf.1`; the version embedded in the binary keeps the `+`.
+- `+` is not valid in a Docker tag, so a build labelled `3.5.0+cdf.1` is published as
+  `3.5.0-cdf.1`; the version embedded in the binary keeps the `+`.
 - Images are the **lean** variant: the same static binary on `scratch`, with the CA bundle
   and zoneinfo (`timetzdata`) inside the image. They are about 34 MB smaller than the
-  distroless build.
+  distroless build. Note that because `scratch` ships no glibc/shared libraries, Arcane
+  plugins run inside lean images must be statically linked (`CGO_ENABLED=0`).
 - Images are multi-arch (`linux/amd64`, `linux/arm64`) and built by
   `.github/workflows/publish.yml` on GitHub-hosted runners:
 
   ```bash
-  gh workflow run publish.yml -f version=3.1.1+cdf.1 -f move_latest=true
+  gh workflow run publish.yml -f version=3.5.0+cdf.1 -f move_latest=true
   ```
 
   `--ref` defaults to `main`; pass `--ref 2.x` to build the frozen 2.x line.
@@ -92,8 +93,9 @@ renumber it past the fork's versions instead of moving an applied migration: ups
 00123–00126 (with `volume_backup_policies.environment_id` folded into 00124), and upstream 3.2.0's
 `00125` `resource_role_assignments` and `00126` `group_idp_mappings` became 00127–00128, upstream
 00127 `image_patches_patched_ref_index` became 00129, upstream 3.2.1+'s 00128
-`seed_operation_timeouts` and 00129 `gitops_redeploy_policy` became 00130–00131, and upstream
-3.3.x's 00130–00140 became 00132–00142.
+`seed_operation_timeouts` and 00129 `gitops_redeploy_policy` became 00130–00131, upstream
+3.3.x's 00130–00140 became 00132–00142, and upstream 3.4.x–3.5.x's 00141–00152 became
+00143–00154.
 
 ## Upgrading 2.x → 3.x
 
@@ -108,7 +110,7 @@ Upstream v3 is a breaking release; the parts that bite a deployment:
    database restored, not just the old image.
 3. **The agent was renamed** and enrollment replaced the shared registration flow:
    re-enroll agents from the manager rather than reusing old tokens.
-4. Image tags are unchanged in shape (`3.1.1-cdf.1`), but `latest` now points at 3.x.
+4. Image tags are unchanged in shape (`3.5.0-cdf.1`), but `latest` now points at 3.x.
 
 ## Local development
 

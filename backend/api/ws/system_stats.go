@@ -3,6 +3,7 @@ package ws
 import (
 	"cmp"
 	"context"
+	"encoding/json/v2"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
+	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/arcane/v3/pkg/ws"
 	"getarcane.dev/types/v3"
 )
@@ -50,15 +52,24 @@ func (h *WebSocketHandler) acquireSystemStatsSampler(ctx context.Context, interv
 		closeReady := sync.OnceFunc(func() {
 			close(ready)
 		})
-		if val, ok := h.cpuUsageReader(0); ok {
+		val, ok := h.cpuUsageReader(0)
+		h.systemStatsSampler.lifecycleMu.Lock()
+		owned := h.systemStatsSampler.wake == wake
+		if owned && ok {
 			h.cpuCache.Store(val)
 		}
-		if samplerCtx.Err() != nil {
+		h.systemStatsSampler.lifecycleMu.Unlock()
+		if !owned || samplerCtx.Err() != nil {
 			closeReady()
 			return
 		}
 
-		h.systemStatsSampler.latest.Store(collect(samplerCtx))
+		stats := collect(samplerCtx)
+		h.systemStatsSampler.lifecycleMu.Lock()
+		if h.systemStatsSampler.wake == wake {
+			h.systemStatsSampler.publish(stats)
+		}
+		h.systemStatsSampler.lifecycleMu.Unlock()
 		closeReady()
 		if samplerCtx.Err() != nil {
 			return
@@ -157,13 +168,30 @@ func (h *WebSocketHandler) runSystemStatsSampler(ctx context.Context, wake <-cha
 		case <-wake:
 			rearm()
 		case <-ticker.C:
-			if val, ok := h.cpuUsageReader(0); ok {
+			val, ok := h.cpuUsageReader(0)
+			h.systemStatsSampler.lifecycleMu.Lock()
+			owned := h.systemStatsSampler.wake == wake
+			if owned && ok {
 				h.cpuCache.Store(val)
 			}
-			h.systemStatsSampler.latest.Store(collect(ctx))
+			h.systemStatsSampler.lifecycleMu.Unlock()
+			if !owned {
+				return
+			}
+			stats := collect(ctx)
+			h.systemStatsSampler.lifecycleMu.Lock()
+			if h.systemStatsSampler.wake == wake {
+				h.systemStatsSampler.publish(stats)
+			}
+			h.systemStatsSampler.lifecycleMu.Unlock()
 			rearm()
 		}
 	}
+}
+
+func (s *systemStatsSampler) publish(stats types.SystemStats) {
+	body, err := json.Marshal(stats, jsonx.DurationNano)
+	s.latest.Store(systemStatsPayload{err: err, body: body})
 }
 
 func (h *WebSocketHandler) collectSystemStats(ctx context.Context) types.SystemStats {
@@ -325,8 +353,11 @@ func (h *WebSocketHandler) SystemStats(c *echo.Context) error {
 	go ws.KeepAlive(ctx, cancel, conn)
 
 	send := func() error {
-		stats, _ := h.systemStatsSampler.latest.Load()
-		return writeWSJSON(ctx, conn, stats)
+		payload, _ := h.systemStatsSampler.latest.Load()
+		if payload.err != nil {
+			return payload.err
+		}
+		return writeWSMessage(ctx, conn, payload.body)
 	}
 
 	if err := send(); err != nil {

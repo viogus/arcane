@@ -44,7 +44,7 @@ COPY cli ./cli
 COPY backend/go.mod backend/go.sum ./backend/
 WORKDIR /build/backend
 RUN --mount=type=cache,target=/go/pkg/mod \
-    GOSUMDB=off go mod download
+    go mod download
 COPY backend ./
 COPY .arcane.json ../arcane.json
 
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux \
     go build \
     -tags "${BUILD_TAGS}${ENABLED_FEATURES:+,buildables}" \
-    -ldflags "-w -s -X 'getarcane.dev/arcane/v3/buildables.EnabledFeatures=${ENABLED_FEATURES}'-X getarcane.dev/arcane/v3/internal/config.Version=${VERSION} -X getarcane.dev/arcane/v3/internal/config.Revision=${REVISION} -X getarcane.dev/arcane/v3/internal/config.BuildTime=${BUILD_TIME} -X getarcane.dev/arcane/v3/internal/config.NodeVersion=${NODE_VERSION} -X getarcane.dev/arcane/v3/internal/config.SvelteKitVersion=${SVELTEKIT_VERSION}" \
+    -ldflags "-w -s -X 'getarcane.dev/arcane/v3/buildables.EnabledFeatures=${ENABLED_FEATURES}' -X getarcane.dev/arcane/v3/internal/config.Version=${VERSION} -X getarcane.dev/arcane/v3/internal/config.Revision=${REVISION} -X getarcane.dev/arcane/v3/internal/config.BuildTime=${BUILD_TIME} -X getarcane.dev/arcane/v3/internal/config.NodeVersion=${NODE_VERSION} -X getarcane.dev/arcane/v3/internal/config.SvelteKitVersion=${SVELTEKIT_VERSION}" \
     -trimpath \
     -o /build/arcane \
     ./cmd/main.go
@@ -79,7 +79,48 @@ RUN mkdir -p /build/lean-rootfs/tmp /build/lean-rootfs/etc \
     && printf 'root:x:0:0:root:/root:/bin/sh\nnonroot:x:65532:65532:nonroot:/app/data:/bin/sh\n' > /build/lean-rootfs/etc/passwd \
     && printf 'root:x:0:\nnonroot:x:65532:\n' > /build/lean-rootfs/etc/group
 
-# Stage 3: Hardened Production Image
+# Stage 3: Lean Production Image
+# The same static binary and data layout on an empty base instead of the distroless runtime,
+# which drops the glibc/libcrypto/libcurl stack the binary does not need. Built with the
+# timetzdata tag so zoneinfo travels inside the binary. Selected with --target runner-lean by
+# the fork's publish workflow. Placed before runner-hardened so un-targeted builds (such as E2E)
+# keep upstream's default distroless target.
+FROM scratch AS runner-lean
+
+ARG TARGETARCH
+
+ENV ARCANE_PORT=3552
+ENV ARCANE_ENVIRONMENT=production
+ENV ARCANE_IN_CONTAINER=true
+ENV PATH="/app:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    ROCR_VISIBLE_DEVICES=all \
+    HIP_VISIBLE_DEVICES=all \
+    ONEAPI_DEVICE_SELECTOR=level_zero:*,opencl:* \
+    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/opt/rocm/lib:/opt/intel/oneapi/lib:/opt/intel/oneapi/lib/intel64:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib:/lib64:/lib
+
+WORKDIR /app
+
+# The container starts as "root", but arcane drops to the requested PUID and PGID after the
+# runtime is initialized.
+USER 0:0
+
+COPY --from=backend-builder --chown=65532:65532 /build/rootfs/app/ /app/
+COPY --from=backend-builder --chown=65532:65532 /build/rootfs/builds/ /builds/
+COPY --from=backend-builder /build/lean-rootfs/ /
+COPY --from=ghcr.io/getarcaneapp/base:distroless /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=backend-builder --chown=65532:65532 /build/arcane .
+
+EXPOSE 3552
+VOLUME ["/app/data"]
+
+LABEL com.getarcaneapp.arcane="true" \
+      com.getarcaneapp.arcane.base="scratch"
+
+CMD ["./arcane"]
+
+# Stage 4: Hardened Production Image (default target)
 FROM ${ARCANE_RUNTIME_BASE_IMAGE} AS runner-hardened
 
 ARG TARGETARCH
@@ -99,7 +140,7 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
 
 WORKDIR /app
 
-# The container starts as "root", but arcane drops to the requetsed PUID and PGID after the runtime is initialized 
+# The container starts as "root", but arcane drops to the requested PUID and PGID after the runtime is initialized
 USER 0:0
 
 ENV PATH="/app:$PATH"
@@ -110,45 +151,5 @@ EXPOSE 3552
 VOLUME ["/app/data"]
 
 LABEL com.getarcaneapp.arcane="true"
-
-CMD ["./arcane"]
-
-# Stage 4: Lean Production Image
-# The same static binary and data layout on an empty base instead of the distroless runtime,
-# which drops the glibc/libcrypto/libcurl stack the binary does not need. Built with the
-# timetzdata tag so zoneinfo travels inside the binary. Selected with --target runner-lean by
-# the fork's publish workflow.
-FROM scratch AS runner-lean
-
-ARG TARGETARCH
-
-ENV ARCANE_PORT=3552
-ENV ARCANE_ENVIRONMENT=production
-ENV ARCANE_IN_CONTAINER=true
-ENV PATH="/app:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    ROCR_VISIBLE_DEVICES=all \
-    HIP_VISIBLE_DEVICES=all \
-    ONEAPI_DEVICE_SELECTOR=level_zero:*,opencl:* \
-    LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/opt/rocm/lib:/opt/intel/oneapi/lib:/opt/intel/oneapi/lib/intel64:/usr/lib64:/usr/lib:/lib64:/lib
-
-WORKDIR /app
-
-# The container starts as "root", but arcane drops to the requested PUID and PGID after the
-# runtime is initialized.
-USER 0:0
-
-COPY --from=backend-builder --chown=65532:65532 /build/rootfs/app/ /app/
-COPY --from=backend-builder --chown=65532:65532 /build/rootfs/builds/ /builds/
-COPY --from=backend-builder --chown=65532:65532 /build/lean-rootfs/ /
-COPY --from=ghcr.io/getarcaneapp/base:distroless /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=backend-builder --chown=65532:65532 /build/arcane .
-
-EXPOSE 3552
-VOLUME ["/app/data"]
-
-LABEL com.getarcaneapp.arcane="true" \
-      com.getarcaneapp.arcane.base="scratch"
 
 CMD ["./arcane"]

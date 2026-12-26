@@ -71,10 +71,11 @@
 	]}
 >
 	{#snippet content({ formInputs, mixed, settings }, scope)}
-		{@const trivyEnvironmentId = scope.entries.find(({ environment }) =>
-			featureStore.isEnabled('vulnerabilityManagement', environment.id)
-		)?.environment.id}
-		{@const activeTab = !trivyEnvironmentId && securitySubTab === 'trivy' ? 'patching' : securitySubTab}
+		{const trivyEnvironmentId = $derived(
+			scope.entries.find(({ environment }) => featureStore.isEnabled('vulnerabilityManagement', environment.id))
+				?.environment.id
+		)}
+		{const activeTab = $derived(!trivyEnvironmentId && securitySubTab === 'trivy' ? 'patching' : securitySubTab)}
 		<Tabs.Root value={activeTab} class="w-full">
 			<div class="mb-4">
 				<TabBar
@@ -85,22 +86,25 @@
 				/>
 			</div>
 			{#if trivyEnvironmentId}
+				{#snippet updateGate()}
+					<VulnerabilityUpdateGateSettings {formInputs} {mixed} />
+				{/snippet}
 				<Tabs.Content value="trivy">
-					<div class="space-y-8">
-						<TrivySecuritySettings {formInputs} {mixed} environmentId={trivyEnvironmentId} />
-						{#if settings.values.vulnerabilityUpdateGateEnabled !== undefined}
-							<VulnerabilityUpdateGateSettings {formInputs} {mixed} />
-						{/if}
-					</div>
+					<TrivySecuritySettings
+						{formInputs}
+						{mixed}
+						environmentId={trivyEnvironmentId}
+						updateGate={settings.values.vulnerabilityUpdateGateEnabled !== undefined ? updateGate : undefined}
+					/>
 				</Tabs.Content>
 			{/if}
 			<Tabs.Content value="patching">
 				<ImagePatchSettings
 					{formInputs}
 					{mixed}
-					scheduleEnvironmentId={trivyEnvironmentId && hasPermission('jobs:read', trivyEnvironmentId)
-						? trivyEnvironmentId
-						: undefined}
+					scheduleEnvironmentId={
+						trivyEnvironmentId && hasPermission('jobs:read', trivyEnvironmentId) ? trivyEnvironmentId : undefined
+					}
 				/>
 			</Tabs.Content>
 			<Tabs.Content value="lifecycle">

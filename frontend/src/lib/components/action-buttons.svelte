@@ -17,7 +17,8 @@
 	import { containerService } from '#lib/services/container-service.js';
 	import { projectService } from '#lib/services/project-service.js';
 	import { deployOptionsStore } from '#lib/stores/deploy-options.store.svelte.js';
-	import { operationWatchStore } from '#lib/stores/operation-watch.store.svelte.js';
+	import { environmentStore, LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
+	import { operationWatchStore, type OperationWatch } from '#lib/stores/operation-watch.store.svelte.js';
 	import type { MessageResponse } from '#lib/types/base.js';
 	import type { ContainerDetails } from '#lib/types/container.js';
 	import type { Project, ProjectDeployOptions } from '#lib/types/project.js';
@@ -90,6 +91,16 @@
 	} = $props();
 
 	const environmentSettings = useEnvironmentSettings(() => environmentId);
+	const supportsProjectWatch = $derived(
+		environmentId === LOCAL_DOCKER_ENVIRONMENT_ID ||
+			(type === 'project' &&
+				environmentStore.available.some(
+					(env) => env.id === environmentId && env.agentCapabilities?.includes('project-log-resume-v1')
+				))
+	);
+	const projectWatchLabel = $derived(
+		supportsProjectWatch ? m.watch_output() : `${m.watch_output()} — ${m.metrics_history_agent_outdated()}`
+	);
 	const queryClient = useQueryClient();
 
 	const isLoading = $state<LoadingStates>({
@@ -164,21 +175,23 @@
 
 	// Set from the redeploy stream's started frame so the success toast can link
 	// to the activity.
-	let redeployActivityId = $state<string | undefined>(undefined);
+	let redeployActivityId: string | undefined;
 
 	const redeployMutation = createMutation(() => ({
 		mutationKey: ['action', 'redeploy', type, id],
 		mutationFn: ({
-			watch = false,
+			session,
 			target,
 			pullPolicy
 		}: {
-			watch?: boolean;
+			session?: OperationWatch;
 			target: ActionTarget;
 			pullPolicy?: ProjectDeployOptions['pullPolicy'];
 		}) => {
 			if (type === 'container') {
-				return tryCatch<ContainerDetails | Project>(containerService.redeployContainer(target.id, target.environmentId));
+				return tryCatch<ContainerDetails | Project>(
+					containerService.redeployContainer(target.id, target.environmentId)
+				);
 			}
 			// Taken inside mutationFn so cancelling the confirm dialog doesn't
 			// spend the single-shot recreateVolumes opt-in.
@@ -193,9 +206,7 @@
 					'redeploy',
 					(frame) => {
 						redeployActivityId = activityIdFromStreamFrame(frame) ?? redeployActivityId;
-						if (watch) {
-							operationWatchStore.onLine(frame);
-						}
+						session?.onLine(frame);
 					},
 					options,
 					target.environmentId
@@ -217,7 +228,9 @@
 					containerService.deleteContainer(target.id, { volumes: removeVolumes, environmentId: target.environmentId })
 				);
 			}
-			return tryCatch<MessageResponse | void>(projectService.destroyProject(target.id, removeVolumes, target.environmentId));
+			return tryCatch<MessageResponse | void>(
+				projectService.destroyProject(target.id, removeVolumes, target.environmentId)
+			);
 		},
 		onMutate: () => setLoading('remove', true),
 		onSettled: () => setLoading('remove', false)
@@ -240,19 +253,29 @@
 	type ActionTarget = { id: string; environmentId: string };
 	const actionTarget = (): ActionTarget => ({ id, environmentId });
 	const canStart = $derived(
-		type === 'container' ? hasPermission('containers:start', environmentId) : hasPermission('projects:deploy', environmentId)
+		type === 'container'
+			? hasPermission('containers:start', environmentId)
+			: hasPermission('projects:deploy', environmentId)
 	);
 	const canStop = $derived(
-		type === 'container' ? hasPermission('containers:stop', environmentId) : hasPermission('projects:down', environmentId)
+		type === 'container'
+			? hasPermission('containers:stop', environmentId)
+			: hasPermission('projects:down', environmentId)
 	);
 	const canRestart = $derived(
-		type === 'container' ? hasPermission('containers:restart', environmentId) : hasPermission('projects:restart', environmentId)
+		type === 'container'
+			? hasPermission('containers:restart', environmentId)
+			: hasPermission('projects:restart', environmentId)
 	);
 	const canRedeploy = $derived(
-		type === 'container' ? hasPermission('containers:redeploy', environmentId) : hasPermission('projects:deploy', environmentId)
+		type === 'container'
+			? hasPermission('containers:redeploy', environmentId)
+			: hasPermission('projects:deploy', environmentId)
 	);
 	const canRemove = $derived(
-		type === 'container' ? hasPermission('containers:delete', environmentId) : hasPermission('projects:delete', environmentId)
+		type === 'container'
+			? hasPermission('containers:delete', environmentId)
+			: hasPermission('projects:delete', environmentId)
 	);
 	const canPull = $derived(type === 'project' && hasPermission('projects:deploy', environmentId));
 	const canBuild = $derived(type === 'project' && hasPermission('projects:deploy', environmentId));
@@ -268,12 +291,14 @@
 			const target = actionTarget();
 			const originPathname = page.url.pathname;
 			const originEnv = page.url.searchParams.get('env');
+			let title = m.common_remove_title({ resource: m.resource_container() });
 			let message = m.common_confirm_removal_message({ type: m.container() });
 			if (type === 'project') {
+				title = m.common_destroy_title({ resource: m.resource_project() });
 				message = m.common_confirm_destroy_message({ type: m.project() });
 			}
 			openConfirmDialog({
-				title: type === 'project' ? m.compose_destroy() : m.common_confirm_removal_title(),
+				title,
 				message,
 				confirm: {
 					label: type === 'project' ? m.compose_destroy() : m.common_remove(),
@@ -298,7 +323,7 @@
 								}
 								if (page.url.pathname !== originPathname || page.url.searchParams.get('env') !== originEnv) return;
 								if (onBeforeRemoveNavigate && !onBeforeRemoveNavigate()) return;
-								goto(type === 'project' ? resolve('/(app)/projects') : resolve('/(app)/containers'));
+								goto(resolve(type === 'project' ? '/(app)/projects' : '/(app)/containers'));
 							}
 						});
 					}
@@ -345,7 +370,7 @@
 		}
 		if (type === 'container') {
 			openConfirmDialog({
-				title: m.container_confirm_redeploy_title(),
+				title: m.common_redeploy_title({ resource: m.resource_container() }),
 				message: m.container_confirm_redeploy_message(),
 				confirm: {
 					label: m.common_redeploy(),
@@ -359,16 +384,14 @@
 
 	async function handleRedeploy(watch: boolean, target: ActionTarget, pullPolicy?: ProjectDeployOptions['pullPolicy']) {
 		const operationStartedAt = Math.floor(Temporal.Now.instant().epochMilliseconds / 1000);
-		if (watch) {
-			operationWatchStore.start(`${m.common_redeploy()} — ${name ?? id}`);
-		}
-		const result = await redeployMutation.mutateAsync({ watch, target, pullPolicy });
-		if (watch && result.error) {
-			operationWatchStore.fail(result.error.message || m.common_action_failed_with_type({ action: m.common_redeploy(), type }));
+		const session = watch ? operationWatchStore.start(`${m.common_redeploy()} — ${name ?? id}`) : undefined;
+		const result = await redeployMutation.mutateAsync({ session, target, pullPolicy });
+		if (session?.active && result.error) {
+			session.fail(result.error.message || m.common_action_failed_with_type({ action: m.common_redeploy(), type }));
 			return;
 		}
-		if (watch) {
-			enterInteractiveWatch(operationStartedAt, target);
+		if (session?.active) {
+			enterInteractiveWatch(session, operationStartedAt, target);
 		}
 		await handleApiResultWithCallbacks({
 			result,
@@ -414,16 +437,14 @@
 
 		const operationStartedAt = Math.floor(Temporal.Now.instant().epochMilliseconds / 1000);
 		const target = actionTarget();
-		if (watch) {
-			operationWatchStore.start(`${deployButtonLabel} — ${name ?? id}`);
-		}
+		const session = watch ? operationWatchStore.start(`${deployButtonLabel} — ${name ?? id}`) : undefined;
 
 		try {
 			const deployed = await tryCatch(
 				projectService.deployProject(
 					target.id,
 					'up',
-					watch ? (frame: unknown) => operationWatchStore.onLine(frame) : () => {},
+					session?.onLine ?? (() => {}),
 					options ?? { ...deployOptionsStore.takeRequestOptions(), build: projectHasBuildDirective },
 					target.environmentId
 				)
@@ -433,15 +454,15 @@
 				if (deployed.error instanceof Error) {
 					message = deployed.error.message;
 				}
-				if (watch) {
-					operationWatchStore.fail(message);
+				if (session?.active) {
+					session.fail(message);
 				} else {
 					toast.error(message);
 				}
 				return;
 			}
-			if (watch) {
-				enterInteractiveWatch(operationStartedAt, target);
+			if (session?.active) {
+				enterInteractiveWatch(session, operationStartedAt, target);
 			}
 			itemState = 'running';
 			onActionComplete('running');
@@ -450,10 +471,10 @@
 		}
 	}
 
-	function enterInteractiveWatch(operationStartedAt: number, target: ActionTarget) {
-		operationWatchStore.append(`Attaching to ${name ?? id}`);
-		const detach = attachProjectLogsToWatch(target.id, operationStartedAt, target.environmentId);
-		operationWatchStore.setOnClose(() => {
+	function enterInteractiveWatch(session: OperationWatch, operationStartedAt: number, target: ActionTarget) {
+		session.append(`Attaching to ${name ?? id}`);
+		const detach = attachProjectLogsToWatch(target.id, operationStartedAt, target.environmentId, session.append);
+		session.setOnClose(() => {
 			detach();
 			void handleStop(target);
 		});
@@ -500,22 +521,14 @@
 	async function handleProjectPull(watch = false) {
 		setLoading('pull', true);
 
-		if (watch) {
-			operationWatchStore.start(`${m.pull()} — ${name ?? id}`);
-		}
+		const session = watch ? operationWatchStore.start(`${m.pull()} — ${name ?? id}`) : undefined;
 
 		try {
-			const pulled = await tryCatch(
-				projectService.pullProjectImages(
-					id,
-					watch ? (frame: unknown) => operationWatchStore.onLine(frame) : () => {},
-					environmentId
-				)
-			);
+			const pulled = await tryCatch(projectService.pullProjectImages(id, session?.onLine ?? (() => {}), environmentId));
 			if (pulled.error !== null) {
 				const message = pulled.error instanceof Error ? pulled.error.message : m.images_pull_failed();
-				if (watch) {
-					operationWatchStore.fail(message);
+				if (session?.active) {
+					session.fail(message);
 				} else {
 					toast.error(message);
 				}
@@ -699,7 +712,7 @@
 	});
 </script>
 
-{#snippet watchItem(onWatch: () => void, disabled: boolean, label = m.watch_output())}
+{#snippet watchItem(onWatch: () => void, disabled: boolean, label: string)}
 	<DropdownMenu.Item onclick={onWatch} {disabled}>
 		<TerminalIcon class="size-4" />
 		{label}
@@ -709,13 +722,13 @@
 {#snippet upMenu(disabled: boolean)}
 	<DeployOptionsMenuItems />
 	<DropdownMenu.Separator />
-	{@render watchItem(() => confirmDeploy(true), disabled)}
+	{@render watchItem(() => confirmDeploy(true), disabled || !supportsProjectWatch, projectWatchLabel)}
 {/snippet}
 
 {#snippet redeployMenu(disabled: boolean)}
 	<DeployOptionsMenuItems />
 	<DropdownMenu.Separator />
-	{@render watchItem(() => confirmRedeploy(true), disabled)}
+	{@render watchItem(() => confirmRedeploy(true), disabled || !supportsProjectWatch, projectWatchLabel)}
 {/snippet}
 
 {#snippet pullMenu(disabled: boolean)}

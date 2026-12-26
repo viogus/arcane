@@ -1,7 +1,12 @@
 <script lang="ts" generics="TData extends Record<string, any> & { id: string }">
 	import { createTable, createTableState, renderComponent, renderSnippet } from '@tanstack/svelte-table';
-	import type { ColumnFiltersState, RowSelectionState, SortingState, ColumnVisibilityState } from '@tanstack/table-core';
-	import { onDestroy, untrack } from 'svelte';
+	import type {
+		ColumnFiltersState,
+		RowSelectionState,
+		SortingState,
+		ColumnVisibilityState
+	} from '@tanstack/table-core';
+	import { untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import type { Component } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -40,8 +45,8 @@
 		type SelectionModifiers,
 		type SortState,
 		type TableViewMode,
-		encodeHidden,
-		applyHiddenPatch,
+		encodeVisibility,
+		applyVisibilityPatch,
 		encodeFilters,
 		encodeSort,
 		buildMobileVisibility,
@@ -157,7 +162,9 @@
 			?.filterOptions?.map((option) => ({ id: String(option.value), name: option.label }))
 	);
 	const showEnvironmentColumn = $derived((environmentFilterScope ?? environmentStore.shown).length > 1);
-	const activeColumns = $derived(showEnvironmentColumn ? columns : columns.filter((col) => col.id !== ENVIRONMENT_FILTER));
+	const activeColumns = $derived(
+		showEnvironmentColumn ? columns : columns.filter((col) => col.id !== ENVIRONMENT_FILTER)
+	);
 	const columnFilters = $derived(
 		fromFilterMap(requestOptions?.filters, environmentFilterScope).filter(
 			(filter) => showEnvironmentColumn || filter.id !== ENVIRONMENT_FILTER
@@ -202,6 +209,7 @@
 
 	let desktopScrollEl = $state<HTMLElement>();
 	let gridScrollEl = $state<HTMLElement>();
+	let layoutWidth = $state(0);
 	let overflow = $state.raw<ScrollOverflow>({ below: false, left: false, right: false, scrollable: false });
 	let mobileScrollEl = $state<HTMLElement>();
 	const isMobile = new IsMobile();
@@ -232,11 +240,22 @@
 		};
 	}
 
+	function trackLayoutWidth(node: HTMLElement) {
+		const update = () => {
+			layoutWidth = node.clientWidth;
+		};
+		update();
+		const observer = new ResizeObserver(update);
+		observer.observe(node);
+		return () => observer.disconnect();
+	}
+
 	function fitToViewport(node: HTMLElement) {
 		const ancestors: HTMLElement[] = [];
 		for (let el = node.parentElement; el; el = el.parentElement) ancestors.push(el);
 		const scrollContainer =
-			ancestors.find((el) => ['auto', 'scroll', 'overlay'].includes(getComputedStyle(el).overflowY)) ?? document.documentElement;
+			ancestors.find((el) => ['auto', 'scroll', 'overlay'].includes(getComputedStyle(el).overflowY)) ??
+			document.documentElement;
 		let frame = 0;
 		const update = () => {
 			cancelAnimationFrame(frame);
@@ -246,7 +265,8 @@
 				for (const el of ancestors) {
 					const style = getComputedStyle(el);
 					top += el.scrollTop;
-					bottomGap += parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth) + parseFloat(style.marginBottom);
+					bottomGap +=
+						parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth) + parseFloat(style.marginBottom);
 				}
 				const available = window.innerHeight - top - bottomGap;
 				node.style.maxHeight = `${Math.max(available, window.innerHeight / 2)}px`;
@@ -363,11 +383,15 @@
 		const ids = orderedRowIds;
 		const orderKey = ids.join('\0');
 		const anchor =
-			modifiers?.shiftKey && rangeAnchor?.orderKey === orderKey && rangeAnchor.selection === selectedIds ? rangeAnchor : null;
+			modifiers?.shiftKey && rangeAnchor?.orderKey === orderKey && rangeAnchor.selection === selectedIds
+				? rangeAnchor
+				: null;
 		const anchorIndex = anchor ? ids.indexOf(anchor.id) : -1;
 		const targetIndex = anchor ? ids.indexOf(id) : -1;
 		const useRange = anchorIndex >= 0 && targetIndex >= 0;
-		const rangeIds = useRange ? ids.slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1) : [id];
+		const rangeIds = useRange
+			? ids.slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1)
+			: [id];
 		if (checked) {
 			selectedIds = Array.from(new Set([...(selectedIds ?? []), ...rangeIds]));
 		} else {
@@ -385,9 +409,8 @@
 				id: 'select',
 				header: ({ table }) => {
 					const pageIds = table.getRowModel().rows.map((r) => r.id);
-					const selectedSet = new Set(selectedIds ?? []);
 					const total = pageIds.length;
-					const selectedOnPage = pageIds.filter((id) => selectedSet.has(id)).length;
+					const selectedOnPage = pageIds.filter((id) => selectedIdSet.has(id)).length;
 					const checked = total > 0 && selectedOnPage === total;
 					const indeterminate = selectedOnPage > 0 && selectedOnPage < total;
 
@@ -402,7 +425,7 @@
 				cell: ({ row }) => {
 					const id = row.id;
 					return renderComponent(TableCheckbox, {
-						checked: (selectedIds ?? []).includes(id),
+						checked: selectedIdSet.has(id),
 						onCheckedChange: (value, modifiers) => onToggleRow(!!value, id, modifiers),
 						'aria-label': m.common_select_row()
 					});
@@ -570,7 +593,11 @@
 			else nextVisibility = updater;
 			columnVisibility = nextVisibility;
 			if (enablePersist && prefs) {
-				prefs.current = { ...prefs.current, hiddenColumns: encodeHidden(columnVisibility) };
+				prefs.current = {
+					...prefs.current,
+					hiddenColumns: encodeVisibility(columnVisibility, false),
+					shownColumns: encodeVisibility(columnVisibility, true)
+				};
 			}
 
 			const activeSort = requestOptions?.sort;
@@ -624,14 +651,6 @@
 		}))
 	);
 
-	let builtRowIndex: { rows: ArcaneRow<TData>[]; index: Map<string, { row: ArcaneRow<TData>; index: number }> } | undefined;
-	const rowIndex = $derived.by(() => {
-		const rows = table.getRowModel().rows;
-		if (builtRowIndex?.rows !== rows)
-			builtRowIndex = { rows, index: new Map(rows.map((row, index) => [row.id, { row, index }])) };
-		return builtRowIndex.index;
-	});
-
 	const effectiveGroupedRows = $derived.by((): GroupedData<TData>[] | null => {
 		if (groupedRows) return groupedRows;
 		if (!groupBy) return null;
@@ -644,9 +663,12 @@
 
 	const orderedRowIds = $derived.by((): string[] => {
 		const groups = effectiveGroupedRows;
-		if (!groups || groups.length === 0) return table.getRowModel().rows.map((row) => row.id);
+		const { rows, rowsById } = table.getRowModel();
+		if (!groups || groups.length === 0) return rows.map((row) => row.id);
 		return groups.flatMap((group) =>
-			(groupCollapsedState[group.groupName] ?? true) ? [] : getTableRowsForItems(rowIndex, group.items).map((row) => row.id)
+			(groupCollapsedState[group.groupName] ?? true)
+				? []
+				: getTableRowsForItems(rowsById, group.items).map((row) => row.id)
 		);
 	});
 
@@ -683,9 +705,6 @@
 		}
 	}
 
-	let lastPersistedSettings: string | null = null;
-	let persistTimeout: ReturnType<typeof setTimeout> | undefined;
-
 	export function persistSort(sort: SortState | undefined) {
 		if (!enablePersist || !prefs) return;
 		prefs.current = { ...prefs.current, sort: encodeSort(sort) };
@@ -693,17 +712,9 @@
 
 	export function persistCustomSettings(settings: Record<string, unknown>) {
 		if (!preferencesReady || !prefs) return;
-		const settingsJson = JSON.stringify(settings);
-		clearTimeout(persistTimeout);
-		if (settingsJson === lastPersistedSettings) return;
-		const owner = prefs;
-		persistTimeout = setTimeout(() => {
-			owner.current = { ...owner.current, custom: settings };
-			lastPersistedSettings = settingsJson;
-		}, 100);
+		if (JSON.stringify(settings) === JSON.stringify(prefs.current.custom ?? {})) return;
+		prefs.current = { ...prefs.current, custom: settings };
 	}
-
-	onDestroy(() => clearTimeout(persistTimeout));
 
 	function restorePreferences() {
 		if (!prefs) {
@@ -717,7 +728,8 @@
 		}
 
 		const patchedVisibility = { ...columnVisibility };
-		applyHiddenPatch(patchedVisibility, snapshot.hiddenColumns);
+		applyVisibilityPatch(patchedVisibility, snapshot.shownColumns, true);
+		applyVisibilityPatch(patchedVisibility, snapshot.hiddenColumns, false);
 		columnVisibility = patchedVisibility;
 
 		const effectiveSearch = (requestOptions?.search ?? '').trim() || snapshot.search;
@@ -746,7 +758,6 @@
 		}
 
 		preferencesReady = true;
-		persistCustomSettings(customSettings);
 	}
 
 	untrack(restorePreferences);
@@ -769,7 +780,9 @@
 	const showSkeleton = $derived(loading && !loadingState);
 	const failedEnvironments = $derived(items.failedEnvironments ?? []);
 	const excludedEnvironments = $derived(items.excludedEnvironments ?? []);
-	const hasTableIssues = $derived(failedEnvironments.length > 0 || excludedEnvironments.length > 0 || Boolean(refreshError));
+	const hasTableIssues = $derived(
+		failedEnvironments.length > 0 || excludedEnvironments.length > 0 || Boolean(refreshError)
+	);
 	const issuesPillLabel = $derived.by(() => {
 		if (failedEnvironments.length > 0) return m.count_unavailable({ count: failedEnvironments.length });
 		if (excludedEnvironments.length > 0) return m.count_not_shown({ count: excludedEnvironments.length });
@@ -780,10 +793,10 @@
 {#snippet RetryButton(retry: () => Promise<unknown>)}
 	<ArcaneButton
 		action="refresh"
-		size="sm"
 		customLabel={m.common_retry()}
-		class="h-7 px-2.5 text-xs"
-		onClickPromise={async () => handleApiResultWithCallbacks({ result: await tryCatch(retry()), message: m.common_failed() })}
+		onClickPromise={async () =>
+			handleApiResultWithCallbacks({ result: await tryCatch(retry()), message: m.common_failed() })
+		}
 	/>
 {/snippet}
 
@@ -795,10 +808,9 @@
 					{...props}
 					action="base"
 					tone="outline-warning"
-					size="sm"
 					icon={AlertIcon}
 					customLabel={issuesPillLabel}
-					class="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+					class="shrink-0"
 				/>
 			{/snippet}
 		</Popover.Trigger>
@@ -882,7 +894,6 @@
 	<ArcaneTableMobileView
 		scrollElement={mobileScrollEl}
 		initialScrollTop={scrollPositions.mobile.top}
-		{rowIndex}
 		{table}
 		{mobileCard}
 		{mobileFieldVisibility}
@@ -944,6 +955,7 @@
 		{#if !isMobile.current && viewMode === 'grid'}
 			<div
 				{@attach (node) => restoreScroll(node, 'grid')}
+				{@attach trackLayoutWidth}
 				{@attach trackOverflow((value) => (overflow = value))}
 				bind:this={gridScrollEl}
 				data-table-scroll="grid"
@@ -951,8 +963,8 @@
 			>
 				<ArcaneTableGridView
 					scrollElement={gridScrollEl}
+					{layoutWidth}
 					initialScrollTop={scrollPositions.grid.top}
-					{rowIndex}
 					{table}
 					{selectedIdSet}
 					{selectionDisabled}
@@ -973,6 +985,7 @@
 		{:else if !isMobile.current}
 			<div
 				{@attach (node) => restoreScroll(node, 'desktop')}
+				{@attach trackLayoutWidth}
 				{@attach trackOverflow((value) => (overflow = value))}
 				bind:this={desktopScrollEl}
 				data-table-scroll="desktop"
@@ -980,7 +993,6 @@
 				class="isolate h-full min-h-0 flex-1 overflow-auto"
 			>
 				<ArcaneTableDesktopView
-					{rowIndex}
 					{table}
 					{selectedIdSet}
 					initialScrollTop={scrollPositions.desktop.top}
@@ -998,6 +1010,7 @@
 					{expandedRows}
 					onToggleRowExpanded={toggleRowExpanded}
 					scrollElement={desktopScrollEl}
+					{layoutWidth}
 					loading={showSkeleton}
 					{wrapText}
 					empty={EmptySnippet}

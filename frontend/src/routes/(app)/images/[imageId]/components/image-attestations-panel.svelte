@@ -17,7 +17,7 @@
 	let selectedPlatform = $state(ALL_FILTER);
 	let selectedPredicateType = $state(ALL_FILTER);
 	let detailsOpen = $state(false);
-	let selectedAttestation = $state<ImageAttestation | null>(null);
+	let selectedAttestation = $state.raw<ImageAttestation | null>(null);
 
 	function openDetails(attestation: ImageAttestation) {
 		selectedAttestation = attestation;
@@ -72,14 +72,18 @@
 			<span class="ml-3 text-sm text-muted-foreground">{m.images_attestations_loading()}</span>
 		</div>
 	{:then data}
-		{@const attestations = data.attestations}
-		{@const knownPlatforms = filterOptions(
-			attestations.map((attestation) => attestation.platform),
-			selectedPlatform
+		{const attestations = $derived(data.attestations)}
+		{const knownPlatforms = $derived(
+			filterOptions(
+				attestations.map((attestation) => attestation.platform),
+				selectedPlatform
+			)
 		)}
-		{@const knownPredicateTypes = filterOptions(
-			attestations.map((attestation) => attestation.predicateType),
-			selectedPredicateType
+		{const knownPredicateTypes = $derived(
+			filterOptions(
+				attestations.map((attestation) => attestation.predicateType),
+				selectedPredicateType
+			)
 		)}
 		<div class="flex flex-wrap items-center gap-3">
 			<Select.Root type="single" bind:value={selectedPlatform}>
@@ -126,7 +130,9 @@
 			</div>
 		{:else}
 			<div class="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
-				{#each attestations as attestation (attestation.digest + attestation.predicateType + (attestation.platform ?? ''))}
+				{#each
+					attestations as attestation (attestation.digest + attestation.predicateType + (attestation.platform ?? ''))
+				}
 					<button
 						type="button"
 						onclick={() => openDetails(attestation)}
@@ -150,7 +156,7 @@
 
 	<ResponsiveDialog bind:open={detailsOpen} title={m.images_attestations_details_title()} contentClass="sm:max-w-2xl">
 		{#if selectedAttestation}
-			{@const attestation = selectedAttestation}
+			{const attestation = $derived(selectedAttestation)}
 			<div class="space-y-4 pb-6">
 				<div class="grid gap-3 sm:grid-cols-2">
 					<div>

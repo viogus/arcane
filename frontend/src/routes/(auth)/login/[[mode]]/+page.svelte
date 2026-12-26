@@ -8,7 +8,7 @@
 	} from '@simplewebauthn/browser';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { mode } from 'mode-watcher';
-	import { onMount, untrack } from 'svelte';
+	import { z } from 'zod/v4';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import AuthAmbient from '#lib/components/auth/auth-ambient.svelte';
@@ -23,7 +23,7 @@
 	import { authService, MFARequiredError } from '#lib/services/auth-service.js';
 	import { passkeyService } from '#lib/services/passkey-service.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
-	import type { AuthenticationResponse, MFAChallenge as MFAChallengeData } from '#lib/types/auth.js';
+	import type { AuthenticationResponse, AuthLogin, MFAChallenge as MFAChallengeData } from '#lib/types/auth.js';
 	import { cn } from '#lib/utils.js';
 	import { normalizeAuthenticationError } from '#lib/utils/auth.js';
 	import { logoBranding } from '#lib/utils/branding.js';
@@ -36,11 +36,19 @@
 	let { data }: PageProps = $props();
 
 	let error = $state<string | null>(null);
-	let username = $state('');
-	let password = $state('');
-	let mfaChallenge = $state<MFAChallengeData | null>(null);
-	let passkeySupported = $state(false);
-	const showPasskeyLoginButton = $derived(passkeySupported && data.passkeyLoginAvailable === true);
+	// The server matches both exactly as typed, so neither is trimmed.
+	const loginSchema = z.object({
+		username: z.string().min(1, { error: () => m.common_field_required({ field: m.username_or_email() }) }),
+		password: z.string().min(1, { error: () => m.common_field_required({ field: m.common_password() }) })
+	});
+	let credentials = $state<AuthLogin>({ username: '', password: '' });
+	let showFieldErrors = $state(false);
+	const validation = $derived(loginSchema.safeParse(credentials));
+	const fieldErrors = $derived(
+		showFieldErrors && validation.error ? z.flattenError(validation.error).fieldErrors : undefined
+	);
+	let mfaChallenge = $state.raw<MFAChallengeData | null>(null);
+	const showPasskeyLoginButton = $derived(browserSupportsWebAuthn() && data.passkeyLoginAvailable === true);
 	const queryClient = useQueryClient();
 
 	const logoColor = $derived(resolveLogoColor(mode.current === 'dark'));
@@ -59,37 +67,34 @@
 	const localAuthEnabledBySettings = $derived(data.settings?.authLocalEnabled !== false);
 	const showLocalLoginForm = $derived(localAuthEnabledBySettings || data.settings?.ldapEnabled === true);
 
-	const oidcAutoRedirect = $derived(data.settings?.oidcAutoRedirectToProvider === true);
-	const shouldAutoRedirect = $derived(oidcAutoRedirect && oidcEnabledBySettings && !data.error && !data.isBackupLogin);
-
 	const oidcProviderName = $derived(data.settings?.oidcProviderName || '');
 	const oidcProviderLogoUrl = $derived(data.settings?.oidcProviderLogoUrl || '');
 	const oidcButtonLabel = $derived(oidcProviderName || m.common_oidc());
 
 	// Only an explicit redirect goes to OIDC so the saved landing preference still wins.
-	const oidcLoginHref = $derived.by(() => {
-		if (!data.redirectTo) {
-			return resolve('/(auth)/oidc/login');
-		}
-		return resolve(`/(auth)/oidc/login?redirect=${encodeURIComponent(data.redirectTo)}`);
-	});
+	function startOidcLogin() {
+		if (!data.redirectTo) return goto(resolve('/(auth)/oidc/login'));
+		return goto(resolve(`/(auth)/oidc/login?redirect=${encodeURIComponent(data.redirectTo)}`));
+	}
+
+	async function finishLogin() {
+		await queryClient.invalidateQueries({ queryKey: queryKeys.auth.all });
+		// oxvelte-disable-next-line svelte/no-navigation-without-resolve -- Both destinations are already resolved.
+		await goto(data.redirectTo ?? getEffectiveLandingPage(), { replace: true });
+	}
 
 	const oidcLoginMutation = createMutation(() => ({
 		mutationFn: async () => {
 			error = null;
-			await goto(oidcLoginHref);
+			await startOidcLogin();
 		}
 	}));
 
 	const loginMutation = createMutation(() => ({
-		mutationFn: () => authService.login({ username, password }),
+		mutationFn: (login: AuthLogin) => authService.login(login),
 		onSuccess: async (user) => {
 			await userStore.setUser(user);
-			await queryClient.invalidateQueries({
-				queryKey: queryKeys.auth.all
-			});
-			const redirectTo = data.redirectTo ?? getEffectiveLandingPage();
-			await goto(redirectTo, { replace: true });
+			await finishLogin();
 		},
 		onError: (err) => {
 			if (err instanceof MFARequiredError) {
@@ -114,14 +119,7 @@
 				mfaChallenge = response.mfa;
 				return;
 			}
-			await authService.completeAuthentication(response);
-			await refreshAll();
-			await queryClient.invalidateQueries({
-				queryKey: queryKeys.auth.all
-			});
-			await goto(data.redirectTo ?? getEffectiveLandingPage(), {
-				replace: true
-			});
+			await completeAuthentication(response);
 		},
 		onError: (err) => {
 			if (err instanceof Error && err.name === 'NotAllowedError') {
@@ -137,43 +135,31 @@
 	const isPasskeyLoading = $derived(passkeyLoginMutation.isPending);
 	const isAnyLoading = $derived(isLocalLoading || isOidcLoading || isPasskeyLoading);
 
-	onMount(() => {
-		passkeySupported = browserSupportsWebAuthn();
-	});
-
-	$effect(() => {
-		if (shouldAutoRedirect) {
-			untrack(handleOidcLogin);
-		}
-	});
-
 	function handleOidcLogin() {
 		oidcLoginMutation.mutate(undefined, {
 			onError: () => {
-				void goto(oidcLoginHref);
+				void startOidcLogin();
 			}
 		});
 	}
 
-	function handleLogin(event: Event) {
+	function handleLogin(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
 		event.preventDefault();
 
-		if (!username || !password) {
-			error = m.auth_credentials_required();
+		error = null;
+		showFieldErrors = !validation.success;
+		if (!validation.success) {
+			event.currentTarget.querySelector<HTMLInputElement>(`#${String(validation.error.issues[0]?.path[0])}`)?.focus();
 			return;
 		}
 
-		error = null;
-		loginMutation.mutate();
+		loginMutation.mutate(validation.data);
 	}
 
-	async function completeMFA(response: AuthenticationResponse) {
+	async function completeAuthentication(response: AuthenticationResponse) {
 		await authService.completeAuthentication(response);
 		await refreshAll();
-		await queryClient.invalidateQueries({ queryKey: queryKeys.auth.all });
-		await goto(data.redirectTo ?? getEffectiveLandingPage(), {
-			replace: true
-		});
+		await finishLogin();
 	}
 
 	const showProviderRow = $derived(showOidcLoginButton || showPasskeyLoginButton);
@@ -190,7 +176,10 @@
 	<div class="w-full max-w-sm md:max-w-3xl">
 		<Card.Root variant="glass">
 			<div
-				class={cn('pointer-events-none absolute inset-0 z-1 rounded-xl border-beam', animationsEnabled && 'animate-border-beam')}
+				class={cn(
+					'pointer-events-none border-beam absolute inset-0 z-1 rounded-xl',
+					animationsEnabled && 'animate-border-beam'
+				)}
 			></div>
 			<div class="grid md:grid-cols-2">
 				<div class="p-6 md:p-8">
@@ -259,7 +248,7 @@
 						{#if mfaChallenge}
 							<MFAChallenge
 								challenge={mfaChallenge}
-								onComplete={completeMFA}
+								onComplete={completeAuthentication}
 								onCancel={() => {
 									mfaChallenge = null;
 									error = null;
@@ -284,6 +273,7 @@
 									onsubmit={handleLogin}
 									class="space-y-4"
 									autocomplete="on"
+									novalidate
 								>
 									<div class="space-y-2">
 										<Label for="username">{m.username_or_email()}</Label>
@@ -298,11 +288,16 @@
 												autocomplete="username"
 												aria-label={m.username_or_email()}
 												required
-												bind:value={username}
+												bind:value={credentials.username}
 												placeholder={m.auth_username_placeholder()}
 												disabled={isAnyLoading}
+												aria-invalid={!!fieldErrors?.username}
+												aria-describedby={fieldErrors?.username ? 'username-error' : undefined}
 											/>
 										</InputGroup.Root>
+										{#if fieldErrors?.username}
+											<p id="username-error" class="text-xs font-medium text-destructive">{fieldErrors.username[0]}</p>
+										{/if}
 									</div>
 									<div class="space-y-2">
 										<Label for="password">{m.common_password()}</Label>
@@ -317,11 +312,16 @@
 												autocomplete="current-password"
 												aria-label={m.common_password()}
 												required
-												bind:value={password}
+												bind:value={credentials.password}
 												placeholder={m.auth_password_placeholder()}
 												disabled={isAnyLoading}
+												aria-invalid={!!fieldErrors?.password}
+												aria-describedby={fieldErrors?.password ? 'password-error' : undefined}
 											/>
 										</InputGroup.Root>
+										{#if fieldErrors?.password}
+											<p id="password-error" class="text-xs font-medium text-destructive">{fieldErrors.password[0]}</p>
+										{/if}
 									</div>
 									<ArcaneButton
 										type="submit"
@@ -385,7 +385,9 @@
 					</div>
 				</div>
 
-				<div class="relative hidden flex-col items-center justify-center gap-3 border-l border-border/60 bg-muted/20 md:flex">
+				<div
+					class="relative hidden flex-col items-center justify-center gap-3 border-l border-border/60 bg-muted/20 md:flex"
+				>
 					<img class="size-32 object-contain" src={markUrl} alt={m.layout_title()} />
 					{#if data.versionInformation?.displayVersion}
 						<span class="font-mono text-xs text-muted-foreground">{data.versionInformation.displayVersion}</span>

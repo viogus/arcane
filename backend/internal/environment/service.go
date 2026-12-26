@@ -20,15 +20,15 @@ import (
 	"time"
 	"uuid"
 
-	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
 	"go.uber.org/fx"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/concurrency"
-	"kit.getarcane.app/mapping"
 	"kit.getarcane.app/normalization"
 
 	apikeyInternal "getarcane.dev/arcane/v3/internal/apikey"
@@ -51,6 +51,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/types/v3"
 )
 
@@ -59,6 +60,7 @@ type (
 		*Lister
 		RemoteTransport
 
+		extraSyncs  []resourceSync
 		remoteSyncs remoteSyncQueue
 
 		variableSyncer   VariableSyncer
@@ -379,11 +381,8 @@ func (s *EnvironmentService) ResolveEnvironmentName(ctx context.Context, environ
 
 func (s *EnvironmentService) EnsureLocalEnvironment(ctx context.Context, appUrl string) error {
 	hostName := func() string {
-		info, _ := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.SystemInfoResult, error) {
-			return dockerClient.Info(ctx, mobyClient.InfoOptions{})
-		})
 		osHostName, _ := os.Hostname()
-		return cmp.Or(strings.TrimSpace(info.Info.Name), strings.TrimSpace(osHostName), localEnvironmentFallbackName)
+		return cmp.Or(s.dockerService.Hostname(ctx), strings.TrimSpace(osHostName), localEnvironmentFallbackName)
 	}
 
 	var existingEnv Environment
@@ -436,6 +435,9 @@ func (s *EnvironmentService) CreateEnvironment(ctx context.Context, env *Environ
 	}
 	if validateErr := validateEnvironmentTargetInternal(env); validateErr != nil {
 		return nil, validateErr
+	}
+	if !s.config.LocalDockerEnabled && isLocalSocketDockerHost(env.DockerHostURL()) {
+		return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
 	}
 	id := uuid.New().String()
 	now := time.Now()
@@ -511,13 +513,27 @@ func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, id string, u
 	if applyErr := applyDockerHostUpdateInternal(updates, current); applyErr != nil {
 		return nil, applyErr
 	}
+	if !s.config.LocalDockerEnabled {
+		if targetHost, ok := updates["docker_host"].(string); ok && isLocalSocketDockerHost(targetHost) {
+			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
+		}
+	}
 
 	updates["updated_at"] = new(time.Now())
 
 	if updateEnvironmentErr := s.db.WithContext(ctx).Model(&Environment{}).Where("id = ?", id).Updates(updates).Error; updateEnvironmentErr != nil {
 		return nil, fmt.Errorf("failed to update environment: %w", updateEnvironmentErr)
 	}
-	return s.afterEnvironmentUpdate(ctx, id, current.DockerHostURL(), updates, userID, username)
+	updated, err := s.afterEnvironmentUpdate(ctx, id, current.DockerHostURL(), updates, userID, username)
+	if err != nil {
+		return nil, err
+	}
+	if updated.Enabled && current.Name != updated.Name && !s.config.AgentEnabled && !updated.IsDockerHost() {
+		if syncErr := s.variableSyncer.SyncEnvironment(ctx, id); syncErr != nil {
+			slog.WarnContext(ctx, "Failed to sync variables after environment rename", "environmentId", id, "error", syncErr)
+		}
+	}
+	return updated, nil
 }
 
 func (s *EnvironmentService) afterEnvironmentUpdate(ctx context.Context, id, previousDockerHost string, updates map[string]any, userID, username *string) (*Environment, error) {
@@ -615,6 +631,13 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, id string, u
 		if deleteVariableScopesErr := tx.Exec("DELETE FROM global_variable_environments WHERE environment_id = ?", id).Error; deleteVariableScopesErr != nil {
 			return fmt.Errorf("failed to delete environment global variable scopes: %w", deleteVariableScopesErr)
 		}
+		if deleteProvidersErr := tx.Exec(`DELETE FROM providers
+			WHERE all_environments = ?
+			AND id IN (SELECT provider_id FROM provider_environments WHERE environment_id = ?)
+			AND id NOT IN (SELECT provider_id FROM provider_environments WHERE environment_id <> ?)`,
+			false, id, id).Error; deleteProvidersErr != nil {
+			return fmt.Errorf("failed to delete environment-scoped providers: %w", deleteProvidersErr)
+		}
 		if deleteTokensErr := tx.Exec("DELETE FROM enrollment_tokens WHERE environment_id = ?", id).Error; deleteTokensErr != nil {
 			return fmt.Errorf("failed to delete environment enrollment tokens: %w", deleteTokensErr)
 		}
@@ -640,13 +663,16 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, id string, u
 
 	s.agentTokens.sync(id, "")
 	s.accessTokenIndex.sync(id, "")
-	s.tunnels.Unregister(id)
+	s.invalidateEnvironmentCache(id)
+	if s.dockerService != nil && env.IsDockerHost() {
+		s.dockerService.CloseHostClient(ctx, env.DockerHostURL())
+	}
+	s.tunnels.Forget(ctx, id)
 	s.ForgetSyncState(id)
 	s.remoteEnvs.mu.Lock()
 	delete(s.remoteEnvs.envs, id)
 	s.remoteEnvs.revision++
 	s.remoteEnvs.mu.Unlock()
-	s.invalidateEnvironmentCache(id)
 	s.NotifyRuntimeStateChanged()
 
 	s.createEnvironmentEvent(ctx, id, env.Name, eventInternal.EventTypeEnvironmentDelete,
@@ -885,15 +911,22 @@ func (s *EnvironmentService) SyncResourcesToEnvironment(ctx context.Context, env
 		Metadata:       database.JSON{"action": "sync_environment"},
 	}, func(ctx context.Context) error {
 		var failedGroups []string
+		var unreachable []error
 
-		s.ForgetSyncState(environmentID)
+		s.RemoteTransport.ForgetSyncState(environmentID)
 		for _, resource := range s.resourceSyncs() {
 			if err := resource.sync(ctx, environmentID); err != nil {
 				slog.WarnContext(ctx, "Failed to sync resources", "kind", resource.kind, "environmentId", environmentID, "error", err.Error())
 				failedGroups = append(failedGroups, resource.kind)
+				if transportErr, _ := errors.AsType[*agent.TransportError](err); transportErr.Unavailable() {
+					unreachable = append(unreachable, transportErr)
+				}
 			}
 		}
 
+		if len(failedGroups) > 0 && len(unreachable) == len(failedGroups) {
+			return common.Classify(common.ErrUnavailable, fmt.Errorf("failed to sync %s: %w", strings.Join(failedGroups, ", "), unreachable[0]))
+		}
 		if len(failedGroups) > 0 {
 			return errors.New("Failed to sync " + strings.Join(failedGroups, ", ") + ". Other resource groups may have synced successfully. Check the manager logs, correct the failed sync, and retry.")
 		}
@@ -902,12 +935,17 @@ func (s *EnvironmentService) SyncResourcesToEnvironment(ctx context.Context, env
 	})
 }
 
+// RegisterResourceSync adds a manager resource during application setup.
+func (s *EnvironmentService) RegisterResourceSync(kind string, syncEnvironment func(context.Context, string) error) {
+	s.extraSyncs = append(s.extraSyncs, resourceSync{kind: kind, sync: syncEnvironment})
+}
+
 func (s *EnvironmentService) resourceSyncs() []resourceSync {
-	return []resourceSync{
+	return append([]resourceSync{
 		{kind: "container registries", sync: s.SyncRegistriesToEnvironment},
 		{kind: "S3 destinations", sync: s.SyncS3DestinationsToEnvironment},
 		{kind: "git repositories", sync: s.SyncRepositoriesToEnvironment},
-	}
+	}, s.extraSyncs...)
 }
 
 func DisplayName(environmentID, storedName string) string {
@@ -918,14 +956,14 @@ func DisplayName(environmentID, storedName string) string {
 	return kit.Ternary(id == "" || id == LocalEnvironmentID, localEnvironmentFallbackName, id)
 }
 
-func (s *EnvironmentService) GetActiveRemoteEnvironmentSnapshot(environmentID string) mo.Option[Environment] {
+func (s *EnvironmentService) GetActiveRemoteEnvironmentSnapshot(environmentID string) kit.Option[Environment] {
 	s.remoteEnvs.mu.RLock()
 	envRecord, ok := s.remoteEnvs.envs[environmentID]
 	s.remoteEnvs.mu.RUnlock()
 	if !ok || envRecord.ID == "" || envRecord.ID == "0" || !envRecord.Enabled || envRecord.Hidden {
-		return mo.None[Environment]()
+		return kit.None[Environment]()
 	}
-	return mo.Some(envRecord)
+	return kit.Some(envRecord)
 }
 
 func (s *EnvironmentService) ListActiveRemoteEnvironments(ctx context.Context) ([]Environment, error) {
@@ -990,11 +1028,10 @@ func (s *EnvironmentService) ListVisibleEnvironments(ctx context.Context) ([]typ
 		return nil, fmt.Errorf("failed to list visible environments: %w", err)
 	}
 
-	out, mapErr := mapping.MapSlice[Environment, types.Environment](envs)
-	if mapErr != nil {
-		return nil, fmt.Errorf("failed to map environments: %w", mapErr)
+	out := make([]types.Environment, len(envs))
+	for i := range envs {
+		out[i] = envs[i].toDTO()
 	}
-
 	return out, nil
 }
 
@@ -1146,29 +1183,28 @@ func (s *EnvironmentService) runHealthCheck(ctx context.Context, envID string) (
 	if retireErr := s.retireDepartedSwarmAgents(ctx, localEnvironment); retireErr != nil {
 		slog.WarnContext(ctx, "Failed to reconcile departed swarm agents", "environmentId", envID, "error", retireErr)
 	}
-	if envID == LocalEnvironmentID {
-		return types.SchedulerOutcome{Status: types.RunStatusSucceeded}, nil
-	}
 	// A docker-host environment is served in-process against its own daemon: there is no agent to
 	// push settings, registries or variables to, so a passing probe is the whole health check.
 	if localEnvironment.IsDockerHost() {
 		return types.SchedulerOutcome{Status: types.RunStatusSucceeded}, nil
 	}
-
-	// An agent that just came back may have restarted with different state, so resend everything.
-	if !wasOnline {
-		s.ForgetSyncState(envID)
-	}
-
 	var syncErrors []error
 	syncCtx, cancel := context.WithTimeout(ctx, environmentHealthCheckTimeout)
 	defer cancel()
-	for _, resource := range s.resourceSyncs() {
-		if syncErr := resource.sync(syncCtx, envID); syncErr != nil {
-			slog.WarnContext(syncCtx, "failed to sync resources during health check", "kind", resource.kind, "environmentId", envID, "error", syncErr)
-			syncErrors = append(syncErrors, syncErr)
+	if envID != LocalEnvironmentID {
+		// An agent that just came back may have restarted with different state, so resend everything.
+		// A new tunnel session catches a restart that finished between two health checks.
+		if reconnected := s.tunnels.MarkSessionSynced(envID); !wasOnline || reconnected {
+			s.ForgetSyncState(envID)
+		}
+		for _, resource := range s.resourceSyncs() {
+			if syncErr := resource.sync(syncCtx, envID); syncErr != nil {
+				slog.WarnContext(syncCtx, "failed to sync resources during health check", "kind", resource.kind, "environmentId", envID, "error", syncErr)
+				syncErrors = append(syncErrors, syncErr)
+			}
 		}
 	}
+	// Local syncs too, so secret provider values missed at startup are retried.
 	if syncErr := s.variableSyncer.SyncEnvironment(syncCtx, envID); syncErr != nil {
 		slog.WarnContext(syncCtx, "failed to sync global variables during health check", "environmentId", envID, "error", syncErr)
 		syncErrors = append(syncErrors, syncErr)
@@ -1303,6 +1339,15 @@ func (s *EnvironmentService) UpdateEnvironmentConnectionState(ctx context.Contex
 	}
 
 	if status == EnvironmentStatusOnline {
+		// A restarted agent lost its in-memory secrets, and the health check may still be backing off from the outage.
+		if s.tunnels.Readiness(id).State == agent.ReadinessReady {
+			syncCtx := context.WithoutCancel(ctx)
+			go func() {
+				if err := s.variableSyncer.SyncEnvironment(syncCtx, id); err != nil {
+					slog.WarnContext(syncCtx, "Failed to sync global variables to reconnected agent", "environmentId", id, "error", err)
+				}
+			}()
+		}
 		if err := s.submitHealthCheck(ctx, id); err != nil {
 			slog.WarnContext(ctx, "Agent variable sync deferred to next health check", "environmentId", id, "error", err)
 		}
@@ -1330,7 +1375,7 @@ func agentHostInfo(runtimeState *agent.TunnelRuntimeState) *types.AgentHostInfo 
 	}
 }
 
-func agentTunnelStats(runtimeState *agent.TunnelRuntimeState, history mo.Option[agent.TunnelHistory]) *types.AgentTunnelStats {
+func agentTunnelStats(runtimeState *agent.TunnelRuntimeState, history kit.Option[agent.TunnelHistory]) *types.AgentTunnelStats {
 	record, hasHistory := history.Get()
 	if runtimeState == nil && !hasHistory {
 		return nil
@@ -1458,20 +1503,27 @@ func (s *EnvironmentService) checkRemoteReferences(ctx context.Context, resource
 	if err != nil {
 		return fmt.Errorf("failed to list remote environments for %s reference check: %w", resource, err)
 	}
-	for _, env := range envs {
+	errs := make([]error, len(envs))
+	var group errgroup.Group
+	group.SetLimit(httpx.EnvironmentConcurrency)
+	for i, env := range envs {
 		// Environments without an access token never receive synced manager resources.
 		if strings.TrimSpace(kit.FromPtr(env.AccessToken)) == "" {
 			continue
 		}
-		used, checkErr := inUse(env)
-		if checkErr != nil {
-			return common.Classify(common.ErrConflict, fmt.Errorf("cannot verify %s references on environment %s; restore connectivity before deleting: %w", resource, env.Name, checkErr))
-		}
-		if used {
-			return common.Classify(common.ErrConflict, fmt.Errorf("still referenced by environment %s", env.Name))
-		}
+		group.Go(func() error {
+			defer concurrency.RecoverToError(&errs[i], "environment reference check worker", "environmentId", env.ID)
+			used, checkErr := inUse(env)
+			if checkErr != nil {
+				errs[i] = common.Classify(common.ErrConflict, fmt.Errorf("cannot verify %s references on environment %s; restore connectivity before deleting: %w", resource, env.Name, checkErr))
+			} else if used {
+				errs[i] = common.Classify(common.ErrConflict, fmt.Errorf("still referenced by environment %s", env.Name))
+			}
+			return nil
+		})
 	}
-	return nil
+	_ = group.Wait()
+	return cmp.Or(errs...)
 }
 
 func (s *EnvironmentService) CheckS3DestinationReferences(ctx context.Context, destinationID string) error {
@@ -1501,21 +1553,29 @@ func (s *EnvironmentService) ForgetS3DestinationReferences(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("failed to list remote environments for S3 destination removal: %w", err)
 	}
-	for _, env := range envs {
+	errs := make([]error, len(envs))
+	var group errgroup.Group
+	group.SetLimit(httpx.EnvironmentConcurrency)
+	for i, env := range envs {
 		// Environments without an access token never receive destination syncs.
 		if strings.TrimSpace(kit.FromPtr(env.AccessToken)) == "" {
 			continue
 		}
-		proxyErr := s.ProxyJSONRequestForEnvironment(ctx, env, http.MethodDelete, "/api/backups/s3/"+url.PathEscape(destinationID)+"?localOnly=true", nil, nil)
-		// An environment that never received the destination has nothing to forget.
-		if statusErr, ok := errors.AsType[*agent.StatusError](proxyErr); ok && statusErr.StatusCode == http.StatusNotFound {
-			continue
-		}
-		if proxyErr != nil {
-			return fmt.Errorf("cannot remove S3 destination records on environment %s: %w", env.Name, proxyErr)
-		}
+		group.Go(func() error {
+			defer concurrency.RecoverToError(&errs[i], "S3 destination removal worker", "environmentId", env.ID)
+			proxyErr := s.ProxyJSONRequestForEnvironment(ctx, env, http.MethodDelete, "/api/backups/s3/"+url.PathEscape(destinationID)+"?localOnly=true", nil, nil)
+			// An environment that never received the destination has nothing to forget.
+			if statusErr, ok := errors.AsType[*agent.StatusError](proxyErr); ok && statusErr.StatusCode == http.StatusNotFound {
+				return nil
+			}
+			if proxyErr != nil {
+				errs[i] = fmt.Errorf("cannot remove S3 destination records on environment %s: %w", env.Name, proxyErr)
+			}
+			return nil
+		})
 	}
-	return nil
+	_ = group.Wait()
+	return cmp.Or(errs...)
 }
 
 func (s *EnvironmentService) GenerateAgentDeploymentSnippets(ctx context.Context, p AgentDeploymentSnippetsParams) (*DeploymentSnippets, error) {
@@ -1843,16 +1903,16 @@ func (s *EnvironmentService) EnrollAgentEnvironment(ctx context.Context, p Enrol
 	}, nil
 }
 
-func (s *EnvironmentService) FindEnrollmentRequestEnvironment(ctx context.Context, requestHash string) (mo.Option[Environment], error) {
+func (s *EnvironmentService) FindEnrollmentRequestEnvironment(ctx context.Context, requestHash string) (kit.Option[Environment], error) {
 	var env Environment
 	err := s.db.WithContext(ctx).Where("enrollment_request_hash = ?", requestHash).First(&env).Error
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
-		return mo.None[Environment](), nil
+		return kit.None[Environment](), nil
 	case err != nil:
-		return mo.None[Environment](), fmt.Errorf("failed to find the environment of an enrollment request: %w", err)
+		return kit.None[Environment](), fmt.Errorf("failed to find the environment of an enrollment request: %w", err)
 	}
-	return mo.Some(env), nil
+	return kit.Some(env), nil
 }
 
 func (s *EnvironmentService) ClearEnrollmentRequestHash(ctx context.Context, envID string) error {
@@ -1946,6 +2006,9 @@ func (s *EnvironmentService) MintDeploymentSnippets(ctx context.Context, envID s
 	env, err := s.GetEnvironmentByID(ctx, envID)
 	if err != nil {
 		return nil, err
+	}
+	if env.IsDockerHost() {
+		return nil, common.Classify(common.ErrBadRequest, errors.New("docker-host environments do not use an Arcane agent"))
 	}
 
 	created, err := s.enrollment.Create(ctx, enrollment.CreateParams{

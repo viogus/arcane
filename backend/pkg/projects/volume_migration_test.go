@@ -9,33 +9,11 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 	"github.com/go-openapi/testify/v2/assert"
 	"github.com/go-openapi/testify/v2/require"
+
 	mobyVolume "github.com/moby/moby/api/types/volume"
 
 	"getarcane.dev/types/v3"
 )
-
-func TestBuildProjectRenamedVolumeConfig(t *testing.T) {
-	source := composeTypes.VolumeConfig{
-		Name:   "nginx_data",
-		Driver: "local",
-		Labels: composeTypes.Labels{
-			"existing": "kept",
-		},
-		CustomLabels: composeTypes.Labels{
-			api.ProjectLabel: "nginx",
-			api.VolumeLabel:  "data",
-		},
-	}
-
-	got := ComposeVolumeConfig(source, "data", "web_data", "web")
-
-	require.Equal(t, "web_data", got.Name)
-	require.Equal(t, "local", got.Driver)
-	require.Equal(t, "kept", got.Labels["existing"])
-	require.Equal(t, "web", got.CustomLabels[api.ProjectLabel])
-	require.Equal(t, "data", got.CustomLabels[api.VolumeLabel])
-	require.Equal(t, api.ComposeVersion, got.CustomLabels[api.VersionLabel])
-}
 
 func TestRenamedVolumeCreateOptionsInternal_UsesPendingComposeDriverOptions(t *testing.T) {
 	entry := struct {

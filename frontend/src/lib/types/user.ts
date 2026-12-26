@@ -15,7 +15,14 @@ export type EnvironmentLabelStyle = 'name' | 'dot';
 
 export type EditorTabWidth = 2 | 4 | 8;
 
-export type ToastPosition = 'auto' | 'top-left' | 'top-right' | 'top-center' | 'bottom-left' | 'bottom-right' | 'bottom-center';
+export type ToastPosition =
+	| 'auto'
+	| 'top-left'
+	| 'top-right'
+	| 'top-center'
+	| 'bottom-left'
+	| 'bottom-right'
+	| 'bottom-center';
 
 export type DashboardResourceKind = 'containers' | 'projects' | 'images' | 'volumes' | 'networks';
 
@@ -32,6 +39,7 @@ export type TableSort = {
 
 export type TablePreferences = {
 	hiddenColumns?: string[];
+	shownColumns?: string[];
 	filters?: Record<string, unknown>;
 	search?: string;
 	sort?: TableSort;
@@ -122,6 +130,11 @@ export type DashboardWidgetLayout = {
 	config?: DashboardWidgetConfig;
 };
 
+export type SidebarLayout = {
+	sections: { id: string; items: string[] }[];
+	hidden: string[];
+};
+
 export type UserPreferences = {
 	themeMode?: 'light' | 'dark' | 'system';
 	applicationTheme?: ApplicationTheme;
@@ -162,6 +175,7 @@ export type UserPreferences = {
 	activityCenterLayout?: ActivityCenterLayout;
 	topologyDefaultNetworks?: Record<string, boolean>;
 	splitPaneSizes?: Record<string, number>;
+	sidebarLayout?: SidebarLayout;
 };
 
 export type RoleAssignmentSource = 'manual' | 'oidc' | 'ldap';

@@ -2,7 +2,10 @@
 	import type { Snippet } from 'svelte';
 
 	import TableCheckbox from '#lib/components/arcane-table/arcane-table-checkbox.svelte';
-	import { getMobileRowSelection, hasMobileRowSelection } from '#lib/components/arcane-table/arcane-table.types.svelte.js';
+	import {
+		getMobileRowSelection,
+		hasMobileRowSelection
+	} from '#lib/components/arcane-table/arcane-table.types.svelte.js';
 	import EnvironmentCell from '#lib/components/arcane-table/cells/environment-cell.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import type { IconType } from '#lib/icons/index.js';
@@ -99,7 +102,8 @@
 
 	const environmentId = $derived((item as { environmentId?: string }).environmentId);
 	const showEnvironmentContext = $derived(
-		!!environmentId && (environmentStore.shown.length > 1 || !environmentStore.shown.some((env) => env.id === environmentId))
+		!!environmentId &&
+			(environmentStore.shown.length > 1 || !environmentStore.shown.some((env) => env.id === environmentId))
 	);
 	const visibleFields = $derived(fields.filter((f) => f.show !== false));
 	const subtitleValue = $derived(subtitle?.(item));
@@ -127,7 +131,7 @@
 {#snippet cardTitle()}
 	<div class="flex min-w-0 items-center gap-3">
 		{#if resolvedIcon}
-			{@const IconComponent = resolvedIcon.component}
+			{const IconComponent = $derived(resolvedIcon.component)}
 			<div
 				class={cn(
 					'flex size-8 shrink-0 items-center justify-center rounded-lg ring-1 ring-foreground/5 ring-inset',
@@ -157,8 +161,9 @@
 							href={hrefValue}
 							aria-label={title(item)}
 							class="stretched-link flex min-w-0 rounded-sm hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-							>{@render titleContent(item)}</a
 						>
+							{@render titleContent(item)}
+						</a>
 					{:else}
 						{@render titleContent(item)}
 					{/if}
@@ -169,8 +174,9 @@
 						<a
 							href={hrefValue}
 							class="stretched-link rounded-sm hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-							>{title(item)}</a
 						>
+							{title(item)}
+						</a>
 					{:else}
 						{title(item)}
 					{/if}
@@ -209,7 +215,7 @@
 
 {#snippet cardFields()}
 	{#each visibleFields as field (field.label)}
-		{@const value = field.getValue(item)}
+		{const value = $derived(field.getValue(item))}
 		{#if isPresent(value)}
 			<ResourceCardField
 				label={field.label}

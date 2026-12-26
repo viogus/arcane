@@ -11,6 +11,15 @@ export function containerRegistryListQuery(requestOptions: SearchPaginationSortR
 	});
 }
 
+export function toolsImageVersionsQuery(environmentId: string, registry: string) {
+	return queryOptions({
+		queryKey: queryKeys.containerRegistries.toolsVersions(environmentId, registry),
+		queryFn: () => containerRegistryService.getToolsImageVersions(environmentId, registry),
+		staleTime: 300_000,
+		retry: false
+	});
+}
+
 export function containerRegistryPullUsageQuery() {
 	return queryOptions({
 		queryKey: queryKeys.containerRegistries.pullUsage(),
@@ -32,7 +41,11 @@ export function containerRegistryRepositoriesQuery(registryId: string, requestOp
 	});
 }
 
-export function containerRegistryTagsQuery(registryId: string, repository: string, requestOptions: SearchPaginationSortRequest) {
+export function containerRegistryTagsQuery(
+	registryId: string,
+	repository: string,
+	requestOptions: SearchPaginationSortRequest
+) {
 	return queryOptions({
 		queryKey: queryKeys.containerRegistries.tags(registryId, repository, requestOptions),
 		queryFn: () => containerRegistryService.getTags(registryId, repository, requestOptions)

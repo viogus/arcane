@@ -153,7 +153,10 @@ function withSearchParams(url: string, params?: SearchParams): string {
 	return query ? `${path}?${query}${hash}` : `${path}${hash}`;
 }
 
-async function parseResponseBody(response: Response, responseType: APIRequestConfig['responseType'] = 'json'): Promise<unknown> {
+async function parseResponseBody(
+	response: Response,
+	responseType: APIRequestConfig['responseType'] = 'json'
+): Promise<unknown> {
 	if (responseType === 'blob') {
 		return response.blob();
 	}
@@ -193,6 +196,7 @@ const skipAuthPaths = [
 	'/auth/passkey',
 	'/auth/mfa',
 	'/auth/autologin',
+	'/auth/plugins',
 	'/settings/public'
 ];
 
@@ -233,7 +237,7 @@ export async function handleUnauthorizedResponse(
 	serverMsg?: string | null
 ): Promise<UnauthorizedAction> {
 	const session = sessionController.signal;
-	if (typeof window === 'undefined' || retry || session.aborted) {
+	if (retry || session.aborted) {
 		return 'none';
 	}
 
@@ -258,7 +262,8 @@ export async function handleUnauthorizedResponse(
 	if (recovery.error === null) return needsReload ? 'reload' : 'retry';
 
 	const error = recovery.error;
-	const isTransientRefreshFailure = error instanceof APIError && (error.name === 'NetworkError' || error.name === 'TimeoutError');
+	const isTransientRefreshFailure =
+		error instanceof APIError && (error.name === 'NetworkError' || error.name === 'TimeoutError');
 	if (recoverable && isTransientRefreshFailure) return 'none';
 	if (!unauthorizedRedirectStarted) {
 		unauthorizedRedirectStarted = true;
@@ -303,7 +308,12 @@ class APIClient {
 		if (!URL.canParse(url)) {
 			requestUrl = url.startsWith('/') ? `${baseURL}${url}` : `${baseURL}/${url}`;
 		}
-		const requestConfig = { ...config, baseURL, method, url };
+		const upperMethod = method.toUpperCase();
+		const headers = new Headers(config.headers);
+		if (activeActivityBatchId && !['GET', 'HEAD'].includes(upperMethod) && !headers.has('X-Arcane-Batch-Id')) {
+			headers.set('X-Arcane-Batch-Id', activeActivityBatchId);
+		}
+		const requestConfig = { ...config, baseURL, method, url, headers };
 		let requestPath = requestUrl;
 		try {
 			requestPath = new URL(requestUrl, 'http://localhost').pathname;
@@ -324,13 +334,8 @@ class APIClient {
 		const signals = [session ? withSessionSignal(config.signal) : config.signal, deadline.signal].filter(
 			(entry) => entry !== undefined
 		);
-		const upperMethod = method.toUpperCase();
 
 		async function sendRequest(): Promise<APIResponse<T>> {
-			const headers = new Headers(config.headers);
-			if (activeActivityBatchId && !['GET', 'HEAD'].includes(upperMethod) && !headers.has('X-Arcane-Batch-Id')) {
-				headers.set('X-Arcane-Batch-Id', activeActivityBatchId);
-			}
 			const init: RequestInit = {
 				cache: config.cache,
 				credentials: 'include',
@@ -355,7 +360,10 @@ class APIClient {
 
 			let headersTimer: ReturnType<typeof setTimeout> | undefined;
 			if (config.timeout) {
-				headersTimer = setTimeout(() => deadline.abort(new DOMException('Request timed out', 'TimeoutError')), config.timeout);
+				headersTimer = setTimeout(
+					() => deadline.abort(new DOMException('Request timed out', 'TimeoutError')),
+					config.timeout
+				);
 			}
 			let response: Response;
 			try {
@@ -364,12 +372,15 @@ class APIClient {
 				clearTimeout(headersTimer);
 			}
 			if (!response.ok) throw new HTTPStatusError(response);
-			const parsed = upperMethod === 'HEAD' ? undefined : await parseResponseBody(response.clone(), config.responseType);
+			const parsed =
+				upperMethod === 'HEAD' ? undefined : await parseResponseBody(response.clone(), config.responseType);
 			if (session?.aborted) throw new SessionCancelledError();
 			const parsedRecord = asRecord(parsed);
 			const failedEnvironmentsHeader = response.headers.get('X-Arcane-Failed-Environments');
-			if (failedEnvironmentsHeader) config.onFailedEnvironments?.(JSON.parse(decodeURIComponent(failedEnvironmentsHeader)));
-			if (Array.isArray(parsedRecord?.['failedEnvironments'])) config.onFailedEnvironments?.(parsedRecord['failedEnvironments']);
+			if (failedEnvironmentsHeader)
+				config.onFailedEnvironments?.(JSON.parse(decodeURIComponent(failedEnvironmentsHeader)));
+			if (Array.isArray(parsedRecord?.['failedEnvironments']))
+				config.onFailedEnvironments?.(parsedRecord['failedEnvironments']);
 			if (Array.isArray(parsedRecord?.['environments'])) config.onEnvironments?.(parsedRecord['environments']);
 			return {
 				data: parsed as T,
@@ -419,14 +430,14 @@ class APIClient {
 			const action = await handleUnauthorizedResponse(requestPath, config._retry, extractServerMessage(parsed));
 			if (session?.aborted) throw new SessionCancelledError();
 			if (action === 'retry') {
-				return this.performRequest<T>(method, url, data, { ...config, _retry: true });
+				return this.performRequest<T>(method, url, data, { ...requestConfig, _retry: true });
 			}
 			if (action === 'redirect' || action === 'reload') {
 				return new Promise(() => {});
 			}
 		}
 
-		if (errorResponse.status === 403 && typeof window !== 'undefined' && !config.suppressAccessDeniedToast) {
+		if (errorResponse.status === 403 && !config.suppressAccessDeniedToast) {
 			const reason = extractServerMessage(parsed) ?? 'You do not have permission to perform this action.';
 			toast.error(m.common_access_denied(), { description: reason });
 		}

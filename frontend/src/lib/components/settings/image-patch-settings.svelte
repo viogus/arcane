@@ -6,33 +6,14 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { SettingKey } from '#lib/types/settings.js';
-	import type { MixedSettingValue } from '#lib/types/ui/settings.js';
 
-	type ImagePatchFormValues = {
-		imagePatchSuffix: string;
-		imagePatchTimeoutSec: number;
-		imagePatchAllPlatforms: boolean;
-	};
-
-	type FormField<T> = {
-		value: T;
-		error: string | null;
-	};
-
-	type ImagePatchFormInputs = Record<string, FormField<unknown>> & {
-		[K in keyof ImagePatchFormValues]: FormField<ImagePatchFormValues[K]>;
-	};
+	import type { FormTabProps } from './environment/tab-props';
 
 	let {
 		scheduleEnvironmentId,
 		formInputs = $bindable(),
 		mixed
-	}: {
-		scheduleEnvironmentId?: string;
-		formInputs: ImagePatchFormInputs;
-		mixed: (key: SettingKey) => MixedSettingValue[] | undefined;
-	} = $props();
+	}: FormTabProps & { scheduleEnvironmentId?: string } = $props();
 </script>
 
 <SettingsSection title={m.security_image_patching_heading()}>
@@ -41,8 +22,9 @@
 			<a
 				class="text-sm text-primary-text hover:underline"
 				href={resolve(`/(app)/settings/automations?env=${encodeURIComponent(scheduleEnvironmentId)}#image-patching`)}
-				>{m.security_image_auto_patch_enabled_label()}</a
 			>
+				{m.security_image_auto_patch_enabled_label()}
+			</a>
 		{/if}
 	{/snippet}
 	<SettingsRow

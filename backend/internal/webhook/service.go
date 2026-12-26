@@ -24,7 +24,7 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
-	dockertypes "kit.getarcane.app/docker/types"
+	"kit.getarcane.app/docker"
 	"kit.getarcane.app/normalization"
 	"kit.getarcane.app/sys/crypto"
 
@@ -42,6 +42,7 @@ import (
 	updaterInternal "getarcane.dev/arcane/v3/internal/updater"
 	variableInternal "getarcane.dev/arcane/v3/internal/variable"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
@@ -65,6 +66,7 @@ type (
 		Body       []byte
 		WantResult bool
 		WantCheck  bool
+		WantStream bool
 	}
 
 	webhookActivityConfig struct {
@@ -385,6 +387,13 @@ func authorizeWebhookAction(callerPerms *authz.PermissionSet, targetType, action
 	return nil
 }
 
+func webhookCredentialID(ctx context.Context) string {
+	if hash, ok := ctx.Value(middleware.ContextKeyEnvironmentTokenHash).(string); ok {
+		return hash
+	}
+	return kit.As(ctx.Value(middleware.ContextKeyApiKeyID), "")
+}
+
 func (s *WebhookService) CreateWebhook(
 	ctx context.Context,
 	input types.Webhook,
@@ -438,11 +447,10 @@ func (s *WebhookService) CreateWebhook(
 		return nil, "", err
 	}
 
-	keyID, _ := ctx.Value(middleware.ContextKeyApiKeyID).(string)
 	wh := &Webhook{
 		Targets:       targets,
 		UserID:        actor.ID,
-		APIKeyID:      keyID,
+		APIKeyID:      webhookCredentialID(ctx),
 		Name:          input.Name,
 		TokenHash:     hash,
 		TokenPrefix:   prefix,
@@ -549,19 +557,12 @@ func (s *WebhookService) webhookTargetNames(ctx context.Context, environmentID s
 func (s *WebhookService) resolveWebhookTargetName(ctx context.Context, wh *Webhook) string {
 	switch wh.TargetType {
 	case WebhookTargetTypeContainer:
+		if strings.TrimSpace(wh.TargetRef) != "" {
+			return wh.TargetRef
+		}
 		// Remote containers cannot be resolved against the local Docker daemon.
 		if wh.EnvironmentID != "" && wh.EnvironmentID != types.LocalDockerEnvironmentID {
-			if strings.TrimSpace(wh.TargetRef) != "" {
-				return wh.TargetRef
-			}
 			return wh.TargetID
-		}
-		if strings.TrimSpace(wh.TargetRef) != "" {
-			name, err := s.containerService.GetContainerNameByReference(ctx, wh.TargetRef)
-			if err == nil {
-				return name
-			}
-			return wh.TargetRef
 		}
 		name, err := s.containerService.GetContainerNameByReference(ctx, wh.TargetID)
 		return kit.Ternary(err != nil, "", name)
@@ -692,7 +693,7 @@ func (s *WebhookService) UpdateWebhook(
 			return nil, err
 		}
 		wh.UserID = actor.ID
-		wh.APIKeyID, _ = ctx.Value(middleware.ContextKeyApiKeyID).(string)
+		wh.APIKeyID = webhookCredentialID(ctx)
 	}
 	if !changed && !enabled && wh.TargetType == WebhookTargetTypeGitOps {
 		err = authorizeWebhookAction(callerPerms, wh.TargetType, wh.ActionType, wh.EnvironmentID)
@@ -785,6 +786,10 @@ func (s *WebhookService) TriggerByToken(ctx context.Context, rawToken string) er
 			}
 		}()
 		wh.ActionType = actionType
+		if authErr := s.authorizeExecution(execCtx, wh, remoteWebhookTarget{ID: wh.TargetID}); authErr != nil {
+			s.logWebhookEvent(execCtx, wh, actionType, eventInternal.EventSeverityError, authErr.Error())
+			return
+		}
 		if _, actionErr := s.executeWebhookAction(execCtx, wh, 0); actionErr != nil {
 			slog.ErrorContext(execCtx, "webhook action failed", "webhookId", wh.ID, "webhookName", wh.Name, "actionType", actionType, "error", actionErr)
 		}
@@ -879,7 +884,7 @@ func remoteWebhookRequest(wh *Webhook, actionType string) ([]remoteWebhookCall, 
 		case WebhookActionTypeDown, WebhookActionTypeRestart:
 			return []remoteWebhookCall{{Method: http.MethodPost, Path: projectPath + "?action=" + actionType}}, nil
 		case WebhookActionTypeUp, WebhookActionTypeRedeploy:
-			return []remoteWebhookCall{{Method: http.MethodPost, Path: projectPath + "/deploy?action=" + actionType}}, nil
+			return []remoteWebhookCall{{Method: http.MethodPost, Path: projectPath + "/deploy?action=" + actionType, WantStream: true}}, nil
 		}
 		return nil, ErrWebhookInvalidAction
 	case WebhookTargetTypeUpdater:
@@ -930,6 +935,10 @@ func (s *WebhookService) executeRemoteWebhookAction(ctx context.Context, wh *Web
 				return nil, false, proxySyncErr
 			}
 			skipped = out.Data.Skipped
+		case call.WantStream:
+			if streamErr := s.proxyDeployStream(ctx, wh.EnvironmentID, call); streamErr != nil {
+				return nil, false, streamErr
+			}
 		default:
 			var out types.ApiResponse[any]
 			if proxyServiceActionErr := s.environmentService.ProxyJSONRequest(ctx, wh.EnvironmentID, call.Method, call.Path, call.Body, &out); proxyServiceActionErr != nil {
@@ -942,6 +951,18 @@ func (s *WebhookService) executeRemoteWebhookAction(ctx context.Context, wh *Web
 	}
 
 	return result, skipped, nil
+}
+
+func (s *WebhookService) proxyDeployStream(ctx context.Context, environmentID string, call remoteWebhookCall) error {
+	body, status, err := s.environmentService.ProxyRequest(ctx, environmentID, call.Method, call.Path, call.Body)
+	if err != nil {
+		return err
+	}
+	response := agent.RemoteResponse{StatusCode: status, Body: body}
+	if successErr := response.RequireSuccess(); successErr != nil {
+		return successErr
+	}
+	return activity.ReadStreamResult(body)
 }
 
 func webhookHandlerOptions(
@@ -984,7 +1005,7 @@ func (s *WebhookService) runWebhookActivity(
 			Output:      io.Discard,
 			DefaultStep: cfg.WriterStep,
 		})
-		actionCtx = context.WithValue(runtimeCtx, dockertypes.ProgressWriterKey{}, writer)
+		actionCtx = context.WithValue(runtimeCtx, docker.ProgressWriterKey{}, writer)
 	}
 
 	completed := false

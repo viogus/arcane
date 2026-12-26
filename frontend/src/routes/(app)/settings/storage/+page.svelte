@@ -13,6 +13,8 @@
 		'templatesDirectory',
 		'swarmStackSourcesDirectory',
 		'diskUsagePath',
+		'dashboardDiskWarningPercent',
+		'dashboardDiskCriticalPercent',
 		'followProjectSymlinks',
 		'maxImageUploadSize',
 		'gitSyncMaxFiles',
@@ -22,6 +24,12 @@
 	]}
 >
 	{#snippet content({ formInputs, mixed, lock, settings, environmentId }, scope)}
-		<StorageTab {formInputs} {mixed} {lock} {settings} environmentId={scope.entries.length === 1 ? environmentId : undefined} />
+		<StorageTab
+			{formInputs}
+			{mixed}
+			{lock}
+			{settings}
+			environmentId={scope.entries.length === 1 ? environmentId : undefined}
+		/>
 	{/snippet}
 </EnvironmentSettingsPage>

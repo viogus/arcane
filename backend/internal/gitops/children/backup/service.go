@@ -19,10 +19,10 @@ import (
 	"unicode"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -40,7 +40,6 @@ type (
 		repoService    *gitrepoInternal.GitRepositoryService
 		projectService *projectInternal.ProjectService
 		eventService   *eventInternal.EventService
-		limits         func(context.Context, *projectInternal.GitOpsSync) (int, int64, int64)
 		logError       func(context.Context, *projectInternal.GitOpsSync, types.Actor, string)
 		branchLock     func(repositoryID, branch string) *sync.Mutex
 	}
@@ -50,7 +49,6 @@ type (
 		RepoService    *gitrepoInternal.GitRepositoryService
 		ProjectService *projectInternal.ProjectService
 		EventService   *eventInternal.EventService
-		Limits         func(context.Context, *projectInternal.GitOpsSync) (int, int64, int64)
 		LogError       func(context.Context, *projectInternal.GitOpsSync, types.Actor, string)
 		BranchLock     func(repositoryID, branch string) *sync.Mutex
 	}
@@ -74,8 +72,9 @@ type (
 	}
 
 	PerformOptions struct {
-		Baseline   map[string]string
+		Plan       *PullPlan
 		BeforePush func(context.Context) error
+		Attempt    int
 		Adopt      bool
 	}
 
@@ -102,7 +101,7 @@ type (
 	PullPlan struct {
 		Baseline map[string]string
 		Expected map[string]string
-		Commit   string
+		Checkout *git.WriteCheckout
 		Files    []projects.SyncFile
 		Removed  []string
 	}
@@ -155,7 +154,6 @@ func New(p Params) *Service {
 		repoService:    p.RepoService,
 		projectService: p.ProjectService,
 		eventService:   p.EventService,
-		limits:         p.Limits,
 		logError:       p.LogError,
 		branchLock:     p.BranchLock,
 	}
@@ -174,6 +172,7 @@ func (s *Service) ApplyCreate(ctx context.Context, tx *gorm.DB, req types.GitOps
 	syncRecord.BackupDirectory = backupConfig.directory
 	syncRecord.ComposePath = path.Join(backupConfig.directory, backupConfig.composeFile)
 	syncRecord.BackupPaths = database.StringSlice(backupConfig.paths)
+	syncRecord.CommitMessage = strings.TrimSpace(req.CommitMessage)
 	syncRecord.BackupOnSave = kit.Ternary(submitted["backupOnSave"], req.BackupOnSave, true)
 	syncRecord.AutoSync = kit.Ternary(submitted["autoSync"], req.AutoSync, true)
 	syncRecord.SyncInterval = kit.Ternary(submitted["syncInterval"], req.SyncInterval, DefaultBackupIntervalMinutes)
@@ -277,6 +276,9 @@ func (s *Service) ApplyModeUpdates(ctx context.Context, current *projectInternal
 	if submitted["backupOnSave"] {
 		updates["backup_on_save"] = req.BackupOnSave
 	}
+	if submitted["commitMessage"] {
+		updates["commit_message"] = strings.TrimSpace(req.CommitMessage)
+	}
 	return nil
 }
 
@@ -311,7 +313,7 @@ func (s *Service) branchContainsLastSync(ctx context.Context, current *projectIn
 		return true, nil
 	}
 
-	checkout, err := s.repoService.CheckoutForWrite(checkCtx, current.Repository.URL, branch, authConfig)
+	checkout, err := s.repoService.CheckoutForWrite(checkCtx, current.Repository.URL, branch, authConfig, 0)
 	if err != nil {
 		slog.WarnContext(ctx, "Failed to clone target branch for history check", "syncId", current.ID, "branch", branch, "error", err)
 		return false, classifyBranchCheckError(checkCtx, branch, err)
@@ -379,23 +381,35 @@ func (s *Service) Perform(ctx context.Context, localSync *projectInternal.GitOps
 		slog.ErrorContext(ctx, "Failed to mark git backup running", "error", markBackupRunningErr, "syncId", localSync.ID)
 	}
 
-	baseline := kit.Ternary(opts.Baseline != nil, opts.Baseline, localSync.BackupSnapshot())
+	baseline := kit.FromPtr(opts.Plan).Baseline
+	if baseline == nil {
+		baseline = localSync.BackupSnapshot()
+	}
 	snapshot, err := s.snapshotLiveProject(ctx, localSync, project, slices.Collect(maps.Keys(baseline)))
 	if err != nil {
 		return PerformResult{Result: result}, s.failBackup(ctx, localSync, result, actor, backupFailureReason(err), "Failed to snapshot project files", err, false)
 	}
 
-	lock := s.branchLock(localSync.RepositoryID, localSync.Branch)
-	lock.Lock()
-	defer lock.Unlock()
+	// A bidirectional plan already holds this lock from checkout through push.
+	if opts.Plan == nil {
+		lock := s.branchLock(localSync.RepositoryID, localSync.Branch)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 
-	for attempt := 1; attempt <= BackupPushAttempts; attempt++ {
+	for attempt := opts.Attempt + 1; attempt <= BackupPushAttempts; attempt++ {
 		outcome, retry, commitBackupErr := s.commitBackup(ctx, localSync, project, actor, result, authConfig, identity, snapshot, baseline, opts, startedAt)
-		if retry {
-			slog.InfoContext(ctx, "git backup push rejected; retrying with a fresh checkout", "syncId", localSync.ID, "attempt", attempt, "error", commitBackupErr)
-			continue
+		if !retry {
+			return outcome, commitBackupErr
 		}
-		return outcome, commitBackupErr
+		if attempt == BackupPushAttempts {
+			break
+		}
+		slog.InfoContext(ctx, "git backup push rejected; retrying with a fresh checkout", "syncId", localSync.ID, "attempt", attempt, "error", commitBackupErr)
+		// Bidirectional sync must replan the pull before trying another push.
+		if opts.Plan != nil {
+			return outcome, commitBackupErr
+		}
 	}
 	return PerformResult{Result: result}, s.failBackup(
 		ctx,
@@ -432,7 +446,8 @@ func (s *Service) snapshotLiveProject(ctx context.Context, localSync *projectInt
 	return s.buildBackupSnapshot(ctx, localSync, project, tracked)
 }
 
-func (s *Service) Plan(ctx context.Context, req PlanRequest) (*PullPlan, error) {
+// Plan transfers ownership of the checkout to the caller on success.
+func (s *Service) Plan(ctx context.Context, req PlanRequest) (plan *PullPlan, err error) {
 	project, err := s.loadBackupProject(ctx, req.Sync, req.Actor, req.Result)
 	if err != nil {
 		return nil, err
@@ -441,11 +456,15 @@ func (s *Service) Plan(ctx context.Context, req PlanRequest) (*PullPlan, error) 
 	if err != nil {
 		return nil, s.failBackup(ctx, req.Sync, req.Result, req.Actor, types.GitOpsBackupFailureAuth, "Failed to get authentication config", err, false)
 	}
-	checkout, err := s.repoService.CheckoutForWrite(ctx, req.Sync.Repository.URL, req.Sync.Branch, authConfig)
+	checkout, err := s.repoService.CheckoutForWrite(ctx, req.Sync.Repository.URL, req.Sync.Branch, authConfig, 1)
 	if err != nil {
 		return nil, s.failBackup(ctx, req.Sync, req.Result, req.Actor, backupFailureReason(err), "Failed to prepare repository checkout", err, false)
 	}
-	defer s.repoService.DiscardCheckout(ctx, checkout)
+	defer func() {
+		if err != nil {
+			s.repoService.DiscardCheckout(ctx, checkout)
+		}
+	}()
 
 	selection, overrides, err := s.backupSelection(ctx, req.Sync, project)
 	if err != nil {
@@ -461,8 +480,8 @@ func (s *Service) Plan(ctx context.Context, req PlanRequest) (*PullPlan, error) 
 		return nil, s.failBackup(ctx, req.Sync, req.Result, req.Actor, backupFailureReason(err), "Failed to snapshot project files", err, false)
 	}
 
-	merge := mergeBackupStates(checkout.HeadCommit, req.Strategy, remote, snapshot.hashes, baseline)
-	plan := merge.plan
+	merge := mergeBackupStates(checkout, req.Strategy, remote, snapshot.hashes, baseline)
+	plan = merge.plan
 	collisions, err := pullCollisions(ctx, project.Path, plan)
 	if err != nil {
 		return nil, s.failBackup(ctx, req.Sync, req.Result, req.Actor, types.GitOpsBackupFailureUnreadableFiles, "Failed to inspect project files", err, false)
@@ -483,12 +502,12 @@ func (s *Service) Plan(ctx context.Context, req PlanRequest) (*PullPlan, error) 
 	return plan, nil
 }
 
-func mergeBackupStates(commit, strategy string, remote map[string]projects.SyncFile, local, baseline map[string]string) pullMerge {
+func mergeBackupStates(checkout *git.WriteCheckout, strategy string, remote map[string]projects.SyncFile, local, baseline map[string]string) pullMerge {
 	merge := pullMerge{
 		plan: &PullPlan{
 			Baseline: make(map[string]string, len(remote)),
 			Expected: make(map[string]string),
-			Commit:   commit,
+			Checkout: checkout,
 		},
 	}
 	for file, content := range remote {
@@ -536,7 +555,7 @@ func pullCollisions(ctx context.Context, projectPath string, plan *PullPlan) ([]
 		blocked := false
 		for depth := 1; depth < len(segments) && !blocked; depth++ {
 			dir := strings.Join(segments[:depth], "/")
-			entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+dir, acfstypes.StatOptions{})
+			entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+dir, acfs.StatOptions{})
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				blocked = true
@@ -564,7 +583,7 @@ func pullCollisions(ctx context.Context, projectPath string, plan *PullPlan) ([]
 }
 
 func localFilesOutside(ctx context.Context, projectPath, directory string, removed []string) (bool, error) {
-	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+directory, acfstypes.StatOptions{})
+	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+directory, acfs.StatOptions{})
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
@@ -574,11 +593,11 @@ func localFilesOutside(ctx context.Context, projectPath, directory string, remov
 		return false, nil
 	}
 	occupied := false
-	visit := func(child acfstypes.Entry) error {
+	visit := func(child acfs.Entry) error {
 		occupied = occupied || !child.IsDirectory && !slices.Contains(removed, strings.TrimPrefix(child.Path, "/"))
 		return nil
 	}
-	if _, walkErr := (acfs.Root{Path: projectPath}).Walk(ctx, "/"+directory, acfstypes.WalkOptions{}, visit); walkErr != nil {
+	if _, walkErr := (acfs.Root{Path: projectPath}).Walk(ctx, "/"+directory, acfs.WalkOptions{}, visit); walkErr != nil {
 		return false, fmt.Errorf("cannot inspect %s: %w", directory, walkErr)
 	}
 	return occupied, nil
@@ -587,19 +606,20 @@ func localFilesOutside(ctx context.Context, projectPath, directory string, remov
 func (s *Service) readRemoteBackup(ctx context.Context, localSync *projectInternal.GitOpsSync, repoPath string, selection []string) (map[string]projects.SyncFile, error) {
 	root := path.Join("/", localSync.BackupDirectory)
 	prefix := strings.TrimSuffix(root, "/") + "/"
-	maxFiles, maxTotalSize, _ := s.limits(ctx, localSync)
+	maxFiles, maxTotalSize := localSync.MaxSyncFiles, localSync.MaxSyncTotalSize
 	files := make(map[string]projects.SyncFile)
 	var totalSize int64
 	executable, executableErr := git.ExecutableFiles(repoPath)
 	if executableErr != nil {
 		return nil, executableErr
 	}
-	_, err := acfs.Root{Path: repoPath}.Walk(ctx, root, acfstypes.WalkOptions{}, func(entry acfstypes.Entry) error {
+	selected := indexBackupPaths(selection)
+	_, err := acfs.Root{Path: repoPath}.Walk(ctx, root, acfs.WalkOptions{}, func(entry acfs.Entry) error {
 		relative := strings.TrimPrefix(entry.Path, prefix)
 		switch {
 		case entry.IsDirectory && (entry.Name == ".git" || projects.IsInternalScratchDirName(entry.Name)):
 			return fs.SkipDir
-		case entry.IsDirectory || !inBackupScope(selection, localSync.SyncDirectory, relative):
+		case entry.IsDirectory || !inBackupScope(selected, localSync.SyncDirectory, relative):
 			return nil
 		case entry.IsSymlink:
 			return fmt.Errorf("repository path %s is a symbolic link, which cannot be pulled into the project: %w", relative, git.ErrSelectionInvalid)
@@ -644,11 +664,27 @@ func (
 	bool,
 	error,
 ) {
-	checkout, err := s.repoService.CheckoutForWrite(ctx, localSync.Repository.URL, localSync.Branch, authConfig)
-	if err != nil {
-		return PerformResult{Result: result}, false, s.failBackup(ctx, localSync, result, actor, backupFailureReason(err), "Failed to prepare repository checkout", err, false)
+	checkout := kit.FromPtr(opts.Plan).Checkout
+	if checkout == nil {
+		var err error
+		checkout, err = s.repoService.CheckoutForWrite(ctx, localSync.Repository.URL, localSync.Branch, authConfig, 1)
+		if err != nil {
+			return PerformResult{Result: result}, false, s.failBackup(ctx, localSync, result, actor, backupFailureReason(err), "Failed to prepare repository checkout", err, false)
+		}
+		defer s.repoService.DiscardCheckout(ctx, checkout)
+	} else {
+		head, exists, err := s.repoService.RemoteBranchHead(ctx, localSync.Repository.URL, localSync.Branch, authConfig)
+		if err == nil && !exists && !checkout.BranchExists {
+			// A new branch starts from the default branch, or no commit on an empty remote.
+			head, _, err = s.repoService.RemoteRefHead(ctx, localSync.Repository.URL, "HEAD", authConfig)
+		}
+		if err != nil {
+			return PerformResult{Result: result}, false, s.failBackup(ctx, localSync, result, actor, backupFailureReason(err), "Failed to verify repository checkout", err, false)
+		}
+		if exists != checkout.BranchExists || head != checkout.HeadCommit {
+			return PerformResult{Result: result}, true, git.ErrPushRejected
+		}
 	}
-	defer s.repoService.DiscardCheckout(ctx, checkout)
 
 	analysis, err := analyzeBackup(ctx, checkout.RepoPath, localSync.BackupDirectory, snapshot, baseline, opts.Adopt)
 	if err != nil {
@@ -704,9 +740,13 @@ func (
 	}
 
 	var message strings.Builder
-	fmt.Fprintf(&message, "Back up %s from Arcane", project.Name)
-	if actor.Username != "" && actor.ID != types.SystemUser.ID {
-		fmt.Fprintf(&message, " (%s)", actor.Username)
+	if localSync.CommitMessage != "" {
+		message.WriteString(strings.NewReplacer("{project}", project.Name, "{user}", actor.Username).Replace(localSync.CommitMessage))
+	} else {
+		fmt.Fprintf(&message, "Back up %s from Arcane", project.Name)
+		if actor.Username != "" && actor.ID != types.SystemUser.ID {
+			fmt.Fprintf(&message, " (%s)", actor.Username)
+		}
 	}
 	message.WriteString("\n")
 	for _, change := range analysis.changes[:min(len(analysis.changes), BackupCommitFileLines)] {
@@ -825,7 +865,8 @@ func (s *Service) RecordPull(ctx context.Context, req RecordPullRequest) error {
 	if err != nil {
 		return s.failBackup(ctx, req.Sync, req.Result, req.Actor, types.GitOpsBackupFailureSnapshot, "Failed to record pulled files", fmt.Errorf("failed to encode backup snapshot: %w", err), false)
 	}
-	if updateErr := s.db.WithContext(ctx).Model(&projectInternal.GitOpsSync{}).Where("id = ?", req.Sync.ID).Update("last_backup_snapshot", string(encoded)).Error; updateErr != nil {
+	// Update the in-memory baseline too, so a retry recognizes files already pulled.
+	if updateErr := s.db.WithContext(ctx).Model(req.Sync).Omit(clause.Associations).Update("last_backup_snapshot", string(encoded)).Error; updateErr != nil {
 		return s.failBackup(ctx, req.Sync, req.Result, req.Actor, types.GitOpsBackupFailureSnapshot, "Failed to record pulled files", updateErr, false)
 	}
 	return nil
@@ -883,7 +924,7 @@ func (s *Service) Preview(previewCtx context.Context, syncRecord *projectInterna
 	if err != nil {
 		return nil, err
 	}
-	checkout, err := s.repoService.CheckoutForWrite(previewCtx, syncRecord.Repository.URL, syncRecord.Branch, authConfig)
+	checkout, err := s.repoService.CheckoutForWrite(previewCtx, syncRecord.Repository.URL, syncRecord.Branch, authConfig, 1)
 	if err != nil {
 		return nil, fmt.Errorf("failed to clone repository: %w", err)
 	}
@@ -922,7 +963,7 @@ func (s *Service) Preview(previewCtx context.Context, syncRecord *projectInterna
 		}, nil
 	}
 
-	merge := mergeBackupStates(checkout.HeadCommit, "", remote, snapshot.hashes, baseline)
+	merge := mergeBackupStates(checkout, "", remote, snapshot.hashes, baseline)
 	collisions, err := pullCollisions(previewCtx, project.Path, merge.plan)
 	if err != nil {
 		return nil, err
@@ -967,14 +1008,17 @@ func (s *Service) backupSelection(ctx context.Context, localSync *projectInterna
 		return nil, nil, fmt.Errorf("%s: %w", err.Error(), git.ErrSelectionInvalid)
 	}
 	paths := slices.Clone([]string(localSync.BackupPaths))
-	if !backupSelectionCovers(paths, primary) {
+	selected := indexBackupPaths(paths)
+	if !backupSelectionCovers(selected, primary) {
+		selected[primary] = true
 		paths = append(paths, primary)
 	}
 	for _, override := range overrides {
-		if backupSelectionCovers(paths, override) {
+		if backupSelectionCovers(selected, override) {
 			continue
 		}
 		if exists, existsErr := (acfs.Root{Path: project.Path}).Exists(ctx, "/"+override); existsErr == nil && exists {
+			selected[override] = true
 			paths = append(paths, override)
 		}
 	}
@@ -995,21 +1039,24 @@ func (s *Service) buildBackupSnapshot(ctx context.Context, localSync *projectInt
 		}
 		paths = append(paths, selected)
 	}
-	for _, file := range tracked {
-		if !localSync.SyncDirectory || backupSelectionCovers(paths, file) || !inBackupScope(paths, true, file) {
-			continue
-		}
-		if exists, existsErr := (acfs.Root{Path: project.Path}).Exists(ctx, "/"+file); existsErr == nil && exists {
-			paths = append(paths, file)
+	if localSync.SyncDirectory && len(tracked) > 0 {
+		selected := indexBackupPaths(paths)
+		for _, file := range tracked {
+			if backupSelectionCovers(selected, file) || !inBackupScope(nil, true, file) {
+				continue
+			}
+			if exists, existsErr := (acfs.Root{Path: project.Path}).Exists(ctx, "/"+file); existsErr == nil && exists {
+				selected[file] = true
+				paths = append(paths, file)
+			}
 		}
 	}
-	maxFiles, maxTotalSize, _ := s.limits(ctx, localSync)
 	skipFile := func(name string) bool {
 		return !inBackupScope(nil, true, name)
 	}
 	options := git.CollectOptions{
-		MaxFiles:     maxFiles,
-		MaxTotalSize: maxTotalSize,
+		MaxFiles:     localSync.MaxSyncFiles,
+		MaxTotalSize: localSync.MaxSyncTotalSize,
 		SkipDir:      projects.IsInternalScratchDirName,
 		SkipFile:     skipFile,
 	}
@@ -1104,7 +1151,7 @@ func (s *Service) cloneBackupBranch(ctx context.Context, syncRecord *projectInte
 	if err != nil {
 		return "", func() {}, err
 	}
-	checkout, err := s.repoService.CheckoutForWrite(ctx, syncRecord.Repository.URL, syncRecord.Branch, authConfig)
+	checkout, err := s.repoService.CheckoutForWrite(ctx, syncRecord.Repository.URL, syncRecord.Branch, authConfig, 0)
 	if err != nil {
 		return "", func() {}, fmt.Errorf("failed to clone repository: %w", err)
 	}
@@ -1202,8 +1249,8 @@ func sameBackupState(a, b string) bool {
 	return hashA == hashB && (!knownA || !knownB || modeA == modeB)
 }
 
-func inBackupScope(selection []string, wholeDirectory bool, file string) bool {
-	if slices.Contains(selection, file) {
+func inBackupScope(selection map[string]bool, wholeDirectory bool, file string) bool {
+	if selection[file] {
 		return true
 	}
 	segments := strings.Split(file, "/")
@@ -1219,13 +1266,23 @@ func inBackupScope(selection []string, wholeDirectory bool, file string) bool {
 	return wholeDirectory || backupSelectionCovers(selection, file)
 }
 
-func backupSelectionCovers(paths []string, file string) bool {
-	for _, selected := range paths {
-		if selected == file || strings.HasPrefix(file, selected+"/") {
-			return true
-		}
+func indexBackupPaths(paths []string) map[string]bool {
+	selected := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		selected[name] = true
 	}
-	return false
+	return selected
+}
+
+func backupSelectionCovers(selected map[string]bool, file string) bool {
+	for !selected[file] {
+		i := strings.LastIndexByte(file, '/')
+		if i < 0 {
+			return false
+		}
+		file = file[:i]
+	}
+	return true
 }
 
 func normalizeBackupPaths(ctx context.Context, rules backupPathRules, raw []string) ([]string, error) {

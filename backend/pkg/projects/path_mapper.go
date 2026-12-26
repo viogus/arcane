@@ -10,6 +10,7 @@ import (
 
 	composePaths "github.com/compose-spec/compose-go/v2/paths"
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
+
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
@@ -99,24 +100,25 @@ func (pm *PathMapper) ContainerToHost(containerPath string) (string, bool, error
 		return containerPath, false, nil
 	}
 
+	cleaned := filepath.Clean(containerPath)
+	trailingSlash := kit.Ternary(cleaned == "/", "", containerPath[len(strings.TrimRight(containerPath, "/")):])
+
 	// Auto-discovery mode: resolve against Arcane's real mount table so nested,
 	// independently bind-mounted directories map to their own host path.
 	if len(pm.mounts) > 0 {
 		if host, ok := selfcontainer.ResolveHostPath(pm.mounts, containerPath).Get(); ok {
-			return host, true, nil
+			return host + trailingSlash, true, nil
 		}
-		return filepath.Clean(containerPath), false, nil
+		return cleaned + trailingSlash, false, nil
 	}
-
-	cleaned := filepath.Clean(containerPath)
 
 	relPath, err := filepath.Rel(pm.containerPrefix, cleaned)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to calculate relative path: %w", err)
 	}
 
-	if strings.HasPrefix(relPath, "..") || relPath == ".." || filepath.IsAbs(relPath) {
-		return cleaned, false, nil
+	if relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) || filepath.IsAbs(relPath) {
+		return cleaned + trailingSlash, false, nil
 	}
 
 	hostPath := filepath.Join(pm.hostPrefix, relPath)
@@ -125,7 +127,7 @@ func (pm *PathMapper) ContainerToHost(containerPath string) (string, bool, error
 		hostPath = filepath.ToSlash(hostPath)
 	}
 
-	return hostPath, true, nil
+	return hostPath + trailingSlash, true, nil
 }
 
 func (pm *PathMapper) TranslateVolumeSources(project *composeTypes.Project, translateFileResources bool) error {
@@ -217,12 +219,22 @@ func BindVolumeDevice(driver string, options map[string]string) (string, bool) {
 	if driver != "" && driver != "local" {
 		return "", false
 	}
-	if !strings.Contains(options["o"], "bind") {
+	if !hasBindMountOption(options["o"]) {
 		return "", false
 	}
 
 	device := strings.TrimSpace(options["device"])
 	return device, device != ""
+}
+
+func hasBindMountOption(opts string) bool {
+	for opt := range strings.SplitSeq(opts, ",") {
+		switch strings.TrimSpace(opt) {
+		case "bind", "rbind":
+			return true
+		}
+	}
+	return false
 }
 
 func RemapEscapedRelativeSources(

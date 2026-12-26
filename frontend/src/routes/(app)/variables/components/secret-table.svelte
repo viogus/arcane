@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
 	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
@@ -9,19 +11,29 @@
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
+	import { EmptyState } from '#lib/components/states/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
 	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { ApiKeyIcon, ClockIcon, ContainersIcon, EditIcon, GlobeIcon, LockIcon, RefreshIcon } from '#lib/icons/index.js';
+	import { ApiKeyIcon, ClockIcon, EditIcon, GlobeIcon, LockIcon, RefreshIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Paginated } from '#lib/types/base.js';
 	import type { GlobalVariable } from '#lib/types/env.js';
 	import type { Environment } from '#lib/types/environment.js';
 	import type { Provider } from '#lib/types/provider.js';
 	import { GLOBAL_SCOPE } from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { hasAnyPermission } from '#lib/utils/auth.js';
-	import { formatDateTime, instantEpochMilliseconds } from '#lib/utils/formatting.js';
+	import { formatDateTime } from '#lib/utils/formatting.js';
+
+	import InjectedBadge from './injected-badge.svelte';
+	import ProviderIcon from './provider-icon.svelte';
+	import {
+		byTimestamp,
+		environmentNameMap,
+		hasVariableMutatePermission,
+		singlePageTableData,
+		sortRows
+	} from './table-helpers.js';
 
 	type SecretRow =
 		| {
@@ -55,7 +67,6 @@
 		refreshingIds,
 		onEditVariable,
 		onDeleteVariable,
-		onEditProvider,
 		onRefreshProvider
 	}: {
 		variables: GlobalVariable[];
@@ -64,20 +75,19 @@
 		refreshingIds: Record<string, boolean>;
 		onEditVariable: (variable: GlobalVariable) => void;
 		onDeleteVariable: (variable: GlobalVariable) => void;
-		onEditProvider: (provider: Provider) => void;
 		onRefreshProvider: (provider: Provider) => void;
 	} = $props();
 
-	let requestOptions = $state<SearchPaginationSortRequest>({ pagination: { page: 1, limit: 20 } });
-	let mobileFieldVisibility = $state<MobileFieldVisibility>({});
+	let requestOptions = $state.raw<SearchPaginationSortRequest>({ pagination: { page: 1, limit: 20 } });
+	let mobileFieldVisibility = $state.raw<MobileFieldVisibility>({});
 
-	const canMutateVariables = $derived(hasAnyPermission(['variables:update', 'variables:delete'], GLOBAL_SCOPE));
+	const canMutateVariables = $derived(hasVariableMutatePermission());
 	const canMutateProviders = $derived(
 		hasAnyPermission(['variables:providers:update', 'variables:providers:refresh'], GLOBAL_SCOPE)
 	);
 	const hasAnyActions = $derived(canMutateVariables || canMutateProviders);
 
-	const envNameById = $derived(new Map(environments.map((environment) => [environment.id, environment.name])));
+	const envNameById = $derived(environmentNameMap(environments));
 
 	const rows = $derived.by<SecretRow[]>(() => {
 		const list: SecretRow[] = [];
@@ -116,6 +126,11 @@
 		return list;
 	});
 
+	function providerLabel(row: SecretRow): string {
+		if (row.origin === 'manual' || row.providerName === row.presetLabel) return row.providerName;
+		return `${row.providerName} (${row.presetLabel})`;
+	}
+
 	const filteredRows = $derived.by(() => {
 		const query = (requestOptions.search ?? '').trim().toLowerCase();
 		let list = [...rows];
@@ -128,30 +143,14 @@
 			);
 		}
 
-		const sort = requestOptions.sort;
-		if (sort?.column === 'key') {
-			list.sort((a, b) => a.key.localeCompare(b.key));
-			if (sort.direction === 'desc') list.reverse();
-		} else if (sort?.column === 'providerName') {
-			list.sort((a, b) => a.providerName.localeCompare(b.providerName) || a.key.localeCompare(b.key));
-			if (sort.direction === 'desc') list.reverse();
-		} else if (sort?.column === 'updatedAt') {
-			const updatedMs = new Map(list.map((row) => [row, row.updatedAt ? (instantEpochMilliseconds(row.updatedAt) ?? 0) : 0]));
-			list.sort((a, b) => (updatedMs.get(a) ?? 0) - (updatedMs.get(b) ?? 0));
-			if (sort.direction === 'desc') list.reverse();
-		}
-		return list;
+		return sortRows(list, requestOptions.sort, {
+			key: (a, b) => a.key.localeCompare(b.key),
+			providerName: (a, b) => a.providerName.localeCompare(b.providerName) || a.key.localeCompare(b.key),
+			updatedAt: byTimestamp((row) => row.updatedAt)
+		});
 	});
 
-	const tableData = $derived<Paginated<SecretRow>>({
-		data: filteredRows,
-		pagination: {
-			totalPages: 1,
-			totalItems: filteredRows.length,
-			currentPage: 1,
-			itemsPerPage: Math.max(filteredRows.length, 1)
-		}
-	});
+	const tableData = $derived(singlePageTableData(filteredRows));
 
 	const columns = [
 		{ accessorKey: 'key', title: m.key(), sortable: true, cell: KeyCell },
@@ -176,11 +175,7 @@
 </script>
 
 {#if rows.length === 0}
-	<div class="flex flex-col items-center justify-center py-12 text-sm text-muted-foreground">
-		<LockIcon class="mb-3 size-10 opacity-40" />
-		<p class="font-medium">{m.no_secrets_yet()}</p>
-		<p class="mt-1">{m.no_secrets_description()}</p>
-	</div>
+	<EmptyState icon={LockIcon} title={m.no_secrets_yet()} description={m.no_secrets_description()} />
 {:else}
 	<ArcaneTable
 		persistKey="arcane-secrets-table"
@@ -200,12 +195,7 @@
 	<div class="flex items-center gap-2">
 		<span class="font-mono text-sm font-medium">{item.key}</span>
 		<CopyButton text={referenceText(item.key)} class="size-6" title={referenceText(item.key)} />
-		{#if item.injectIntoContainers}
-			<Badge variant="blue" size="sm" title={m.inject_into_all_containers()}>
-				<ContainersIcon class="size-3" />
-				{m.injected()}
-			</Badge>
-		{/if}
+		<InjectedBadge injected={item.injectIntoContainers} />
 	</div>
 {/snippet}
 
@@ -216,15 +206,19 @@
 			{m.manual()}
 		</Badge>
 	{:else}
-		<ArcaneTooltip.Root>
-			<ArcaneTooltip.Trigger>
-				<Badge variant="gray" size="sm">
-					<ApiKeyIcon class="size-3" />
-					{item.providerName}
-				</Badge>
-			</ArcaneTooltip.Trigger>
-			<ArcaneTooltip.Content>{item.presetLabel}</ArcaneTooltip.Content>
-		</ArcaneTooltip.Root>
+		<ProviderIcon definition={item.provider.definition} label={providerLabel(item)}>
+			{#snippet fallback()}
+				<ArcaneTooltip.Root>
+					<ArcaneTooltip.Trigger>
+						<Badge variant="gray" size="sm">
+							<ApiKeyIcon class="size-3" />
+							{item.providerName}
+						</Badge>
+					</ArcaneTooltip.Trigger>
+					<ArcaneTooltip.Content>{item.presetLabel}</ArcaneTooltip.Content>
+				</ArcaneTooltip.Root>
+			{/snippet}
+		</ProviderIcon>
 	{/if}
 {/snippet}
 
@@ -257,7 +251,7 @@
 		fields={[
 			{
 				label: m.provider(),
-				getValue: (row: SecretRow) => (row.origin === 'manual' ? m.manual() : `${row.providerName} (${row.presetLabel})`),
+				getValue: (row: SecretRow) => providerLabel(row),
 				icon: ApiKeyIcon,
 				iconVariant: 'gray' as const,
 				show: mobileFieldVisibility['providerName'] ?? true
@@ -271,7 +265,8 @@
 			},
 			{
 				label: m.common_updated(),
-				getValue: (row: SecretRow) => (row.updatedAt ? formatDateTime(row.updatedAt) || row.updatedAt : m.common_never()),
+				getValue: (row: SecretRow) =>
+					row.updatedAt ? formatDateTime(row.updatedAt) || row.updatedAt : m.common_never(),
 				icon: ClockIcon,
 				iconVariant: 'gray' as const,
 				show: mobileFieldVisibility['updatedAt'] ?? true
@@ -286,17 +281,14 @@
 		<RowActionsMenu name={item.key}>
 			{#if item.origin === 'manual'}
 				<IfPermitted perm="variables:update" envId={GLOBAL_SCOPE}>
-					<DropdownMenu.Item onclick={() => onEditVariable(item.variable)}>
-						<EditIcon class="size-4" />
-						{m.common_edit()}
-					</DropdownMenu.Item>
+					<ActionMenuItem icon={EditIcon} label={m.common_edit()} onclick={() => onEditVariable(item.variable)} />
 				</IfPermitted>
 				<IfPermitted perm="variables:delete" envId={GLOBAL_SCOPE}>
 					<RemoveMenuItem onclick={() => onDeleteVariable(item.variable)} label={m.common_delete()} />
 				</IfPermitted>
 			{:else}
 				<IfPermitted perm="variables:providers:update" envId={GLOBAL_SCOPE}>
-					<DropdownMenu.Item onclick={() => onEditProvider(item.provider)}>
+					<DropdownMenu.Item href={resolve(`/(app)/variables/providers?edit=${encodeURIComponent(item.provider.id)}`)}>
 						<EditIcon class="size-4" />
 						{m.edit_provider()}
 					</DropdownMenu.Item>

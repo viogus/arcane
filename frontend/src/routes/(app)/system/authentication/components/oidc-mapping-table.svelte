@@ -16,7 +16,12 @@
 	import type { Paginated } from '#lib/types/base.js';
 	import type { Environment } from '#lib/types/environment.js';
 	import type { OidcRoleMapping, Role } from '#lib/types/role.js';
-	import { BUILT_IN_ROLE_ADMIN, BUILT_IN_ROLE_EDITOR, BUILT_IN_ROLE_DEPLOYER, BUILT_IN_ROLE_VIEWER } from '#lib/types/role.js';
+	import {
+		BUILT_IN_ROLE_ADMIN,
+		BUILT_IN_ROLE_EDITOR,
+		BUILT_IN_ROLE_DEPLOYER,
+		BUILT_IN_ROLE_VIEWER
+	} from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -98,12 +103,12 @@
 		}
 	}));
 
-	let requestOptions = $state<SearchPaginationSortRequest>({
+	let requestOptions = $state.raw<SearchPaginationSortRequest>({
 		pagination: { page: 1, limit: 1000 },
 		sort: { column: 'claimValue', direction: 'asc' }
 	});
 
-	let selectedIds = $state<string[]>([]);
+	let selectedIds = $state.raw<string[]>([]);
 
 	async function handleDeleteMapping(mapping: OidcRoleMapping) {
 		const safeClaim = mapping.claimValue?.trim() || m.common_unknown();
@@ -152,7 +157,7 @@
 		{ id: 'environmentId', label: m.resource_environment_cap(), defaultVisible: true }
 	];
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet ClaimCell({ item }: { item: OidcRoleMapping })}
@@ -165,7 +170,7 @@
 {/snippet}
 
 {#snippet RoleCell({ item }: { item: OidcRoleMapping })}
-	{@const role = rolesById[item.roleId]}
+	{const role = $derived(rolesById[item.roleId])}
 	<Badge variant={getRoleBadgeVariant(role)} minWidth="20">{getRoleName(item.roleId)}</Badge>
 {/snippet}
 
@@ -180,7 +185,7 @@
 	item: OidcRoleMapping;
 	mobileFieldVisibility: MobileFieldVisibility;
 })}
-	{@const role = rolesById[item.roleId]}
+	{const role = $derived(rolesById[item.roleId])}
 	<UniversalMobileCard
 		{item}
 		icon={{ component: ShieldAlertIcon, variant: getRoleIconVariant(role) }}

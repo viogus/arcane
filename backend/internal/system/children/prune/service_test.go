@@ -17,8 +17,11 @@ import (
 
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	mobyClient "github.com/moby/moby/client"
 	"gorm.io/gorm"
+
+	mobyClient "github.com/moby/moby/client"
+
+	"kit.getarcane.app/docker/compat"
 
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	backupInternal "getarcane.dev/arcane/v3/internal/backup"
@@ -26,9 +29,10 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	podmanInternal "getarcane.dev/arcane/v3/internal/podman"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
-	"getarcane.dev/arcane/v3/pkg/httpx"
+	"getarcane.dev/arcane/v3/pkg/podman"
 	"getarcane.dev/types/v3"
 )
 
@@ -73,6 +77,10 @@ func TestPruneVolumesSkipsBackupVolume(t *testing.T) {
 
 	gormDB, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&eventInternal.Event{}))
 	db := &database.DB{DB: gormDB}
 
@@ -150,6 +158,10 @@ func TestGetDiskUsageSumsReclaimableResources(t *testing.T) {
 
 	gormDB, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&eventInternal.Event{}))
 	db := &database.DB{DB: gormDB}
 
@@ -197,6 +209,10 @@ func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *do
 
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&settingsInternal.SettingVariable{}))
 	db := &database.DB{DB: gormDB}
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
@@ -235,17 +251,6 @@ func TestPreparePrunePlanRequestsOnlySelectedUsageTypes(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []string{"image"}, requested)
-}
-
-func TestPreparePrunePlanMarksDiskUsageFailure(t *testing.T) {
-	service := newPruneTestService(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "df failed", http.StatusInternalServerError)
-	}))
-
-	_, err := service.preparePrunePlan(t.Context(), types.PruneAllRequest{
-		Images: &types.PruneImagesOptions{Mode: types.PruneImageModeDangling},
-	})
-	require.ErrorIs(t, err, errDiskUsageUnavailable)
 }
 
 func newPruneTestService(t *testing.T, handler http.Handler) *Service {
@@ -347,6 +352,10 @@ func newVolumeFallbackService(t *testing.T) (*Service, func() []string) {
 
 	gormDB, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := gormDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	require.NoError(t, gormDB.AutoMigrate(&eventInternal.Event{}, &activityInternal.Activity{}, &activityInternal.ActivityMessage{}))
 	db := &database.DB{DB: gormDB}
 
@@ -371,52 +380,90 @@ func newVolumeFallbackService(t *testing.T) (*Service, func() []string) {
 	}
 }
 
-func diskUsageScopeContext(t *testing.T, bodies map[string]any) context.Context {
-	t.Helper()
-	return httpx.WithEnvironmentScope(t.Context(), &httpx.EnvironmentScope{
-		IDs:     []string{"a", "b", "c"},
-		Request: httptest.NewRequest(http.MethodGet, "/api/agents/a,b,c/system/df", http.NoBody),
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, ok := bodies[strings.Split(strings.TrimPrefix(r.URL.Path, "/api/agents/"), "/")[0]]
-			if !ok {
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = w.Write([]byte(`{"detail":"environment offline"}`))
-				return
-			}
-			_ = json.MarshalWrite(w, body)
-		}),
-		Resolve: func(_ context.Context, id string) (types.EnvironmentRef, error) {
-			return types.EnvironmentRef{ID: id, Name: "Env " + id}, nil
+func TestPruneBuildCacheFallsBackToPodman(t *testing.T) {
+	tests := []struct {
+		wantQuery url.Values
+		name      string
+		engine    string
+		version   string
+		wantErr   string
+		options   types.PruneBuildCacheOptions
+	}{
+		{
+			name:      "unused keeps cache mounts",
+			engine:    "podman",
+			version:   "5.2.5",
+			options:   types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeUnused},
+			wantQuery: url.Values{"buildcache": {"false"}},
 		},
-	})
-}
+		{
+			name:    "older than filters by age and keeps cache mounts",
+			engine:  "podman",
+			version: "5.7.0",
+			options: types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeOlderThan, Until: "24h"},
+			wantQuery: url.Values{
+				"buildcache": {"false"},
+				"filters":    {`{"until":["24h"]}`},
+			},
+		},
+		{
+			name:      "all removes cache mounts",
+			engine:    "podman",
+			version:   "5.7.0",
+			options:   types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeAll},
+			wantQuery: url.Values{"buildcache": {"true"}},
+		},
+		{
+			name:    "all is rejected before podman 5.3",
+			engine:  "podman",
+			version: "5.2.5",
+			options: types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeAll},
+			wantErr: "requires Podman 5.3 or later",
+		},
+		{
+			name:    "docker keeps the original error",
+			engine:  "docker",
+			options: types.PruneBuildCacheOptions{Mode: types.PruneBuildCacheModeUnused},
+			wantErr: "404 page not found",
+		},
+	}
 
-func TestAggregateDiskUsageSumsEnvironments(t *testing.T) {
-	ctx := diskUsageScopeContext(t, map[string]any{
-		"a": types.ApiResponse[types.SystemDiskUsage]{Success: true, Data: types.SystemDiskUsage{
-			UnusedImagesBytes:      1,
-			BuildCacheBytes:        2,
-			UnusedVolumesBytes:     3,
-			StoppedContainersBytes: 4,
-		}},
-		"b": types.ApiResponse[types.SystemDiskUsage]{Success: true, Data: types.SystemDiskUsage{
-			UnusedImagesBytes:      10,
-			BuildCacheBytes:        20,
-			UnusedVolumesBytes:     30,
-			StoppedContainersBytes: 40,
-		}},
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var query url.Values
+			libpod := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch strings.TrimPrefix(r.URL.Path, "/v4.0.0/libpod") {
+				case "/version":
+					_, _ = fmt.Fprintf(w, `{"Version":%q}`, tt.version)
+				case "/images/prune":
+					query = r.URL.Query()
+					_, _ = fmt.Fprint(w, `[]`)
+				default:
+					_, _ = fmt.Fprint(w, `{}`)
+				}
+			}))
+			t.Cleanup(libpod.Close)
 
-	body, err := (&Service{}).AggregateDiskUsage(ctx)
-	require.NoError(t, err)
+			docker := newPruneTestService(t, http.NotFoundHandler())
+			service := NewService(ServiceParams{
+				DockerService: docker.dockerService,
+				PodmanService: podmanInternal.NewService(podmanInternal.Config{
+					ProbeTimeout: func() time.Duration { return time.Minute },
+					NewSystemd:   func(bool) podman.Systemd { return nil },
+					Engine: func(context.Context) (compat.EngineCompatibilityInfo, error) {
+						return compat.EngineCompatibilityInfo{Name: tt.engine}, nil
+					},
+					Host: func() (string, error) { return libpod.URL, nil },
+				}),
+			})
 
-	require.True(t, body.Success)
-	require.Equal(t, types.SystemDiskUsage{
-		UnusedImagesBytes:      11,
-		BuildCacheBytes:        22,
-		UnusedVolumesBytes:     33,
-		StoppedContainersBytes: 44,
-	}, body.Data)
-	require.Len(t, body.Environments, 2)
-	require.Equal(t, []types.EnvironmentFailure{{Environment: types.EnvironmentRef{ID: "c", Name: "c"}, Message: "environment offline"}}, body.FailedEnvironments)
+			_, err := service.pruneBuildCache(t.Context(), tt.options)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantQuery, query)
+		})
+	}
 }

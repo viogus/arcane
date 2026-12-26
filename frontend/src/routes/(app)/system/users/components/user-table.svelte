@@ -3,7 +3,7 @@
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
-	import type { ColumnSpec, MobileFieldVisibility, BulkAction } from '#lib/components/arcane-table/index.js';
+	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
@@ -17,10 +17,17 @@
 	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import type { Paginated } from '#lib/types/base.js';
 	import type { Role } from '#lib/types/role.js';
-	import { BUILT_IN_ROLE_ADMIN, BUILT_IN_ROLE_EDITOR, BUILT_IN_ROLE_DEPLOYER, BUILT_IN_ROLE_VIEWER } from '#lib/types/role.js';
+	import {
+		BUILT_IN_ROLE_ADMIN,
+		BUILT_IN_ROLE_EDITOR,
+		BUILT_IN_ROLE_DEPLOYER,
+		BUILT_IN_ROLE_VIEWER
+	} from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import type { User } from '#lib/types/user.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
+
+	import { removeSelectedAction } from '../../remove-selected-action.js';
 
 	let {
 		users,
@@ -52,8 +59,10 @@
 		return user.canDelete !== false && !(ldapEnabled && user.ldapId && !user.disabled);
 	}
 
+	const usersById = $derived(new Map(users.data.map((user) => [user.id, user])));
+
 	const selectedUsers = $derived.by(() =>
-		(selectedIds ?? []).map((id) => users.data.find((user) => user.id === id)).filter((user): user is User => Boolean(user))
+		(selectedIds ?? []).map((id) => usersById.get(id)).filter((user): user is User => Boolean(user))
 	);
 
 	const hasProtectedSelection = $derived.by(() => selectedUsers.some((user) => !canDeleteUser(user)));
@@ -71,7 +80,8 @@
 			run: (userId) => userService.delete(userId),
 			messages: {
 				success: (count) => m.common_bulk_delete_success({ count, resource: m.users_title() }),
-				partial: (success, total, failed) => m.common_bulk_delete_partial({ success, total, failed, resource: m.users_title() }),
+				partial: (success, total, failed) =>
+					m.common_bulk_delete_partial({ success, total, failed, resource: m.users_title() }),
 				failure: () => m.common_bulk_delete_failed({ count: ids.length, resource: m.users_title() })
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
@@ -165,19 +175,16 @@
 		{ id: 'roleAssignments', label: m.common_role(), defaultVisible: true }
 	];
 
-	const bulkActions = $derived.by<BulkAction[]>(() => [
-		{
-			id: 'remove',
-			label: m.common_remove_selected_count({ count: selectedIds?.length ?? 0 }),
-			action: 'remove',
+	const bulkActions = $derived([
+		removeSelectedAction({
+			count: selectedIds?.length ?? 0,
 			onclick: handleDeleteSelected,
 			loading: isLoading.removing,
-			disabled: isLoading.removing || hasProtectedSelection,
-			icon: TrashIcon
-		}
+			disabled: isLoading.removing || hasProtectedSelection
+		})
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet UsernameCell({ item }: { item: User })}
@@ -219,7 +226,13 @@
 	</div>
 {/snippet}
 
-{#snippet UserMobileCardSnippet({ item, mobileFieldVisibility }: { item: User; mobileFieldVisibility: MobileFieldVisibility })}
+{#snippet UserMobileCardSnippet({
+	item,
+	mobileFieldVisibility
+}: {
+	item: User;
+	mobileFieldVisibility: MobileFieldVisibility;
+})}
 	<UniversalMobileCard
 		{item}
 		icon={{ component: UserIcon, variant: 'blue' }}

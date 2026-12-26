@@ -1,14 +1,7 @@
-<script lang="ts" module>
-	import {
-		navigationItems,
-		getSwarmNavigationItems,
-		getPodmanNavigationItems,
-		filterByPermissions
-	} from '#lib/config/navigation-config.js';
-</script>
-
 <script lang="ts">
-	import type { ComponentProps } from 'svelte';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import { tick, type ComponentProps } from 'svelte';
 
 	import ActivityCenterTrigger from '#lib/components/activity/activity-center-trigger.svelte';
 	import VersionInfoDialog from '#lib/components/dialogs/version-info-dialog.svelte';
@@ -16,15 +9,18 @@
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
 	import { useSidebar } from '#lib/components/ui/sidebar/index.js';
 	import * as Tooltip from '#lib/components/ui/tooltip/index.js';
+	import { pluginIcon } from '#lib/config/navigation-config.js';
+	import { usePluginHooks } from '#lib/hooks/use-plugins.svelte.js';
 	import { SearchIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
 	import type { PodmanStatus } from '#lib/types/podman.js';
 	import type { PermissionsManifest } from '#lib/types/role.js';
 	import type { User } from '#lib/types/user.js';
 	import type { VersionInfo } from '#lib/types/version.js';
+	import { getShownSidebarSections } from '#lib/utils/sidebar-layout.js';
 
+	import SidebarEditor from './sidebar-editor.svelte';
 	import SidebarItemGroup from './sidebar-itemgroup.svelte';
 	import SidebarLogo from './sidebar-logo.svelte';
 	import SidebarPinButton from './sidebar-pin-button.svelte';
@@ -51,8 +47,7 @@
 		onOpenSearch: () => void;
 	} = $props();
 
-	const autoLogin = settingsStore.autoLoginEnabled;
-	const autoLoginEnabled = $derived(autoLogin.current);
+	const autoLoginEnabled = $derived(page.data['autoLoginEnabled'] === true);
 
 	const sidebar = useSidebar();
 
@@ -61,16 +56,30 @@
 	const effectiveUser = $derived(storeUser.current ?? user);
 
 	const isCollapsed = $derived(sidebar.state === 'collapsed');
-	const overviewItems = $derived(filterByPermissions(navigationItems.overviewItems, effectiveUser ?? null, permissionsManifest));
-	const deployItems = $derived(filterByPermissions(navigationItems.deployItems, effectiveUser ?? null, permissionsManifest));
-	const resourceItems = $derived(filterByPermissions(navigationItems.resourceItems, effectiveUser ?? null, permissionsManifest));
-	const swarmItems = $derived(
-		filterByPermissions(getSwarmNavigationItems(swarmEnabled), effectiveUser ?? null, permissionsManifest)
+	const hooks = usePluginHooks();
+	const pluginItems = $derived(
+		hooks.at('sidebar').map(({ plugin, title }) => ({
+			title,
+			url: resolve('/(app)/plugins/[id]', { id: plugin.id }),
+			icon: pluginIcon(plugin),
+			exact: true
+		}))
 	);
-	const podmanItems = $derived(
-		filterByPermissions(getPodmanNavigationItems(podmanStatuses), effectiveUser ?? null, permissionsManifest)
-	);
-	const adminItems = $derived(filterByPermissions(navigationItems.adminItems, effectiveUser ?? null, permissionsManifest));
+	const access = $derived({
+		swarmEnabled,
+		podmanStatuses,
+		pluginItems,
+		user: effectiveUser,
+		accessManifest: permissionsManifest
+	});
+	const sections = $derived(getShownSidebarSections(access));
+	let footer = $state<HTMLElement | null>(null);
+
+	async function finishEditing() {
+		sidebar.editing = false;
+		await tick();
+		footer?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
+	}
 </script>
 
 <VersionInfoDialog
@@ -109,57 +118,46 @@
 			<Sidebar.Separator class="mx-auto data-[orientation=horizontal]:w-6" />
 		{/if}
 	</Sidebar.Header>
-	<Sidebar.Content>
-		{#if overviewItems.length > 0}
-			<SidebarItemGroup label={m.sidebar_overview()} items={overviewItems} />
-		{/if}
-		{#if deployItems.length > 0}
-			<SidebarItemGroup label={m.deploy()} items={deployItems} />
-		{/if}
-		{#if resourceItems.length > 0}
-			<SidebarItemGroup label={m.resources()} items={resourceItems} />
-		{/if}
-		{#if swarmItems.length > 0}
-			<SidebarItemGroup label={m.swarm()} items={swarmItems} />
-		{/if}
-		{#if podmanItems.length > 0}
-			<SidebarItemGroup label={m.podman()} items={podmanItems} />
-		{/if}
-		{#if adminItems.length > 0}
-			<SidebarItemGroup label={m.sidebar_administration()} items={adminItems} />
-		{/if}
-	</Sidebar.Content>
-	<Sidebar.Footer collapsed={isCollapsed}>
-		<SidebarUpdatebanner {isCollapsed} {versionInformation} debug={false} />
-		{#if isCollapsed}
-			<div class="flex flex-col items-center gap-1">
-				<ActivityCenterTrigger collapsed compact />
-				{#if effectiveUser}
-					<SidebarUser {isCollapsed} user={effectiveUser} {autoLoginEnabled} />
-				{/if}
-				<SidebarPinButton class="size-9.5" />
-			</div>
-		{:else}
-			<div class="flex items-center gap-1">
-				<button
-					type="button"
-					onclick={() => (showVersionDialog = true)}
-					class="min-w-0 flex-1 cursor-pointer truncate pl-2.5 text-left text-xs font-medium text-muted-foreground tabular-nums transition-colors hover:text-foreground"
-				>
-					{m.sidebar_version({
-						version: versionInformation?.displayVersion ?? versionInformation?.currentVersion ?? m.common_unknown()
-					})}
-				</button>
-				<ActivityCenterTrigger collapsed compact class="mx-0" />
-			</div>
-			<div class="flex items-center gap-1">
-				{#if effectiveUser}
-					<div class="min-w-0 flex-1">
+	{#if sidebar.editing}
+		<SidebarEditor {access} onDone={finishEditing} />
+	{:else}
+		<Sidebar.Content>
+			{#each sections as section (section.id)}
+				<SidebarItemGroup label={section.label} items={section.items} />
+			{/each}
+		</Sidebar.Content>
+		<Sidebar.Footer bind:ref={footer} collapsed={isCollapsed}>
+			<SidebarUpdatebanner {isCollapsed} {versionInformation} debug={false} />
+			{#if isCollapsed}
+				<div class="flex flex-col items-center gap-1">
+					<ActivityCenterTrigger collapsed compact />
+					{#if effectiveUser}
 						<SidebarUser {isCollapsed} user={effectiveUser} {autoLoginEnabled} />
-					</div>
-				{/if}
-				<SidebarPinButton class="ml-auto size-9.5 shrink-0" />
-			</div>
-		{/if}
-	</Sidebar.Footer>
+					{/if}
+					<SidebarPinButton class="size-9.5" />
+				</div>
+			{:else}
+				<div class="flex items-center gap-1">
+					<button
+						type="button"
+						onclick={() => (showVersionDialog = true)}
+						class="min-w-0 flex-1 cursor-pointer truncate pl-2.5 text-left text-xs font-medium text-muted-foreground tabular-nums transition-colors hover:text-foreground"
+					>
+						{m.sidebar_version({
+							version: versionInformation?.displayVersion ?? versionInformation?.currentVersion ?? m.common_unknown()
+						})}
+					</button>
+					<ActivityCenterTrigger collapsed compact class="mx-0" />
+				</div>
+				<div class="flex items-center gap-1">
+					{#if effectiveUser}
+						<div class="min-w-0 flex-1">
+							<SidebarUser {isCollapsed} user={effectiveUser} {autoLoginEnabled} />
+						</div>
+					{/if}
+					<SidebarPinButton class="ml-auto size-9.5 shrink-0" />
+				</div>
+			{/if}
+		</Sidebar.Footer>
+	{/if}
 </Sidebar.Root>

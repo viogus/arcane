@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
@@ -15,18 +14,18 @@
 	import { providerListQuery } from '#lib/query/providers.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { variableListQuery } from '#lib/query/variables.js';
-	import { providerService } from '#lib/services/provider-service.js';
 	import { variableService } from '#lib/services/variable-service.js';
-	import type { GlobalVariable, EnvironmentSyncStatus } from '#lib/types/env.js';
+	import type { GlobalVariable } from '#lib/types/env.js';
 	import type { Provider } from '#lib/types/provider.js';
 	import { GLOBAL_SCOPE } from '#lib/types/role.js';
 	import type { GlobalVariableCreate, GlobalVariableUpdate } from '#lib/types/ui/env.js';
-	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
+	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	import SecretTable from './components/secret-table.svelte';
 	import VariableTable from './components/variable-table.svelte';
+	import { refreshProvider, reportSyncResults } from './provider-sync.js';
 
 	type VariableFormPayload =
 		| { mode: 'create'; variable: GlobalVariableCreate }
@@ -42,7 +41,7 @@
 	const plainVariables = $derived(variables.filter((variable) => !variable.isSecret));
 	let isSheetOpen = $state(false);
 	let variableSession = $state(0);
-	let variableToEdit = $state<GlobalVariable | null>(null);
+	let variableToEdit = $state.raw<GlobalVariable | null>(null);
 	let defaultSecret = $state(false);
 
 	const providersQuery = createQuery(() => ({ ...providerListQuery(), enabled: data.showProviders }));
@@ -62,17 +61,6 @@
 
 	const canCreateVariables = $derived(hasPermission('variables:create', GLOBAL_SCOPE));
 
-	function reportSyncResults(results?: EnvironmentSyncStatus[]) {
-		const failed = results?.filter((result) => result.status === 'error') ?? [];
-		if (failed.length > 0) {
-			toast.warning(
-				m.sync_failed_environments({
-					envs: failed.map((result) => result.environmentName || result.environmentId).join(', ')
-				})
-			);
-		}
-	}
-
 	function openCreateSheet(asSecret = false) {
 		variableToEdit = null;
 		defaultSecret = asSecret;
@@ -85,10 +73,6 @@
 		defaultSecret = variable.isSecret;
 		variableSession += 1;
 		isSheetOpen = true;
-	}
-
-	function openProviderSettings(provider: Provider) {
-		void goto(`${resolve('/(app)/variables/providers')}?edit=${encodeURIComponent(provider.id)}`);
 	}
 
 	const saveVariableMutation = createMutation(() => ({
@@ -156,26 +140,15 @@
 		});
 	}
 
-	async function handleProviderRefresh(provider: Provider) {
-		if (refreshingIds[provider.id]) return;
-		refreshingIds[provider.id] = true;
-		const result = await tryCatch(providerService.refresh(provider.id));
-		refreshingIds[provider.id] = false;
-		await handleApiResultWithCallbacks({
-			result,
-			message: m.common_refresh_failed({ resource: provider.name }),
-			onSuccess: (response) => {
-				toast.success(m.common_refresh_success({ resource: provider.name }));
-				reportSyncResults(response.syncResults);
-			}
-		});
+	async function refreshProviders(targets: Provider[]) {
+		await Promise.all(targets.map((provider) => refreshProvider(provider, refreshingIds)));
 		await queryClient.invalidateQueries({ queryKey: queryKeys.providers.all });
 	}
 
 	const actionButtons = $derived.by<ActionButton[]>(() => {
 		const buttons: ActionButton[] = [];
+		const isSecretsTab = !showTabs || urlTab.value === 'secrets';
 		if (canCreateVariables) {
-			const isSecretsTab = urlTab.value === 'secrets';
 			buttons.push({
 				id: 'create',
 				action: 'create',
@@ -184,13 +157,27 @@
 				onclick: () => openCreateSheet(isSecretsTab)
 			});
 		}
+		if (data.showProviders && isSecretsTab && hasPermission('variables:providers:refresh', GLOBAL_SCOPE)) {
+			const enabled = providers.filter((provider) => provider.enabled);
+			if (enabled.length > 0) {
+				const refreshing = enabled.some((provider) => refreshingIds[provider.id]);
+				buttons.push({
+					id: 'refresh-providers',
+					action: 'refresh',
+					label: enabled.length === 1 ? m.refresh_provider() : m.refresh_providers(),
+					loading: refreshing,
+					disabled: refreshing,
+					onclick: () => refreshProviders(enabled)
+				});
+			}
+		}
 		if (data.showProviders) {
 			buttons.push({
 				id: 'manage-providers',
 				action: 'edit',
 				label: m.providers(),
 				icon: ApiKeyIcon,
-				onclick: () => goto(resolve('/(app)/variables/providers'))
+				href: resolve('/(app)/variables/providers')
 			});
 		}
 		return buttons;
@@ -198,7 +185,12 @@
 </script>
 
 {#snippet variablesContent()}
-	<VariableTable variables={plainVariables} environments={data.environments} onEdit={openEditSheet} onDelete={handleDelete} />
+	<VariableTable
+		variables={plainVariables}
+		environments={data.environments}
+		onEdit={openEditSheet}
+		onDelete={handleDelete}
+	/>
 {/snippet}
 
 {#snippet secretsContent()}
@@ -209,8 +201,7 @@
 		{refreshingIds}
 		onEditVariable={openEditSheet}
 		onDeleteVariable={handleDelete}
-		onEditProvider={openProviderSettings}
-		onRefreshProvider={handleProviderRefresh}
+		onRefreshProvider={(provider) => refreshProviders([provider])}
 	/>
 {/snippet}
 

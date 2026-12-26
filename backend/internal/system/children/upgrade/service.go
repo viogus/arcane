@@ -21,10 +21,11 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/italypaleale/francis/builtin/workflow"
+	"github.com/opencontainers/go-digest"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/opencontainers/go-digest"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
@@ -36,7 +37,6 @@ import (
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/labels"
 	"kit.getarcane.app/updater/refs"
-	updatertypes "kit.getarcane.app/updater/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -54,6 +54,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/httpx"
+	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
@@ -248,7 +249,11 @@ func (s *Service) CanUpgrade(ctx context.Context) (bool, error) {
 	if inspectErr != nil {
 		return false, errors.New("arcane is not running in a Docker container")
 	}
-	if unit := types.QuadletUnit(kit.FromPtr(self.Config).Labels); unit != "" {
+	containerLabels := kit.FromPtr(self.Config).Labels
+	if labels.IsSwarmTask(containerLabels) {
+		return false, common.ErrSwarmSelfUpgrade
+	}
+	if unit := types.QuadletUnit(containerLabels); unit != "" {
 		return false, fmt.Errorf("arcane runs from the Quadlet unit %s; update it with podman auto-update instead", unit)
 	}
 	return true, nil
@@ -360,15 +365,18 @@ func (s *Service) prepareUpgrade(ctx context.Context, user types.Actor, target u
 	if err != nil {
 		return nil, err
 	}
-	if unit := types.QuadletUnit(kit.FromPtr(current.Config).Labels); unit != "" {
+	config := kit.FromPtr(current.Config)
+	if labels.IsSwarmTask(config.Labels) {
+		return nil, common.ErrSwarmSelfUpgrade
+	}
+	if unit := types.QuadletUnit(config.Labels); unit != "" {
 		return nil, fmt.Errorf("systemd unit %s: %w", unit, common.ErrContainerQuadletManaged)
 	}
 
 	containerName := strings.TrimPrefix(current.Name, "/")
-	config := kit.FromPtr(current.Config)
 	binaryPath := kit.Ternary(labels.IsArcaneAgentContainer(config.Labels), "/app/arcane-agent", "/app/arcane")
 
-	info := kit.FromPtr(s.versionService.GetAppVersionInfo(ctx))
+	info := kit.FromPtr(s.versionService.GetAppVersionInfo(ctx, false))
 	targetImage := strings.TrimSpace(target.NewImageRef)
 	if targetImage == "" {
 		// A blank target resolves against the version check; a manager-supplied version outranks this instance's own.
@@ -425,6 +433,8 @@ func (s *Service) runPreparedUpgrade(ctx context.Context, prepared *preparedUpgr
 	// The upgrader runs from the target image, so the upgrade CLI is the new version.
 	dockerClient := prepared.dockerClient
 	slog.InfoContext(ctx, "Pulling upgrader image", "containerName", prepared.containerName, "image", prepared.pullImage)
+	s.progress.emit(types.UpgradeProgressEventLog, 0, fmt.Sprintf(`time=%s level=INFO msg="Pulling image" image=%q`,
+		time.Now().UTC().Format(time.RFC3339Nano), prepared.pullImage))
 
 	localSettings := s.settingsService.GetSettingsConfig()
 	pullCtx, pullCancel := context.WithTimeout(ctx, timeouts.GetDuration(localSettings.DockerImagePullTimeout.AsInt(), timeouts.DefaultDockerImagePull))
@@ -434,19 +444,11 @@ func (s *Service) runPreparedUpgrade(ctx context.Context, prepared *preparedUpgr
 	if err != nil {
 		slog.WarnContext(ctx, "Failed to resolve registry credentials for upgrader image; pulling anonymously", "image", prepared.pullImage, "error", err)
 	}
-	pullReader, err := dockerClient.ImagePull(pullCtx, prepared.pullImage, mobyClient.ImagePullOptions{RegistryAuth: registryAuth})
-	if err != nil {
+	if pullErr := s.reportPull(pullCtx, dockerClient, prepared.pullImage, registryAuth); pullErr != nil {
 		if errors.Is(pullCtx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("upgrader image pull timed out for %s (increase DOCKER_IMAGE_PULL_TIMEOUT or setting)", prepared.pullImage)
 		}
-		return "", fmt.Errorf("pull upgrader image: %w", err)
-	}
-	if pullErr := s.reportPull(pullReader); pullErr != nil {
-		_ = pullReader.Close()
-		return "", fmt.Errorf("failed to complete upgrader image pull: %w", pullErr)
-	}
-	if closeErr := pullReader.Close(); closeErr != nil {
-		slog.WarnContext(ctx, "Failed to close upgrader image pull reader", "error", closeErr)
+		return "", fmt.Errorf("pull upgrader image: %w", pullErr)
 	}
 	slog.InfoContext(ctx, "Upgrader image pulled successfully", "image", prepared.pullImage)
 	if prepared.saveCompose != nil {
@@ -549,11 +551,11 @@ func (s *Service) runPreparedUpgrade(ctx context.Context, prepared *preparedUpgr
 	return resp.ID, nil
 }
 
-func (s *Service) reportPull(pullReader io.Reader) error {
+func (s *Service) reportPull(ctx context.Context, dockerClient *mobyClient.Client, image, registryAuth string) error {
 	lines, writer := io.Pipe()
 	defer func() { _ = lines.Close() }()
 	go func() {
-		_ = writer.CloseWithError(docker.RenderJSONMessageStream(pullReader, writer))
+		_ = writer.CloseWithError(errors.Join(imageref.Pull(ctx, dockerClient, image, mobyClient.ImagePullOptions{RegistryAuth: registryAuth}, writer)))
 	}()
 	layers := map[string]bool{}
 	scanner := bufio.NewScanner(lines)
@@ -634,7 +636,7 @@ func (s *Service) configuredTargetImage(ctx context.Context, current mobyContain
 	if normalizedCompose != refs.NormalizeImageUpdateRef(runtimeRef) {
 		return "", nil, fmt.Errorf("compose service %s/%s image %s does not match running image %s", projectName, serviceName, composeRef, runtimeRef)
 	}
-	changes := map[string]updatertypes.ServiceImageChange{serviceName: {ExpectedRef: runtimeRef, TargetRef: selected}}
+	changes := map[string]updater.ServiceImageChange{serviceName: {ExpectedRef: runtimeRef, TargetRef: selected}}
 	return selected, func(ctx context.Context) {
 		if _, saveErr := s.projectService.SaveProjectServiceImages(ctx, projectID, changes); saveErr != nil {
 			slog.WarnContext(ctx, "Compose image not updated for self-upgrade; update it manually", "project", projectName, "service", serviceName, "image", selected, "error", saveErr)
@@ -737,7 +739,7 @@ func (s *Service) StartUpgradeJob(ctx context.Context, user types.Actor, environ
 			return nil, common.Classify(common.ErrValidation, errors.New("no environments to upgrade"))
 		}
 	}
-	info := s.versionService.GetAppVersionInfo(ctx)
+	info := s.versionService.GetAppVersionInfo(ctx, false)
 	results, err := seedUpgradeResults(environmentIDs, UpgradeJobResult{
 		EnvironmentID:   environmentInternal.LocalEnvironmentID,
 		EnvironmentName: s.environments.ResolveEnvironmentName(ctx, environmentInternal.LocalEnvironmentID),
@@ -797,7 +799,7 @@ func (s *Service) ResumeUpgradeJobOnStartup(ctx context.Context) {
 		return
 	}
 
-	info := s.versionService.GetAppVersionInfo(ctx)
+	info := s.versionService.GetAppVersionInfo(ctx, false)
 	// A running job resumes with its workflow; one without a live workflow cannot resume, so fail it.
 	if job.Status == UpgradeJobStatusRunning {
 		standalone, standaloneErr := s.flow.Standalone(ctx)
@@ -938,7 +940,7 @@ func (s *Service) upgradeAgentTask(ctx context.Context, t flow.Task) (_ any, err
 	} else {
 		s.setUpdateStage(ctx, job, index, UpgradeStageChecking)
 		versionCtx, cancel := context.WithTimeout(ctx, upgradeJobAgentRequestTimeout)
-		checkErr := s.environments.ProxyJSONRequest(versionCtx, remote.ID, http.MethodGet, "/api/app/version", nil, &info)
+		checkErr := s.environments.ProxyJSONRequest(versionCtx, remote.ID, http.MethodGet, "/api/app/version?releaseNotes=false", nil, &info)
 		cancel()
 		if checkErr != nil {
 			settle(upgradeJobAgentFailureStatus(checkErr), checkErr.Error())
@@ -946,7 +948,7 @@ func (s *Service) upgradeAgentTask(ctx context.Context, t flow.Task) (_ any, err
 		}
 		// The manager's newest release outranks the agent's own check, so the recorded target tracks what was sent.
 		var triggerBody []byte
-		if newest := strings.TrimSpace(s.versionService.GetAppVersionInfo(ctx).NewestVersion); newest != "" {
+		if newest := strings.TrimSpace(s.versionService.GetAppVersionInfo(ctx, false).NewestVersion); newest != "" {
 			body, marshalErr := json.Marshal(TriggerUpgradeBody{TargetVersion: newest})
 			if marshalErr != nil {
 				slog.WarnContext(ctx, "upgrade job: failed to marshal trigger body", "environmentId", remote.ID, "error", marshalErr)
@@ -1020,7 +1022,7 @@ func (s *Service) upgradeAgentTask(ctx context.Context, t flow.Task) (_ any, err
 			stage(UpgradeStageVerifying)
 			versionCtx, versionCancel := context.WithTimeout(waitCtx, upgradeJobAgentRequestTimeout)
 			var current types.VersionInfo
-			streamErr = s.environments.ProxyJSONRequest(versionCtx, remote.ID, http.MethodGet, "/api/app/version", nil, &current)
+			streamErr = s.environments.ProxyJSONRequest(versionCtx, remote.ID, http.MethodGet, "/api/app/version?releaseNotes=false", nil, &current)
 			versionCancel()
 			switch {
 			case streamErr != nil:
@@ -1107,7 +1109,7 @@ func (s *Service) upgradeManagerTask(ctx context.Context, t flow.Task) (any, err
 		s.finalizeUpgradeJob(ctx, job, "", "")
 	}
 	if allowed && manager >= 0 {
-		if info := s.versionService.GetAppVersionInfo(ctx); info.AlreadyOnNewest() {
+		if info := s.versionService.GetAppVersionInfo(ctx, false); info.AlreadyOnNewest() {
 			slog.InfoContext(ctx, "Upgrade job: manager is already up to date; skipping self-upgrade", "jobId", job.ID, "version", info.CurrentVersion)
 			s.finalizeUpgradeJob(ctx, job, UpgradeResultStatusUpToDate, info.CurrentVersion)
 			return types.SchedulerOutcome{Status: types.RunStatusSucceeded, Message: "Upgrade job finished; " + string(job.Status)}, nil
@@ -1234,7 +1236,7 @@ func (s *Service) watchManagerUpgrader(
 	case upgraderExitCodeLost:
 		s.markUpgradeJobFailed(ctx, job, "manager upgrade could not be confirmed: the upgrader exited without a readable status and the manager did not restart")
 	default:
-		info := s.versionService.GetAppVersionInfo(ctx)
+		info := s.versionService.GetAppVersionInfo(ctx, false)
 		slog.InfoContext(ctx, "Upgrade job: manager was already up to date; no restart needed", "jobId", job.ID, "version", info.CurrentVersion)
 		s.finalizeUpgradeJob(ctx, job, UpgradeResultStatusUpToDate, info.CurrentVersion)
 	}
@@ -1406,7 +1408,7 @@ func (s *Service) StreamProgress(ctx context.Context, deliver func(types.Upgrade
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to replay upgrade log", "error", err)
 		}
-		info := kit.FromPtr(s.versionService.GetAppVersionInfo(ctx))
+		info := kit.FromPtr(s.versionService.GetAppVersionInfo(ctx, false))
 		for _, line := range lines {
 			if !deliver(types.UpgradeProgressEvent{
 				Type:      types.UpgradeProgressEventLog,

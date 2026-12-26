@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -26,16 +25,18 @@ import (
 	"uuid"
 
 	"github.com/italypaleale/francis/actor"
+	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/docker"
 	"kit.getarcane.app/sys/crypto"
+	"kit.getarcane.app/updater/labels"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -49,6 +50,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
+	"getarcane.dev/arcane/v3/pkg/podman"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/s3"
@@ -86,16 +88,12 @@ type (
 	}
 
 	RestoreOptions struct {
-		// SourcePath restores only this path inside the snapshot when non-empty.
-		SourcePath string
-		// DestinationPath overrides the restore target path inside the helper
-		// container; the target mount's path is used when empty.
+		SourcePath      string
 		DestinationPath string
-		// ExtraMounts are attached alongside the target, e.g. mounts nested inside it.
-		ExtraMounts   []mobyMount.Mount
-		Globs         []string
-		DeleteExtra   bool
-		TrustExisting bool
+		ExtraMounts     []mobyMount.Mount
+		Globs           []string
+		DeleteExtra     bool
+		TrustExisting   bool
 	}
 
 	SourceMountOptions struct {
@@ -112,6 +110,11 @@ type (
 
 	PasswordOptions struct {
 		ReadOnly bool
+	}
+
+	RepositoryAccess struct {
+		Password  string
+		Snapshots []DiscoveredSnapshot // Nil unless password verification returned a listing, which may be empty.
 	}
 
 	DestinationOptions struct {
@@ -155,13 +158,28 @@ type (
 	}
 
 	DiscoveredSnapshot struct {
-		ID      string    `json:"id"`
+		ID string `json:"id"`
+		snapshotDetails
+	}
+
+	snapshotDetails struct {
 		Time    time.Time `json:"time"`
 		Label   string    `json:"label"`
 		Tags    []string  `json:"tags"`
 		Summary struct {
 			TotalBytesProcessed int64 `json:"total_bytes_processed"`
 		} `json:"summary"`
+	}
+
+	// Embedded pointers distinguish absent keys from explicit nulls or empty IDs.
+	snapshotEntry struct {
+		Snapshot *struct {
+			ID string `json:"id"`
+		} `json:",embed"`
+		Group *struct {
+			Snapshots []*snapshotEntry `json:"snapshots"`
+		} `json:",embed"`
+		snapshotDetails
 	}
 
 	DiscoveredRecords[T any] struct {
@@ -506,25 +524,44 @@ func (e *Engine) ListSnapshotFiles(ctx context.Context, dockerClient *mobyClient
 		source += "/"
 	}
 	command = append(command, "--", source)
-	output, err := e.run(ctx, dockerClient, repository, password, command)
+	ctx, unlock, err := e.lockRepository(ctx, repository.ID, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list Rustic snapshot: %w", err)
+	}
+	defer unlock()
+	var (
+		group              errgroup.Group
+		output, longOutput string
+	)
+	group.Go(func() error {
+		var runErr error
+		if output, runErr = e.runContainer(ctx, dockerClient, repository, password, command); runErr != nil {
+			return fmt.Errorf("failed to list Rustic snapshot: %w", runErr)
+		}
+		return nil
+	})
+	if !recursive {
+		// Rustic's JSON listing omits node types; the stable long listing restores them.
+		longCommand := slices.Clone(command)
+		longCommand[1] = "--long"
+		group.Go(func() error {
+			var runErr error
+			if longOutput, runErr = e.runContainer(ctx, dockerClient, repository, password, longCommand); runErr != nil {
+				return fmt.Errorf("failed to list Rustic snapshot metadata: %w", runErr)
+			}
+			return nil
+		})
+	}
+	if waitErr := group.Wait(); waitErr != nil {
+		return nil, waitErr
 	}
 	var files []string
 	if unmarshalErr := json.Unmarshal([]byte(output), &files); unmarshalErr != nil {
 		return nil, fmt.Errorf("failed to decode Rustic file list: %w", unmarshalErr)
 	}
-	if !recursive && len(files) > 0 {
-		// Rustic's JSON listing omits node types; the stable long listing restores them.
-		longCommand := slices.Clone(command)
-		longCommand[1] = "--long"
-		longOutput, runErr := e.run(ctx, dockerClient, repository, password, longCommand)
-		if runErr != nil {
-			return nil, fmt.Errorf("failed to list Rustic snapshot metadata: %w", runErr)
-		}
-		files, runErr = markSnapshotDirectories(files, longOutput)
-		if runErr != nil {
-			return nil, runErr
+	if !recursive {
+		if files, err = markSnapshotDirectories(files, longOutput); err != nil {
+			return nil, err
 		}
 	}
 	return qualifySnapshotListing(files, cleanedPath), nil
@@ -637,6 +674,14 @@ func (s DiscoveredSnapshot) RunID() string {
 	return ""
 }
 
+func SnapshotIDSet(ids []string) map[string]struct{} {
+	known := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		known[id] = struct{}{}
+	}
+	return known
+}
+
 func RecordDiscovered[T any](ctx context.Context, records DiscoveredRecords[T]) (int, error) {
 	if len(records.Entries) == 0 {
 		return 0, nil
@@ -645,13 +690,15 @@ func RecordDiscovered[T any](ctx context.Context, records DiscoveredRecords[T]) 
 	for index, entry := range records.Entries {
 		ids[index] = records.ID(entry)
 	}
-	existing, err := records.Existing(ctx, ids)
-	if err != nil {
-		return 0, err
-	}
-	recorded := make(map[string]bool, len(existing))
-	for _, entry := range existing {
-		recorded[records.ID(entry)] = true
+	recorded := make(map[string]bool, len(ids))
+	for batch := range slices.Chunk(ids, DeletionBatchSize) {
+		existing, err := records.Existing(ctx, batch)
+		if err != nil {
+			return 0, err
+		}
+		for _, entry := range existing {
+			recorded[records.ID(entry)] = true
+		}
 	}
 	created := 0
 	for _, entry := range records.Entries {
@@ -733,60 +780,47 @@ func decodeSnapshots(output string) ([]DiscoveredSnapshot, error) {
 	if trimmedOutput == "" || trimmedOutput[0] != '[' {
 		return nil, errors.New("invalid Rustic snapshot listing: expected an array")
 	}
-	var entries []jsontext.Value
-	if err := json.Unmarshal([]byte(output), &entries); err != nil {
+	var entries []*snapshotEntry
+	if err := json.UnmarshalRead(strings.NewReader(output), &entries); err != nil {
 		return nil, fmt.Errorf("failed to decode Rustic snapshots: %w", err)
 	}
 
 	snapshots := make([]DiscoveredSnapshot, 0, len(entries))
-	grouped := false
 	for index, entry := range entries {
-		if entry.Kind() != '{' {
+		if entry == nil {
 			return nil, fmt.Errorf("invalid Rustic snapshot listing entry %d: expected an object", index)
 		}
-		var fields map[string]jsontext.Value
-		if err := json.Unmarshal(entry, &fields); err != nil {
-			return nil, fmt.Errorf("failed to decode Rustic snapshot listing entry %d: %w", index, err)
-		}
-		_, hasID := fields["id"]
-		groupEntries, hasSnapshots := fields["snapshots"]
-		if hasID == hasSnapshots {
+		grouped := entry.Group != nil
+		if (entry.Snapshot != nil) == grouped {
 			return nil, fmt.Errorf("invalid Rustic snapshot listing entry %d: expected an ID or snapshot group", index)
 		}
-		if index > 0 && grouped != hasSnapshots {
+		if grouped != (entries[0].Group != nil) {
 			return nil, errors.New("invalid Rustic snapshot listing: mixed flat and grouped entries")
 		}
-		grouped = hasSnapshots
-		members := []jsontext.Value{entry}
-		if hasSnapshots {
-			if groupEntries.Kind() != '[' {
+		members := []*snapshotEntry{entry}
+		if grouped {
+			members = entry.Group.Snapshots
+			if members == nil {
 				return nil, fmt.Errorf("invalid Rustic snapshot group %d: expected a snapshots array", index)
-			}
-			members = nil
-			if err := json.Unmarshal(groupEntries, &members); err != nil {
-				return nil, fmt.Errorf("failed to decode Rustic snapshot group %d: %w", index, err)
 			}
 		}
 		for memberIndex, member := range members {
-			location := kit.Ternary(hasSnapshots, fmt.Sprintf("group %d entry %d", index, memberIndex), fmt.Sprintf("listing entry %d", index))
-			var memberFields map[string]jsontext.Value
-			if member.Kind() != '{' {
-				return nil, fmt.Errorf("invalid Rustic snapshot %s: expected a snapshot object", location)
+			if member == nil {
+				return nil, fmt.Errorf("invalid Rustic snapshot group %d entry %d: expected a snapshot object", index, memberIndex)
 			}
-			if err := json.Unmarshal(member, &memberFields); err != nil {
-				return nil, fmt.Errorf("invalid Rustic snapshot %s: failed to decode Rustic snapshot fields: %w", location, err)
+			if member.Group != nil {
+				return nil, fmt.Errorf("invalid Rustic snapshot group %d entry %d: expected a flat snapshot object", index, memberIndex)
 			}
-			if _, nested := memberFields["snapshots"]; nested {
-				return nil, fmt.Errorf("invalid Rustic snapshot %s: expected a flat snapshot object", location)
+			if member.Snapshot == nil || !fullSnapshotID(member.Snapshot.ID) {
+				if grouped {
+					return nil, fmt.Errorf("invalid Rustic snapshot group %d entry %d: invalid full snapshot ID", index, memberIndex)
+				}
+				return nil, fmt.Errorf("invalid Rustic snapshot listing entry %d: invalid full snapshot ID", index)
 			}
-			var snapshot DiscoveredSnapshot
-			if err := json.Unmarshal(member, &snapshot); err != nil {
-				return nil, fmt.Errorf("invalid Rustic snapshot %s: failed to decode Rustic snapshot payload: %w", location, err)
-			}
-			if !fullSnapshotID(snapshot.ID) {
-				return nil, fmt.Errorf("invalid Rustic snapshot %s: invalid full snapshot ID", location)
-			}
-			snapshots = append(snapshots, snapshot)
+			snapshots = append(snapshots, DiscoveredSnapshot{ //exhaustruct:enforce
+				ID:              member.Snapshot.ID,
+				snapshotDetails: member.snapshotDetails,
+			})
 		}
 	}
 	return snapshots, nil
@@ -967,6 +1001,9 @@ func (e *Engine) run(ctx context.Context, dockerClient *mobyClient.Client, repos
 }
 
 func (e *Engine) runContainer(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, password string, command []string, extraMounts ...mobyMount.Mount) (string, error) {
+	if e.backupsDisabled {
+		return "", rustic.ErrDisabled
+	}
 	if _, err := dockerClient.ImageInspect(ctx, rustic.DefaultImage); err != nil {
 		if pullErr := e.imageService.PullImage(ctx, rustic.DefaultImage, io.Discard, types.SystemUser, nil); pullErr != nil {
 			return "", fmt.Errorf("failed to pull official Rustic image: %w", pullErr)
@@ -980,6 +1017,16 @@ func (e *Engine) runContainer(ctx context.Context, dockerClient *mobyClient.Clie
 	if err != nil {
 		return "", err
 	}
+	networkMode := mobyContainer.NetworkMode(kit.Ternary(kit.FromPtr(arcane).ID == "", "", "container:"+kit.FromPtr(arcane).ID))
+	var extraNetworks []string
+	// Podman rejects joining a pod member's namespace from outside the pod, so Rustic joins the pod's networks instead.
+	// Sharing with a non-pod container (a VPN sidecar) keeps the shared namespace and its routes.
+	if kit.FromPtr(kit.FromPtr(arcane).HostConfig).NetworkMode.IsContainer() && inPodmanPod(ctx, dockerClient.DaemonHost(), arcane.ID) {
+		networkMode = mobyContainer.NetworkMode(docker.SelectAutoNetworkMode(arcane))
+		extraNetworks = slices.DeleteFunc(slices.Sorted(maps.Keys(kit.FromPtr(arcane.NetworkSettings).Networks)), func(name string) bool {
+			return docker.IsDefaultNetwork(name) || name == string(networkMode)
+		})
+	}
 	return rustic.Run(
 		ctx,
 		dockerClient,
@@ -987,8 +1034,25 @@ func (e *Engine) runContainer(ctx context.Context, dockerClient *mobyClient.Clie
 		command,
 		repository.Environment,
 		slices.Concat(repository.Mounts, extraMounts, trust),
-		mobyContainer.NetworkMode(kit.Ternary(kit.FromPtr(arcane).ID == "", "", "container:"+kit.FromPtr(arcane).ID)),
+		networkMode,
+		extraNetworks...,
 	)
+}
+
+// inPodmanPod reports false on Docker, where the libpod API does not exist.
+func inPodmanPod(ctx context.Context, host, containerID string) bool {
+	client, err := podman.NewClient(host)
+	if err != nil {
+		return false
+	}
+	containers, err := client.ContainerList(ctx, nil, nil)
+	if err != nil {
+		slog.DebugContext(ctx, "backup engine: pod membership unavailable", "error", err)
+		return false
+	}
+	return slices.ContainsFunc(containers, func(item types.PodmanContainer) bool {
+		return item.ID == containerID && item.Pod != ""
+	})
 }
 
 func ValidateRecoveryKey(key string) error {
@@ -1265,12 +1329,12 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 			policy, ok = byID[updateID]
 			if !ok {
 				if !r.AllowCreateWithID {
-					return fmt.Errorf("%s backup policy not found", r.Domain)
+					return common.Classify(common.ErrValidation, fmt.Errorf("%s backup policy not found", r.Domain))
 				}
 				policy = Policy{BaseModel: database.BaseModel{ID: updateID}, SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx)}
 			}
 			if _, duplicate := kept[updateID]; duplicate {
-				return fmt.Errorf("duplicate %s backup policy", r.Domain)
+				return common.Classify(common.ErrValidation, fmt.Errorf("duplicate %s backup policy", r.Domain))
 			}
 		}
 		if buildErr := r.Build(ctx, &policy, update); buildErr != nil {
@@ -1349,7 +1413,7 @@ func (p *Policies) HasEnabled(ctx context.Context, kind, subjectID string) (bool
 
 func (p *Policies) IDs(ctx context.Context, kind string) ([]string, error) {
 	var ids []string
-	if err := p.db.WithContext(ctx).Model(&Policy{}).Where("subject_kind = ?", kind).Pluck("id", &ids).Error; err != nil {
+	if err := scopePolicies(p.db.WithContext(ctx).Model(&Policy{}).Where("subject_kind = ?", kind), ctx, kind).Pluck("id", &ids).Error; err != nil {
 		return nil, fmt.Errorf("failed to load %s backup policy IDs: %w", kind, err)
 	}
 	return ids, nil
@@ -1357,7 +1421,7 @@ func (p *Policies) IDs(ctx context.Context, kind string) ([]string, error) {
 
 func (p *Policies) Subjects(ctx context.Context, kind string) ([]string, error) {
 	var subjects []string
-	if err := p.db.WithContext(ctx).Model(&Policy{}).Where("subject_kind = ? AND subject_id <> ''", kind).Distinct().Pluck("subject_id", &subjects).Error; err != nil {
+	if err := scopePolicies(p.db.WithContext(ctx).Model(&Policy{}).Where("subject_kind = ? AND subject_id <> ''", kind), ctx, kind).Distinct().Pluck("subject_id", &subjects).Error; err != nil {
 		return nil, fmt.Errorf("failed to load %s backup policy subjects: %w", kind, err)
 	}
 	return subjects, nil
@@ -1720,7 +1784,13 @@ func (r *VolumeRepository) LocalInitialized(ctx context.Context, dockerClient *m
 	if err != nil || docker.MountForDestination(inspect.Mounts, "/backups", "/backups") == nil {
 		return true
 	}
-	_, err = acfs.Host{}.Stat(ctx, path.Join("/backups", path.Base(volumeRepositoryPath), "config"), acfstypes.StatOptions{FollowFinal: true})
+	_, err = acfs.Host{}.Stat(
+		ctx,
+		path.Join("/backups", path.Base(volumeRepositoryPath), "config"),
+		acfs.StatOptions{
+			FollowFinal: true,
+		},
+	)
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
@@ -1804,22 +1874,24 @@ func (r *VolumeRepository) Password(ctx context.Context, dockerClient *mobyClien
 	return key, nil
 }
 
-func (r *VolumeRepository) RepositoryPassword(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, opts PasswordOptions) (string, error) {
+func (r *VolumeRepository) Open(ctx context.Context, dockerClient *mobyClient.Client, repository Repository, opts PasswordOptions) (RepositoryAccess, error) {
 	if !opts.ReadOnly {
-		return r.Password(ctx, dockerClient, repository)
+		key, err := r.Password(ctx, dockerClient, repository)
+		return RepositoryAccess{Password: key}, err
 	}
 	key, err := r.Password(ctx, dockerClient)
 	if err != nil || key == r.legacyPassword {
-		return key, err
+		return RepositoryAccess{Password: key}, err
 	}
-	_, listErr := r.deps.Engine.ListSnapshots(ctx, dockerClient, repository, key)
+	snapshots, listErr := r.deps.Engine.ListSnapshots(ctx, dockerClient, repository, key)
 	if listErr == nil || errors.Is(listErr, ErrRepositoryMissing) {
-		return key, nil
+		return RepositoryAccess{Password: key, Snapshots: snapshots}, nil
 	}
-	if _, legacyErr := r.deps.Engine.ListSnapshots(ctx, dockerClient, repository, r.legacyPassword); legacyErr != nil {
-		return "", listErr
+	legacySnapshots, legacyErr := r.deps.Engine.ListSnapshots(ctx, dockerClient, repository, r.legacyPassword)
+	if legacyErr != nil {
+		return RepositoryAccess{}, listErr
 	}
-	return r.legacyPassword, nil
+	return RepositoryAccess{Password: r.legacyPassword, Snapshots: legacySnapshots}, nil
 }
 
 func (r *VolumeRepository) Rekey(ctx context.Context, previousKey, newKey string) error {
@@ -2051,7 +2123,7 @@ func (c *Containers) StopContainers(ctx context.Context, scope ContainerScope, u
 	eligible := make([]mobyContainer.Summary, 0, len(containers.Items))
 	arcaneOwned := make([]mobyContainer.Summary, 0, 2)
 	for _, candidate := range containers.Items {
-		if strings.EqualFold(candidate.Labels["com.getarcaneapp.arcane"], "true") || strings.EqualFold(candidate.Labels["com.getarcaneapp.arcane.agent"], "true") {
+		if labels.IsArcaneContainer(candidate.Labels) {
 			arcaneOwned = append(arcaneOwned, candidate)
 			continue
 		}

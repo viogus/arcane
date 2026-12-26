@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"getarcane.dev/cli/v3/internal/client"
 	"getarcane.dev/cli/v3/internal/output"
 	"getarcane.dev/cli/v3/internal/prompt"
@@ -23,6 +25,7 @@ type (
 	// D is the detail shape and S is the list summary.
 	ResourceRef[D any, S any] struct {
 		GetPath          func(envID, identifier string) string
+		CanFetchDirectly func(identifier string) bool
 		ListPath         func(envID string) string
 		SearchCandidates func(context.Context, *client.Client, string) ([]S, error)
 		SelectCandidate  func([]S, string, bool) (*S, error)
@@ -91,25 +94,36 @@ func (ref ResourceRef[D, S]) Resolve(ctx context.Context, c *client.Client, iden
 		}
 		allowPrompt = !app.IsJSON() && prompt.IsInteractive()
 	}
-	originalEnv := c.EnvID()
-	defer func() {
-		if allEnvironments && app.AllEnvironments() {
-			c.SetEnvironment(originalEnv)
-		}
-	}()
+	lookups := make([][]resourceCandidate[D], len(environments))
+	lookupErrs := make([]error, len(environments))
+	loading := output.StartLoading(ctx)
+	var group errgroup.Group
+	group.SetLimit(32)
+	for i, env := range environments {
+		group.Go(func() error {
+			scoped := c
+			if allEnvironments {
+				scoped = new(*c)
+				scoped.SetEnvironment(env.ID)
+			}
+			lookups[i], lookupErrs[i] = ref.candidates(ctx, scoped, identifier, allowPrompt, allEnvironments)
+			if !allEnvironments {
+				return lookupErrs[i]
+			}
+			return ctx.Err()
+		})
+	}
+	lookupErr := group.Wait()
+	loading.Stop()
+	if lookupErr != nil {
+		return nil, false, lookupErr
+	}
 	var candidates []resourceCandidate[D]
 	var failures []error
-	for _, env := range environments {
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return nil, false, cancelErr
-		}
-		c.SetEnvironment(env.ID)
-		matches, lookupErr := ref.candidates(ctx, c, identifier, allowPrompt, allEnvironments)
-		switch {
-		case lookupErr != nil && !allEnvironments:
-			return nil, false, lookupErr
-		case lookupErr != nil:
-			failures = append(failures, fmt.Errorf("%s (%s): %w", cmp.Or(env.Name, env.ID), env.ID, lookupErr))
+	for envIndex, env := range environments {
+		matches := lookups[envIndex]
+		if lookupErrs[envIndex] != nil {
+			failures = append(failures, fmt.Errorf("%s (%s): %w", cmp.Or(env.Name, env.ID), env.ID, lookupErrs[envIndex]))
 		}
 		for i := range matches {
 			matches[i].envID = env.ID
@@ -211,7 +225,7 @@ func (ref ResourceRef[D, S]) candidates(ctx context.Context, c *client.Client, i
 }
 
 func (ref ResourceRef[D, S]) fetchByIdentifier(ctx context.Context, c *client.Client, identifier string) (*D, bool, error) {
-	if ref.GetPath == nil {
+	if ref.GetPath == nil || (ref.CanFetchDirectly != nil && !ref.CanFetchDirectly(identifier)) {
 		return nil, false, nil
 	}
 	resp, err := c.Request(ctx, http.MethodGet, ref.GetPath(c.EnvID(), identifier), nil)

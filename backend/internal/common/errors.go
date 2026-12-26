@@ -3,8 +3,11 @@ package common
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/containerd/errdefs"
+
 	mobyClient "github.com/moby/moby/client"
 )
 
@@ -33,6 +36,7 @@ var (
 	ErrUnavailable                       = errors.New("kind: service unavailable")
 	ErrInsufficientStorage               = errors.New("kind: insufficient storage")
 	ErrFeatureDisabled                   = Classify(ErrForbidden, errors.New("feature disabled"))
+	ErrDotSegmentReference               = fmt.Errorf("reference must not contain '.' or '..' segments: %w", errdefs.ErrNotFound)
 	ErrInvalidToken                      = errors.New("invalid token")
 	ErrExpiredToken                      = errors.New("token expired")
 	ErrTokenVersionMismatch              = errors.New("token version mismatch")
@@ -41,6 +45,7 @@ var (
 	ErrAmbiguousUserEmail                = Classify(ErrConflict, errors.New("multiple accounts share this email"))
 	ErrTokenValidation                   = Classify(ErrUnauthorized, errors.New("Invalid token claims"))
 	ErrSessionRevoked                    = Classify(ErrUnauthorized, errors.New("Session has been revoked"))
+	ErrSwarmSelfUpgrade                  = Classify(ErrConflict, errors.New("cannot self-update a Docker Swarm service. Redeploy the stack or use docker service update --image on a manager node"))
 	ErrUpgradeInProgress                 = Classify(ErrConflict, errors.New("an upgrade is already in progress"))
 	ErrUpgradeJobInProgress              = Classify(ErrConflict, errors.New("an upgrade job is already in progress"))
 	ErrUpdaterNoContainersMatched        = Classify(ErrBadRequest, errors.New("no compose-managed containers matched the requested resources"))
@@ -51,6 +56,7 @@ var (
 	ErrApnsDeviceNotFound                = Classify(ErrNotFound, errors.New("Mobile push device not found"))
 	ErrApnsDeviceConflict                = Classify(ErrConflict, errors.New("Mobile push device is already registered"))
 	ErrApnsRelay                         = Classify(ErrUnavailable, errors.New("Push relay request failed"))
+	ErrApnsRepairRequired                = Classify(ErrConflict, errors.New("Legacy mobile push channel requires rotation: disable and re-enable mobile push, then pair devices again"))
 	ErrGlobalVariableConflict            = Classify(ErrConflict, errors.New("Global variable already exists"))
 	ErrGlobalVariableUnknownEnvironment  = Classify(ErrValidation, errors.New("One or more environments do not exist"))
 	ErrGlobalVariableScopeRequired       = Classify(ErrValidation, errors.New("At least one environment is required when a variable is not scoped to all environments"))
@@ -76,6 +82,8 @@ var (
 	ErrSwarmNotEnabled                         = Classify(ErrBadRequest, errors.New("Swarm mode is not enabled"))
 	ErrPodmanNotDetected                       = Classify(ErrBadRequest, errors.New("Podman was not detected on this environment"))
 	ErrPodmanAPIUnavailable                    = Classify(ErrUnavailable, errors.New("the Podman libpod API is unreachable"))
+	ErrDockerDiskUsageDisabled                 = Classify(ErrFeatureDisabled, errors.New("Docker disk usage is disabled (ARCANE_DOCKER_DISK_USAGE_ENABLED)"))
+	ErrContainerStatsDisabled                  = Classify(ErrFeatureDisabled, errors.New("container statistics are disabled (ARCANE_CONTAINER_STATS_ENABLED)"))
 	ErrLocalDockerDisabled                     = Classify(ErrUnavailable, errors.New("local Docker is disabled on this manager (ARCANE_LOCAL_DOCKER_ENABLED=false)"))
 	ErrSwarmManagerRequired                    = Classify(ErrForbidden, errors.New("Swarm manager access required"))
 	ErrRoleNotFound                            = Classify(ErrNotFound, errors.New("Role not found"))
@@ -104,6 +112,7 @@ var (
 	ErrProjectWorkspaceForbidden               = Classify(ErrForbidden, errors.New("Forbidden project workspace path"))
 	ErrProjectWorkspaceBadRequest              = Classify(ErrBadRequest, errors.New("Invalid project workspace request"))
 	ErrProjectWorkspaceNotFound                = Classify(ErrNotFound, errors.New("Project workspace file not found"))
+	ErrVolumeWorkspaceHelperUnavailable        = Classify(ErrUnavailable, errors.New("Volume workspace could not verify ACFS. Check the logs and the selected Arcane tools image version."))
 	ErrVolumeWorkspaceConflict                 = Classify(ErrConflict, errors.New("Volume workspace changed; refresh it and try again"))
 	ErrVolumeWorkspaceForbidden                = Classify(ErrForbidden, errors.New("Forbidden volume workspace path"))
 	ErrVolumeWorkspaceBadRequest               = Classify(ErrBadRequest, errors.New("Invalid volume workspace request"))
@@ -129,6 +138,7 @@ var (
 	ErrImageScanInProgress                     = Classify(ErrConflict, errors.New("an image update check is already in progress"))
 	ErrVulnerabilityScanNotFound               = Classify(ErrNotFound, errors.New("Vulnerability scan not found"))
 	ErrInvalidNotificationPayloadTemplate      = Classify(ErrValidation, errors.New("invalid generic webhook payload template"))
+	ErrInvalidNotificationEmailTemplate        = Classify(ErrValidation, errors.New("invalid email template"))
 	ErrRedeployAfterSyncFailed                 = errors.New("redeploy failed")
 	ErrSelfRedeployBlocked                     = errors.New("arcane cannot redeploy itself; use the system upgrade flow (Settings -> Updates) instead")
 	ErrGitOpsSyncProjectBindingBroken          = errors.New("GitOps sync project binding broken")
@@ -159,6 +169,8 @@ func ClassifyDockerError(err error) error {
 		return Classify(ErrConflict, err)
 	case errdefs.IsInvalidArgument(err):
 		return Classify(ErrBadRequest, err)
+	case errdefs.IsPermissionDenied(err):
+		return Classify(ErrForbidden, err)
 	case errdefs.IsUnavailable(err), mobyClient.IsErrConnectionFailed(err):
 		return Classify(ErrUnavailable, err)
 	case errors.Is(err, context.DeadlineExceeded):
@@ -173,3 +185,13 @@ func (e *classified) Error() string { return e.err.Error() }
 func (e *classified) Unwrap() error { return e.err }
 
 func (e *classified) Is(target error) bool { return errors.Is(e.kind, target) }
+
+func HasDotSegment(value string) bool {
+	for segment := range strings.SplitSeq(value, "/") {
+		switch strings.TrimSpace(segment) {
+		case ".", "..":
+			return true
+		}
+	}
+	return false
+}

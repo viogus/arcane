@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"uuid"
@@ -17,11 +20,13 @@ import (
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/compose/v5/pkg/api"
-	mobyContainer "github.com/moby/moby/api/types/container"
-	mobyMount "github.com/moby/moby/api/types/mount"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"go.yaml.in/yaml/v4"
+
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
+	mobyNetwork "github.com/moby/moby/api/types/network"
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
@@ -46,9 +51,10 @@ type (
 		DockerClient   *mobyClient.Client
 		UsageCache     *docker.VolumeUsageCache
 		ComposeProject *composeTypes.Project
+		PullImage      volumes.PullImage
 		OldComposeName string
 		NewComposeName string
-		ToolsImage     string
+		ToolsImage     volumes.ToolsImage
 	}
 )
 
@@ -83,6 +89,7 @@ func PlanVolumeMigration(ctx context.Context, cfg VolumeMigrationPlanConfig) (ty
 		OldProject:   cfg.OldComposeName,
 		NewProject:   cfg.NewComposeName,
 		ToolsImage:   cfg.ToolsImage,
+		PullImage:    cfg.PullImage,
 	}), nil
 }
 
@@ -189,6 +196,7 @@ func ResolveProjectVolumes(ctx context.Context, opts ResolveProjectVolumesOption
 	classified := ClassifyProjectVolumes(opts.Project)
 	resolved := make([]types.ProjectVolume, 0, len(classified))
 	inspected := map[string]types.Volume{}
+	existsByName := map[string]bool{}
 	for _, volume := range classified {
 		if opts.BackupStore != "" && volume.Name == opts.BackupStore {
 			resolved = append(resolved, types.ProjectVolume{ //exhaustruct:enforce
@@ -210,16 +218,21 @@ func ResolveProjectVolumes(ctx context.Context, opts ResolveProjectVolumesOption
 			resolved = append(resolved, volume)
 			continue
 		}
-		existing, exists, err := opts.Inspect(ctx, volume.Name)
-		if err != nil {
-			return nil, nil, fmt.Errorf("inspect volume %s: %w", volume.Name, err)
+		existing, cached := inspected[volume.Name]
+		if !cached {
+			var err error
+			existing, existsByName[volume.Name], err = opts.Inspect(ctx, volume.Name)
+			if err != nil {
+				return nil, nil, fmt.Errorf("inspect volume %s: %w", volume.Name, err)
+			}
+			inspected[volume.Name] = existing
 		}
+		exists := existsByName[volume.Name]
 		included := exists && cmp.Or(existing.Driver, "local") == "local" && len(existing.Options) == 0
 		kind := volume.Kind
 		if exists && !included && kind == types.ProjectVolumeNamed {
 			kind = types.ProjectVolumeDriverOpts
 		}
-		inspected[volume.Name] = existing
 		resolved = append(resolved, types.ProjectVolume{ //exhaustruct:enforce
 			Labels:       volume.Labels,
 			DockerLabels: nil,
@@ -237,11 +250,25 @@ func ResolveProjectVolumes(ctx context.Context, opts ResolveProjectVolumesOption
 	return resolved, inspected, nil
 }
 
-func ProjectContainerUse(composeName string, containers []mobyContainer.Summary) ([]mobyContainer.Summary, map[string]bool) {
+func ProjectContainerUse(ctx context.Context, dockerClient *mobyClient.Client, composeName string, containers []mobyContainer.Summary) ([]mobyContainer.Summary, map[string]bool, error) {
+	daemon, err := url.Parse(dockerClient.DaemonHost())
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse Docker host: %w", err)
+	}
+	daemonIPs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", daemon.Hostname())
+	if dnsErr, _ := errors.AsType[*net.DNSError](err); err != nil && !kit.FromPtr(dnsErr).IsNotFound {
+		return nil, nil, fmt.Errorf("resolve Docker host: %w", err)
+	}
+	servesDaemon := func(endpoint *mobyNetwork.EndpointSettings) bool {
+		return slices.ContainsFunc(daemonIPs, func(ip netip.Addr) bool {
+			return slices.Contains([]netip.Addr{endpoint.IPAddress, endpoint.GlobalIPv6Address}, ip.Unmap())
+		})
+	}
 	var active []mobyContainer.Summary
 	inUse := map[string]bool{}
 	for _, c := range containers {
-		if composeName != "" && docker.ComposeProjectLabel(c.Labels) == composeName && !labels.IsArcaneContainer(c.Labels) {
+		if composeName != "" && docker.ComposeProjectLabel(c.Labels) == composeName && !labels.IsArcaneContainer(c.Labels) &&
+			!slices.ContainsFunc(slices.Collect(maps.Values(kit.FromPtr(c.NetworkSettings).Networks)), servesDaemon) {
 			if c.State == mobyContainer.StateRunning || c.State == mobyContainer.StateRestarting {
 				active = append(active, c)
 			}
@@ -256,7 +283,7 @@ func ProjectContainerUse(composeName string, containers []mobyContainer.Summary)
 			}
 		}
 	}
-	return active, inUse
+	return active, inUse, nil
 }
 
 func NewComposeVolumeTarget(composeName string, volume types.ProjectVolume, recordedLabels map[string]string) types.ComposeVolumeTarget {
@@ -282,6 +309,9 @@ func ComposeVolumeTargetCreateOptions(name string, target types.ComposeVolumeTar
 }
 
 func CreateNewVolume(ctx context.Context, dockerClient *mobyClient.Client, options mobyClient.VolumeCreateOptions) error {
+	if common.HasDotSegment(options.Name) {
+		return common.Classify(common.ErrBadRequest, common.ErrDotSegmentReference)
+	}
 	_, err := dockerClient.VolumeInspect(ctx, options.Name, mobyClient.VolumeInspectOptions{})
 	if err == nil {
 		return common.Classify(common.ErrConflict, fmt.Errorf("volume %s already exists", options.Name))

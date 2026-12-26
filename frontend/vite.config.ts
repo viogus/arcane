@@ -4,8 +4,10 @@ import { sveltekit } from '@sveltejs/kit/vite';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import Icons from 'unplugin-icons/vite';
-import { defineConfig, searchForWorkspaceRoot, lazyPlugins } from 'vite-plus';
+import { defineConfig, searchForWorkspaceRoot, lazyPlugins, type Plugin } from 'vite-plus';
 import { z } from 'zod';
+
+import { shadcnRules, uiRules } from './shadcn-lint';
 
 const backend = process.env['DEV_BACKEND_URL'] || 'http://localhost:3552';
 const { protocol, hostname } = new URL(backend);
@@ -15,7 +17,32 @@ const insecureTLS = z
 	.catch(localHTTPS)
 	.parse(process.env['DEV_BACKEND_INSECURE_TLS']?.trim());
 
-export default defineConfig(({ command }) => ({
+const activeLocaleMessages: Plugin = {
+	name: 'active-locale-messages',
+	transform(code, id) {
+		const [, file] = id.split('/src/lib/paraglide/messages/');
+		if (file === '_index.js') {
+			const messages = code.split('\n').flatMap((line) => {
+				if (line.startsWith('export {')) return line;
+				if (!line.startsWith('const ') && !line.startsWith('export const ')) return [];
+				const [declaration = ''] = line.split(' = ');
+				return `${declaration} = (inputs) => catalog.${declaration.split(' ').at(-1)}(inputs);`;
+			});
+			return { code: ["import { catalog } from '#lib/utils/message-catalog.js';", ...messages].join('\n'), map: null };
+		}
+		if (file) {
+			return { code: code.replaceAll(' from "./en.js"', ` from "./en.js?${file}"`), map: null };
+		}
+	}
+};
+
+export default defineConfig({
+	lint: {
+		overrides: [
+			{ files: ['src/**/*.ts'], jsPlugins: ['@shadcn/lint'], rules: shadcnRules },
+			{ files: ['src/lib/components/ui/**/*.ts'], rules: uiRules }
+		]
+	},
 	plugins: lazyPlugins(() => [
 		tailwindcss(),
 		sveltekit({
@@ -29,15 +56,25 @@ export default defineConfig(({ command }) => ({
 		paraglideVitePlugin({
 			project: './project.inlang',
 			outdir: './src/lib/paraglide',
-			outputStructure: command === 'serve' ? 'locale-modules' : 'virtual-modules',
+			outputStructure: 'locale-modules',
 			cookieName: 'locale',
 			strategy: ['cookie', 'preferredLanguage', 'baseLocale']
 		}),
+		activeLocaleMessages,
 		Icons({
 			compiler: 'svelte',
-			autoInstall: true
+			autoInstall: true,
+			// Icons are decorative by default; an icon that carries its own label sets aria-hidden={false}.
+			iconCustomizer: (_collection, _icon, props) => {
+				props['aria-hidden'] = 'true';
+			}
 		})
 	]),
+	resolve: {
+		alias: {
+			entities: `${import.meta.dirname}/src/lib/utils/xml-entities.ts`
+		}
+	},
 	build: {
 		target: 'es2022',
 		rolldownOptions: {
@@ -77,10 +114,8 @@ export default defineConfig(({ command }) => ({
 						},
 						{
 							name: 'messages',
-							test: 'virtual:paraglide/',
-							priority: 1,
-							entriesAware: true,
-							entriesAwareMergeThreshold: 50000
+							test: /[\\/]src[\\/]lib[\\/](?:paraglide[\\/](?:runtime|messages|messages[\\/]_index)|utils[\\/]message-catalog)\.[jt]s$/,
+							priority: 2
 						},
 						{
 							name: 'icons',
@@ -88,6 +123,11 @@ export default defineConfig(({ command }) => ({
 							priority: 1,
 							entriesAware: true,
 							entriesAwareMergeThreshold: 50000
+						},
+						{
+							name: 'yaml',
+							test: /[\\/]node_modules[\\/]yaml[\\/]/,
+							priority: 1
 						},
 						{
 							name: 'root',
@@ -129,4 +169,4 @@ export default defineConfig(({ command }) => ({
 			}
 		}
 	}
-}));
+});

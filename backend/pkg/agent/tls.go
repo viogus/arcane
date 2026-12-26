@@ -29,7 +29,6 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	"kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/fs"
 	"kit.getarcane.app/fs/atomic"
@@ -89,7 +88,8 @@ func (m *MTLS) Server(ctx context.Context) (*tls.Config, error) {
 	}
 	var legacy *x509.Certificate
 	// A configured path to the Arcane-managed CA is migrated here too, before the pool is built.
-	if m.UsesGeneratedCA(ctx) {
+	generated := m.UsesGeneratedCA(ctx)
+	if generated {
 		assetsDir, err := m.assetsDir(ctx, managerMTLSDirName)
 		if err != nil {
 			return nil, err
@@ -121,11 +121,26 @@ func (m *MTLS) Server(ctx context.Context) (*tls.Config, error) {
 		caPool.AddCert(legacy)
 	}
 	// Agents enroll before owning a certificate, so even "required" mode verifies only given certificates.
-	return &tls.Config{
+	server := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.VerifyClientCertIfGiven,
 		ClientCAs:  caPool,
-	}, nil
+	}
+	if generated && legacy == nil {
+		// Browsers can abort WebSocket handshakes on a client certificate prompt.
+		// Only ML-DSA-87 clients can present a certificate from this CA.
+		server.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if slices.Contains(hello.SignatureSchemes, tls.MLDSA87) {
+				return nil, nil
+			}
+			web := server.Clone()
+			web.ClientAuth = tls.NoClientCert
+			web.ClientCAs = nil
+			web.GetConfigForClient = nil
+			return web, nil
+		}
+	}
+	return server, nil
 }
 
 // refreshLegacyCA keeps a replaced pre-ML-DSA CA trusted until a startup finds no remaining legacy client certs.
@@ -190,7 +205,7 @@ func (m *MTLS) CAPath(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve agent mTLS CA path: %w", err)
 	}
-	if _, statErr := (acfs.Host{}).Stat(ctx, caAbs, types.StatOptions{FollowFinal: true}); statErr != nil {
+	if _, statErr := (acfs.Host{}).Stat(ctx, caAbs, acfs.StatOptions{FollowFinal: true}); statErr != nil {
 		return "", fmt.Errorf("stat agent mTLS CA: %w", statErr)
 	}
 	return caPath, nil
@@ -400,7 +415,7 @@ func (m *MTLS) ResetClient(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, statErr := (acfs.Host{}).Stat(ctx, assetsDir, types.StatOptions{FollowFinal: true}); errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := (acfs.Host{}).Stat(ctx, assetsDir, acfs.StatOptions{FollowFinal: true}); errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
 	for _, name := range []string{generatedMTLSClientCertName, generatedMTLSClientKeyName, generatedMTLSPendingKeyName} {
@@ -670,7 +685,7 @@ func (m *MTLS) UsesGeneratedCA(ctx context.Context) bool {
 
 func (m *MTLS) assetsDir(ctx context.Context, name string) (string, error) {
 	baseDir := filepath.Join("data", name)
-	if _, statErr := (acfs.Host{}).Stat(ctx, "/app/data", types.StatOptions{FollowFinal: true}); m.AssetsDir == "" && statErr == nil {
+	if _, statErr := (acfs.Host{}).Stat(ctx, "/app/data", acfs.StatOptions{FollowFinal: true}); m.AssetsDir == "" && statErr == nil {
 		baseDir = "/app/data/" + name
 	}
 	resolved, err := filepath.Abs(cmp.Or(m.AssetsDir, baseDir))
@@ -899,6 +914,6 @@ func removeStaleLock(ctx context.Context, lockPath string) bool {
 }
 
 func fileExists(ctx context.Context, localPath string) bool {
-	entry, err := acfs.Host{}.Stat(ctx, localPath, types.StatOptions{FollowFinal: true})
+	entry, err := acfs.Host{}.Stat(ctx, localPath, acfs.StatOptions{FollowFinal: true})
 	return err == nil && !entry.IsDirectory
 }

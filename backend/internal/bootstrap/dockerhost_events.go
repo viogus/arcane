@@ -9,11 +9,13 @@ import (
 	"sync"
 	"time"
 
-	mobyClient "github.com/moby/moby/client"
 	"go.uber.org/fx"
+
+	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/concurrency"
 
+	"getarcane.dev/arcane/v3/internal/config"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
@@ -42,6 +44,7 @@ type (
 		fx.In
 
 		AppCtx       context.Context
+		Config       *config.Config
 		Docker       *dockerInternal.DockerClientService
 		Environments *environmentInternal.EnvironmentService
 		Events       *eventInternal.EventService
@@ -53,6 +56,9 @@ type (
 const dockerHostEventReconcileInterval = 30 * time.Second
 
 func startDockerHostEventWatcher(lc fx.Lifecycle, p dockerHostEventWatcherParams) {
+	if p.Config.AgentEnabled {
+		return
+	}
 	ctx, cancel := context.WithCancel(p.AppCtx)
 	watcher := &dockerHostEventWatcher{
 		docker:       p.Docker,

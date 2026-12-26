@@ -10,9 +10,10 @@ import (
 	"time"
 	"uuid"
 
+	"go.uber.org/fx"
+
 	mobyEvents "github.com/moby/moby/api/types/events"
 	mobyClient "github.com/moby/moby/client"
-	"go.uber.org/fx"
 
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker/streams/bus"
@@ -43,6 +44,7 @@ import (
 	systemInternal "getarcane.dev/arcane/v3/internal/system"
 	templateInternal "getarcane.dev/arcane/v3/internal/template"
 	updaterInternal "getarcane.dev/arcane/v3/internal/updater"
+	variableInternal "getarcane.dev/arcane/v3/internal/variable"
 	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
 	webhookInternal "getarcane.dev/arcane/v3/internal/webhook"
 	"getarcane.dev/arcane/v3/pkg/agent"
@@ -213,7 +215,7 @@ func projectGrantsVolume(ctx context.Context, p backupEngineParams, permissions 
 	if err != nil {
 		return false
 	}
-	return middleware.RequireComposeResourcePermission(context.WithValue(ctx, middleware.ContextKeyUserPermissions, permissions), p.DB, middleware.ComposeResourceAccessInput{
+	return middleware.RequireComposeResourcePermission(context.WithValue(ctx, middleware.ContextKeyUserPermissions, permissions), p.DB, p.Docker.ListContainers, middleware.ComposeResourceAccessInput{
 		Labels:       inspected.Volume.Labels,
 		EnvID:        requester.EnvironmentID,
 		Permission:   requester.Permission,
@@ -414,6 +416,13 @@ func provideAutoPatchJob(p autoPatchJobParams) (*flow.Job, error) {
 		return nil, err
 	}
 	return scheduler.NewAutoPatchJob(p.Engine, p.Images, p.Settings, p.Docker), nil
+}
+
+func provideProviderRefreshJob(engine *flow.Engine, variables *variableInternal.VariableService, settings *settingsInternal.SettingsService) (*flow.Job, error) {
+	if err := variables.RegisterWorkflows(engine); err != nil {
+		return nil, err
+	}
+	return scheduler.NewProviderRefreshJob(engine, variables, settings), nil
 }
 
 func provideUpdaterService(p updaterInternal.UpdaterServiceParams, engine *flow.Engine) (*updaterInternal.UpdaterService, error) {

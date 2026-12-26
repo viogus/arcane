@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { slide } from 'svelte/transition';
 
@@ -11,11 +11,10 @@
 	import type { ActorDiagnostics, ActorTypeInfo } from '#lib/types/system.js';
 	import { cn } from '#lib/utils.js';
 	import { formatTime } from '#lib/utils/formatting.js';
-	import { createActorDiagnosticsWebSocket, ReconnectingWebSocket } from '#lib/utils/ws.js';
+	import { createActorDiagnosticsWebSocket } from '#lib/utils/ws.js';
 
 	let environments = $state.raw<ActorDiagnostics[]>([]);
 	const expanded = new SvelteSet<string>();
-	let ws: ReconnectingWebSocket<ActorDiagnostics[]> | null = null;
 
 	function toggle(key: string) {
 		if (expanded.has(key)) expanded.delete(key);
@@ -27,11 +26,10 @@
 	}
 
 	onMount(() => {
-		ws = createActorDiagnosticsWebSocket({ onMessage: (data) => (environments = data) });
+		const ws = createActorDiagnosticsWebSocket({ onMessage: (data) => (environments = data) });
 		ws.connect();
+		return () => ws.close();
 	});
-
-	onDestroy(() => ws?.close());
 </script>
 
 <div class="divide-y divide-border/60">
@@ -84,9 +82,9 @@
 							</Table.Header>
 							<Table.Body>
 								{#each env.actorTypes as t (t.actorType)}
-									{@const key = `${env.environmentId}:${t.actorType}`}
-									{@const expandable = hasDetails(t)}
-									{@const open = expandable && expanded.has(key)}
+									{const key = $derived(`${env.environmentId}:${t.actorType}`)}
+									{const expandable = $derived(hasDetails(t))}
+									{const open = $derived(expandable && expanded.has(key))}
 									<Table.Row
 										variant={expandable ? 'default' : 'static'}
 										data-expanded={open ? true : undefined}
@@ -96,7 +94,10 @@
 										<Table.Cell variant="expander">
 											{#if expandable}
 												<ArrowRightIcon
-													class={cn('size-4 text-muted-foreground transition-transform duration-200', open && 'rotate-90')}
+													class={cn(
+														'size-4 text-muted-foreground transition-transform duration-200',
+														open && 'rotate-90'
+													)}
 													aria-hidden="true"
 												/>
 											{/if}
@@ -104,12 +105,17 @@
 										<Table.Cell><span class="font-mono text-xs">{t.actorType}</span></Table.Cell>
 										<Table.Cell>
 											<span class="tabular-nums">
-												{t.activeActors}{#if t.concurrencyLimit > 0}<span class="text-muted-foreground">
-														/ {m.common_limit()} {t.concurrencyLimit}</span
-													>{/if}
+												{t.activeActors}{#if t.concurrencyLimit > 0}
+													<span class="text-muted-foreground">
+														/ {m.common_limit()}
+														{t.concurrencyLimit}
+													</span>
+												{/if}
 											</span>
 										</Table.Cell>
-										{#each [t.storedStates, t.pendingAlarms, t.pendingJobs, t.leasedAlarms, t.completedJobs] as value, i (i)}
+										{#each
+											[t.storedStates, t.pendingAlarms, t.pendingJobs, t.leasedAlarms, t.completedJobs] as value, i (i)
+										}
 											<Table.Cell><span class="tabular-nums">{value}</span></Table.Cell>
 										{/each}
 										<Table.Cell>
@@ -158,9 +164,9 @@
 			{#each t.instances as instance (instance.actorId)}
 				<li class="flex items-baseline gap-3 py-1 pl-3 text-xs">
 					<span class="font-medium">{instance.name || instance.actorId.slice(0, 12)}</span>
-					<span class="min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground" title={instance.actorId}
-						>{instance.actorId}</span
-					>
+					<span class="min-w-0 flex-1 truncate font-mono text-2xs text-muted-foreground" title={instance.actorId}>
+						{instance.actorId}
+					</span>
 					<span class="shrink-0 text-2xs text-muted-foreground tabular-nums">
 						{m.common_started()}
 						<span class="text-foreground">{formatTime(instance.activatedAt)}</span>
@@ -173,9 +179,7 @@
 
 {#snippet failureList(t: ActorTypeInfo)}
 	<section class="space-y-1.5">
-		<h4 class="text-2xs font-semibold tracking-wide text-destructive uppercase">
-			{m.common_failed()} · {t.deadJobs}
-		</h4>
+		<h4 class="text-2xs font-semibold tracking-wide text-destructive uppercase">{m.common_failed()} · {t.deadJobs}</h4>
 		<ul class="ml-1 border-l border-destructive/40">
 			{#each t.recentFailures as failure (failure.jobId)}
 				<li class="space-y-1 py-1.5 pl-3 text-xs">

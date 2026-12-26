@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
@@ -67,11 +68,13 @@ type (
 		settingsService          *settingsInternal.SettingsService
 		streamHub                *agg.Hub[types.VersionStreamEvent]
 		currentImage             *cache.Cache[struct{}, currentImageInfo]
+		signInProvider           *atomic.Pointer[string]
 		version                  string
 		revision                 string
 	}
 
 	VersionServiceParams struct {
+		SignInProvider           *atomic.Pointer[string]
 		HTTPClient               *http.Client
 		ContainerRegistryService *registryInternal.ContainerRegistryService
 		DockerService            *dockerInternal.DockerClientService
@@ -94,7 +97,8 @@ const (
 func NewVersionService(p VersionServiceParams) *VersionService {
 	var service *VersionService
 	service = &VersionService{
-		httpClient: cmp.Or(p.HTTPClient, http.DefaultClient),
+		signInProvider: cmp.Or(p.SignInProvider, new(atomic.Pointer[string])),
+		httpClient:     cmp.Or(p.HTTPClient, http.DefaultClient),
 		cache: &cache.Cache[struct{}, latestRelease]{
 			Load: func(struct{}) (latestRelease, bool, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), defaultRequestTimeout) //nolint:forbidigo // Cache revalidation runs independently of request cancellation.
@@ -329,7 +333,7 @@ func (s *VersionService) updateCheckImageRef(currentImageRef string) string {
 	return kit.Ternary(host == reference.Domain(named) && repoPath == reference.Path(named), currentImageRef, host+"/"+repoPath)
 }
 
-func (s *VersionService) GetAppVersionInfo(ctx context.Context) *types.VersionInfo {
+func (s *VersionService) GetAppVersionInfo(ctx context.Context, releaseNotes bool) *types.VersionInfo {
 	isSemver := semver.IsValid(strings.TrimSpace(s.version))
 	ver := s.normalizeVersion(s.version)
 	// Semver versions (including prereleases like 2.4.0-next.1) display as v<version>.
@@ -396,6 +400,7 @@ func (s *VersionService) GetAppVersionInfo(ctx context.Context) *types.VersionIn
 		}
 	}()
 
+	legacy := kit.Unique(kit.TrimNonEmpty(strings.Split(strings.ToLower(buildables.EnabledFeatures), ",")))
 	return &types.VersionInfo{
 		CurrentVersion:   ver,
 		CurrentTag:       current.Tag,
@@ -407,7 +412,9 @@ func (s *VersionService) GetAppVersionInfo(ctx context.Context) *types.VersionIn
 		GoVersion:        runtime.Version(),
 		NodeVersion:      config.NodeVersion,
 		SvelteKitVersion: config.SvelteKitVersion,
-		EnabledFeatures:  append(kit.Unique(kit.TrimNonEmpty(strings.Split(strings.ToLower(buildables.EnabledFeatures), ","))), apnsInternal.FeatureName),
+		EnabledFeatures:  kit.Unique(append(legacy, apnsInternal.FeatureName)),
+		SignInProvider:   kit.FromPtr(s.signInProvider.Load()),
+		Buildables:       legacy,
 		BuildTime:        config.BuildTime,
 		IsSemverVersion:  isSemver,
 		IsStableVersion:  semver.IsStable(strings.TrimSpace(s.version)),
@@ -415,7 +422,7 @@ func (s *VersionService) GetAppVersionInfo(ctx context.Context) *types.VersionIn
 		NewestDigest:     update.NewestDigest,
 		UpdateAvailable:  update.UpdateAvailable,
 		ReleaseURL:       update.ReleaseURL,
-		ReleaseNotes:     update.ReleaseNotes,
+		ReleaseNotes:     kit.Ternary(releaseNotes, update.ReleaseNotes, ""),
 		ReleasedAt:       update.ReleasedAt,
 	}
 }
@@ -546,7 +553,7 @@ func (s *VersionService) RunStreamProducer(ctx context.Context, events chan<- ty
 		func(runCtx context.Context, publish func(types.VersionStreamEvent)) {
 			var last *types.VersionInfo
 			poll := func() {
-				info := s.GetAppVersionInfo(runCtx)
+				info := s.GetAppVersionInfo(runCtx, false)
 				if runCtx.Err() != nil {
 					return
 				}
@@ -558,7 +565,6 @@ func (s *VersionService) RunStreamProducer(ctx context.Context, events chan<- ty
 						last.CurrentDigest == info.CurrentDigest &&
 						last.DigestPinned == info.DigestPinned &&
 						last.ReleaseURL == info.ReleaseURL &&
-						last.ReleaseNotes == info.ReleaseNotes &&
 						last.ReleasedAt == info.ReleasedAt {
 						return
 					}

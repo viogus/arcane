@@ -1,3 +1,7 @@
+<script module lang="ts">
+	export const defaultPruneDuration = '24h';
+</script>
+
 <script lang="ts">
 	import { useId } from 'bits-ui';
 
@@ -49,12 +53,18 @@
 	const selectedOption = $derived(modeOptions.find((option) => option.value === value));
 	const parsedDuration = $derived(parsePruneDuration(untilValue));
 
+	let previousUntil: string | undefined;
+
 	function handleModeChange(nextMode: string) {
-		if (disabled) return;
-		value = nextMode;
-		if (nextMode === olderThanMode && !untilValue) {
-			untilValue = serializePruneDuration(defaultDurationAmount, defaultDurationUnit);
+		if (disabled || nextMode === value) return;
+		if (nextMode === olderThanMode) {
+			previousUntil = untilValue;
+			untilValue ||= defaultPruneDuration;
+		} else if (value === olderThanMode && previousUntil !== undefined) {
+			untilValue = previousUntil;
+			previousUntil = undefined;
 		}
+		value = nextMode;
 	}
 
 	function handleDurationAmountInput(event: Event) {

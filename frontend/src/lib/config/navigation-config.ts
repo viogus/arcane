@@ -45,6 +45,7 @@ import { m } from '#lib/paraglide/messages.js';
 import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 import { featureStore } from '#lib/stores/features.store.svelte.js';
 import type { FeatureID } from '#lib/types/features.js';
+import type { PluginInfo } from '#lib/types/plugin.js';
 import type { PodmanStatus } from '#lib/types/podman.js';
 import type { PermissionsManifest } from '#lib/types/role.js';
 import type { User } from '#lib/types/user.js';
@@ -59,6 +60,8 @@ export type NavigationItem = {
 	items?: NavigationItem[];
 	accessSurfaceId?: string;
 	requiredFeature?: FeatureID;
+	/** Highlight only on this exact page, not on pages below it. */
+	exact?: boolean;
 };
 
 export type NavigationSections = {
@@ -70,7 +73,7 @@ export type NavigationSections = {
 	adminItems: NavigationItem[];
 };
 
-export const navigationItems: NavigationSections = {
+const createNavigationItems = (): NavigationSections => ({
 	overviewItems: [
 		{
 			title: m.dashboard_title(),
@@ -161,7 +164,12 @@ export const navigationItems: NavigationSections = {
 			shortcut: ['mod', '6'],
 			accessSurfaceId: 'route.images',
 			items: [
-				{ title: m.builds(), url: resolve('/(app)/images/builds'), icon: HammerIcon, accessSurfaceId: 'route.images.builds' },
+				{
+					title: m.builds(),
+					url: resolve('/(app)/images/builds'),
+					icon: HammerIcon,
+					accessSurfaceId: 'route.images.builds'
+				},
 				{
 					title: m.registries_title(),
 					url: resolve('/(app)/images/registries'),
@@ -177,7 +185,12 @@ export const navigationItems: NavigationSections = {
 			shortcut: ['mod', '7'],
 			accessSurfaceId: 'route.networks',
 			items: [
-				{ title: m.common_ports(), url: resolve('/(app)/networks/ports'), icon: HashIcon, accessSurfaceId: 'route.ports' },
+				{
+					title: m.common_ports(),
+					url: resolve('/(app)/networks/ports'),
+					icon: HashIcon,
+					accessSurfaceId: 'route.ports'
+				},
 				{
 					title: m.networks_topology_button(),
 					url: resolve('/(app)/networks/topology'),
@@ -195,23 +208,48 @@ export const navigationItems: NavigationSections = {
 		}
 	],
 	swarmItems: [
-		{ title: 'Services', url: resolve('/(app)/swarm/services'), icon: ContainersIcon, accessSurfaceId: 'route.swarm.services' },
+		{
+			title: 'Services',
+			url: resolve('/(app)/swarm/services'),
+			icon: ContainersIcon,
+			accessSurfaceId: 'route.swarm.services'
+		},
 		{ title: 'Nodes', url: resolve('/(app)/swarm/nodes'), icon: UsersIcon, accessSurfaceId: 'route.swarm.nodes' },
 		{ title: 'Tasks', url: resolve('/(app)/swarm/tasks'), icon: JobsIcon, accessSurfaceId: 'route.swarm.tasks' },
 		{ title: 'Stacks', url: resolve('/(app)/swarm/stacks'), icon: LayersIcon, accessSurfaceId: 'route.swarm.stacks' },
-		{ title: 'Cluster', url: resolve('/(app)/swarm/cluster'), icon: SettingsIcon, accessSurfaceId: 'route.swarm.cluster' },
-		{ title: 'Configs', url: resolve('/(app)/swarm/configs'), icon: TemplateIcon, accessSurfaceId: 'route.swarm.configs' },
+		{
+			title: 'Cluster',
+			url: resolve('/(app)/swarm/cluster'),
+			icon: SettingsIcon,
+			accessSurfaceId: 'route.swarm.cluster'
+		},
+		{
+			title: 'Configs',
+			url: resolve('/(app)/swarm/configs'),
+			icon: TemplateIcon,
+			accessSurfaceId: 'route.swarm.configs'
+		},
 		{ title: 'Secrets', url: resolve('/(app)/swarm/secrets'), icon: LockIcon, accessSurfaceId: 'route.swarm.secrets' }
 	],
 	podmanItems: [
-		{ title: m.podman_pods_title(), url: resolve('/(app)/podman/pods'), icon: ContainersIcon, accessSurfaceId: 'route.podman' },
+		{
+			title: m.podman_pods_title(),
+			url: resolve('/(app)/podman/pods'),
+			icon: ContainersIcon,
+			accessSurfaceId: 'route.podman'
+		},
 		{
 			title: m.podman_quadlets_title(),
 			url: resolve('/(app)/podman/quadlets'),
 			icon: FileTextIcon,
 			accessSurfaceId: 'route.podman.quadlets'
 		},
-		{ title: m.podman_kube_title(), url: resolve('/(app)/podman/kube'), icon: LayersIcon, accessSurfaceId: 'route.podman.kube' },
+		{
+			title: m.podman_kube_title(),
+			url: resolve('/(app)/podman/kube'),
+			icon: LayersIcon,
+			accessSurfaceId: 'route.podman.kube'
+		},
 		{
 			title: m.podman_secrets_title(),
 			url: resolve('/(app)/podman/secrets'),
@@ -226,6 +264,13 @@ export const navigationItems: NavigationSections = {
 		}
 	],
 	adminItems: [
+		{
+			title: m.plugins_preview(),
+			url: resolve('/(app)/plugins'),
+			icon: LayersIcon,
+			accessSurfaceId: 'route.plugins',
+			exact: true
+		},
 		{
 			title: m.environments_title(),
 			url: resolve('/(app)/agents'),
@@ -375,12 +420,19 @@ export const navigationItems: NavigationSections = {
 			]
 		}
 	]
-};
+});
 
-for (const parent of navigationItems.adminItems) {
-	if (parent.url === resolve('/(app)/settings') || parent.url === resolve('/(app)/system')) {
-		parent.items?.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+let navigationItems: NavigationSections | undefined;
+
+export function getNavigationItems(): NavigationSections {
+	if (navigationItems) return navigationItems;
+	navigationItems = createNavigationItems();
+	for (const parent of navigationItems.adminItems) {
+		if (parent.url === resolve('/(app)/settings') || parent.url === resolve('/(app)/system')) {
+			parent.items?.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
+		}
 	}
+	return navigationItems;
 }
 
 export function filterByPermissions(
@@ -435,43 +487,44 @@ export function getNavigationTitleForPath(pathname: string): string | undefined 
 			if (item.items) visit(item.items);
 		}
 	};
-	visit(Object.values(navigationItems).flat());
+	visit(Object.values(getNavigationItems()).flat());
 	return title;
 }
 
-export function getSettingsSubpageUrlsInNavOrder(): string[] {
-	const entry = navigationItems.adminItems.find((item) => item.url === resolve('/(app)/settings'));
-	return entry?.items?.map((item) => item.url) ?? [];
+const pluginIcons = new Map([
+	['hard-drive', VolumesIcon],
+	['code', CodeIcon],
+	['chart', StatsIcon]
+]);
+
+export function pluginIcon(plugin: PluginInfo) {
+	if (plugin.hooks?.['auth.signIn']) return LockIcon;
+	return pluginIcons.get(plugin.icon ?? '') ?? LayersIcon;
 }
 
-const defaultMobilePinnedItems: NavigationItem[] = [
-	...navigationItems.overviewItems,
-	...navigationItems.deployItems,
-	...navigationItems.resourceItems
-].filter((item) =>
-	[resolve('/(app)/dashboard'), resolve('/(app)/projects'), resolve('/(app)/containers'), resolve('/(app)/images')].includes(
-		item.url
-	)
-);
+export function getSettingsSubpageUrlsInNavOrder(): string[] {
+	const entry = getNavigationItems().adminItems.find((item) => item.url === resolve('/(app)/settings'));
+	return entry?.items?.map((item) => item.url) ?? [];
+}
 
 export function getSwarmNavigationItems(swarmEnabled: boolean | undefined): NavigationItem[] {
 	if (environmentStore.shown.length === 0) {
 		return [];
 	}
 	if (swarmEnabled) {
-		return navigationItems.swarmItems;
+		return getNavigationItems().swarmItems;
 	}
 	if (swarmEnabled === false && !environmentStore.shown.some((env) => featureStore.isSwarmEnabled(env.id, false))) {
 		return [];
 	}
 
-	return navigationItems.swarmItems.filter((item) => item.url === resolve('/(app)/swarm/cluster'));
+	return getNavigationItems().swarmItems.filter((item) => item.url === resolve('/(app)/swarm/cluster'));
 }
 
 export function getPodmanNavigationItems(statuses: Record<string, PodmanStatus>): NavigationItem[] {
 	const shown = environmentStore.shown.flatMap((env) => statuses[env.id] ?? []);
 	if (shown.length === 0) return [];
-	return navigationItems.podmanItems.filter(
+	return getNavigationItems().podmanItems.filter(
 		(item) => item.url !== resolve('/(app)/podman/quadlets') || shown.some((status) => status.quadletsSupported)
 	);
 }
@@ -480,10 +533,10 @@ export const DEFAULT_LANDING_PAGE = resolve('/(app)/dashboard');
 
 export function getLandingPageNavItems(): NavigationItem[] {
 	return [
-		...navigationItems.overviewItems,
-		...navigationItems.deployItems,
-		...navigationItems.resourceItems,
-		...navigationItems.adminItems.filter((item) => !item.items)
+		...getNavigationItems().overviewItems,
+		...getNavigationItems().deployItems,
+		...getNavigationItems().resourceItems,
+		...getNavigationItems().adminItems.filter((item) => !item.items)
 	];
 }
 
@@ -492,14 +545,21 @@ export type MobileNavigationSettings = {
 	showLabels: boolean;
 };
 
-export function getAvailableMobileNavItems(options?: {
+export type NavigationAccess = {
 	swarmEnabled?: boolean;
 	podmanStatuses?: Record<string, PodmanStatus>;
+	pluginItems?: NavigationItem[];
 	user?: User | null;
 	accessManifest?: PermissionsManifest | null;
-}): NavigationItem[] {
+};
+
+export function getAvailableMobileNavItems(options?: NavigationAccess): NavigationItem[] {
 	const flatItems: NavigationItem[] = [];
-	flatItems.push(...navigationItems.overviewItems, ...navigationItems.deployItems, ...navigationItems.resourceItems);
+	flatItems.push(
+		...getNavigationItems().overviewItems,
+		...getNavigationItems().deployItems,
+		...getNavigationItems().resourceItems
+	);
 
 	const swarmItems = getSwarmNavigationItems(options?.swarmEnabled);
 	if (swarmItems.length > 0) {
@@ -508,7 +568,7 @@ export function getAvailableMobileNavItems(options?: {
 
 	flatItems.push(...getPodmanNavigationItems(options?.podmanStatuses ?? {}));
 
-	flatItems.push(...navigationItems.adminItems);
+	flatItems.push(...getNavigationItems().adminItems);
 
 	if (options?.user === null) return [];
 	if (!options?.user) return flatItems;
@@ -516,6 +576,11 @@ export function getAvailableMobileNavItems(options?: {
 }
 
 export const defaultMobileNavigationSettings: MobileNavigationSettings = {
-	pinnedItems: defaultMobilePinnedItems.map((item) => item.url),
+	pinnedItems: [
+		resolve('/(app)/dashboard'),
+		resolve('/(app)/projects'),
+		resolve('/(app)/containers'),
+		resolve('/(app)/images')
+	],
 	showLabels: true
 };

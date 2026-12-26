@@ -32,13 +32,17 @@ function arcaneRegistryHost(registry: string): string {
 	return registry === 'docker.io' ? 'docker.io' : 'ghcr.io';
 }
 
-export function arcaneToolsImage(registry: string): string {
-	return `${arcaneRegistryHost(registry)}/getarcaneapp/tools:latest`;
+export function arcaneToolsImage(registry: string, version: string): string {
+	return `${arcaneRegistryHost(registry)}/getarcaneapp/tools:${version}`;
 }
 
 export function arcaneTrivyDbImages(registry: string): string[] {
 	const host = arcaneRegistryHost(registry);
-	return [`${host}/getarcaneapp/trivy-db:2`, `${host}/getarcaneapp/trivy-java-db:1`, `${host}/getarcaneapp/trivy-checks:1`];
+	return [
+		`${host}/getarcaneapp/trivy-db:2`,
+		`${host}/getarcaneapp/trivy-java-db:1`,
+		`${host}/getarcaneapp/trivy-checks:1`
+	];
 }
 
 export function arcaneUpdateCheckImage(registry: string, isLocalEnvironment: boolean): string | null {

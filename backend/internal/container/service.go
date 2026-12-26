@@ -22,25 +22,23 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/docker/compose/v5/pkg/api"
+	"go.uber.org/fx"
+	"golang.org/x/sync/errgroup"
+
 	mobyStdCopy "github.com/moby/moby/api/pkg/stdcopy"
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyNetwork "github.com/moby/moby/api/types/network"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
-	"go.uber.org/fx"
-	"golang.org/x/sync/errgroup"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker"
 	"kit.getarcane.app/docker/compat"
-	dockertypes "kit.getarcane.app/docker/types"
 	"kit.getarcane.app/sys/cgroup"
 	"kit.getarcane.app/updater/labels"
 	"kit.getarcane.app/updater/pkg/utils/tagpolicy"
 
-	backupInternal "getarcane.dev/arcane/v3/internal/backup"
 	buildInternal "getarcane.dev/arcane/v3/internal/build"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/container/children/stats"
@@ -83,7 +81,6 @@ type (
 		kvService       *kvInternal.KVService
 		podmanService   *podmanInternal.Service
 		buildService    *buildInternal.BuildService
-		backupRepo      *backupInternal.VolumeRepository
 		stats           *stats.Service
 		// opLock serializes mutating operations on the same container.
 		opLock concurrency.KeyedMutex
@@ -148,7 +145,6 @@ type (
 		KVService       *kvInternal.KVService
 		PodmanService   *podmanInternal.Service
 		BuildService    *buildInternal.BuildService
-		BackupRepo      *backupInternal.VolumeRepository
 	}
 
 	// SetAutoUpdateOptions names the container to change and whether auto-update should be on.
@@ -158,6 +154,7 @@ type (
 	}
 
 	DeleteContainerOptions struct {
+		DeleteVolume  func(context.Context, string, bool, types.Actor) error
 		Force         bool
 		RemoveVolumes bool
 	}
@@ -200,10 +197,12 @@ func NewContainerService(p ContainerServiceParams) *ContainerService {
 		kvService:       p.KVService,
 		podmanService:   p.PodmanService,
 		buildService:    p.BuildService,
-		backupRepo:      p.BackupRepo,
 		stats: stats.New(stats.Params{
+			Enabled: func(ctx context.Context) bool {
+				return p.SettingsService.IsFeatureEnabled(ctx, types.FeatureContainerStats)
+			},
 			GetClient:  p.DockerService.GetClient,
-			DockerHost: p.DockerService.DockerHost,
+			DockerHost: p.DockerService.ResolveHostForContext,
 			CacheTTL:   stats.ContainerResourceBaselineTTL,
 		}),
 	}
@@ -255,7 +254,7 @@ func (s *ContainerService) pullRedeployImage(
 	credentials []types.ContainerRegistryCredential,
 	user types.Actor,
 ) error {
-	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
+	progressWriter, _ := ctx.Value(docker.ProgressWriterKey{}).(io.Writer)
 	pullErr := s.imageService.Pull(ctx, imageInternal.PullRequest{
 		Ref:         imageName,
 		Progress:    progressWriter,
@@ -328,14 +327,11 @@ func (s *ContainerService) RecoverInterruptedRedeploys(ctx context.Context) erro
 		replacement, exists := byName[cmp.Or(journal.NewName, journal.OriginalName)]
 		switch {
 		case exists && replacement.State == mobyContainer.StateRunning:
-			if _, removeErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
-				return dockerClient.ContainerRemove(ctx, backup.ID, mobyClient.ContainerRemoveOptions{Force: true})
-			}); removeErr != nil {
+			if removeErr := s.finishRedeploy(ctx, backup.ID, false); removeErr != nil {
 				slog.WarnContext(ctx, "Failed to remove leftover redeploy backup", "container", journal.BackupName, "error", removeErr)
 				firstErr = cmp.Or(firstErr, fmt.Errorf("remove redeploy backup %s: %w", journal.BackupName, removeErr))
 				continue
 			}
-			s.clearRedeployJournal(ctx, journal.OriginalID)
 			removed++
 		case exists:
 			slog.WarnContext(ctx, "Leaving redeploy backup in place: replacement exists but is not running",
@@ -362,6 +358,19 @@ func (s *ContainerService) RecoverInterruptedRedeploys(ctx context.Context) erro
 		slog.InfoContext(ctx, "Recovered interrupted container redeploys", "removed", removed, "restored", restored, "skipped", skipped)
 	}
 	return firstErr
+}
+
+// Keep the journal on failure so startup recovery removes the backup.
+func (s *ContainerService) finishRedeploy(ctx context.Context, originalID string, autoRemoved bool) error {
+	if !autoRemoved {
+		if _, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
+			return dockerClient.ContainerRemove(ctx, originalID, mobyClient.ContainerRemoveOptions{Force: true})
+		}); err != nil {
+			return err
+		}
+	}
+	s.clearRedeployJournal(ctx, originalID)
+	return nil
 }
 
 func (s *ContainerService) clearRedeployJournal(ctx context.Context, originalID string) {
@@ -491,6 +500,21 @@ func (s *ContainerService) runContainerLifecycleAction(ctx context.Context, cont
 	}
 	defer unlock()
 
+	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerID, "")()
+	err = cfg.runContainerAction(ctx)
+	if err != nil {
+		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
+			Type:          eventInternal.EventTypeContainerError,
+			ResourceType:  "container",
+			ResourceID:    containerID,
+			UserID:        user.ID,
+			Username:      user.Username,
+			EnvironmentID: "0",
+			Metadata:      database.JSON{"action": cfg.action},
+		}, err)
+		return err
+	}
+
 	metadata := database.JSON{
 		"action":      cfg.action,
 		"containerId": containerID,
@@ -510,21 +534,7 @@ func (s *ContainerService) runContainerLifecycleAction(ctx context.Context, cont
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log container action", "action", cfg.action, "error", logErr)
 	}
-
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerID, "")()
-	err = cfg.runContainerAction(ctx)
-	if err != nil {
-		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
-			Type:          eventInternal.EventTypeContainerError,
-			ResourceType:  "container",
-			ResourceID:    containerID,
-			UserID:        user.ID,
-			Username:      user.Username,
-			EnvironmentID: "0",
-			Metadata:      database.JSON{"action": cfg.action},
-		}, err)
-	}
-	return err
+	return nil
 }
 
 func (s *ContainerService) StartContainer(ctx context.Context, containerID string, user types.Actor) error {
@@ -1158,25 +1168,14 @@ func (s *ContainerService) recreateContainer(
 		"image", newConfig.Image,
 	)
 
-	// After a deferred stop the daemon has already auto-removed the original. A failed removal
-	// keeps the journal so startup recovery removes the backup.
-	if stopAfterCreate {
-		s.clearRedeployJournal(ctx, containerInfo.ID)
-	} else if _, containerRemoveErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
-		return dockerClient.ContainerRemove(ctx, containerInfo.ID, mobyClient.ContainerRemoveOptions{
-			Force:         true,
-			RemoveVolumes: false,
-			RemoveLinks:   false,
-		})
-	}); containerRemoveErr != nil {
+	// After a deferred stop the daemon has already auto-removed the original.
+	if containerRemoveErr := s.finishRedeploy(ctx, containerInfo.ID, stopAfterCreate); containerRemoveErr != nil {
 		slog.WarnContext(
 			ctx, "failed to remove old container after successful recreate",
 			"containerId", containerInfo.ID,
 			"backupName", backupName,
 			"error", containerRemoveErr,
 		)
-	} else {
-		s.clearRedeployJournal(ctx, containerInfo.ID)
 	}
 
 	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
@@ -1197,6 +1196,9 @@ func (s *ContainerService) recreateContainer(
 		slog.WarnContext(ctx, "failed to log recreate event", "err", logErr)
 	}
 
+	if wasRunning && containerInfo.Image != "" && s.settingsService.GetBoolSetting(ctx, "pruneAfterUpdating") {
+		s.imageService.PruneAfterUpdate(ctx, map[string]string{newName: containerInfo.Image}, user)
+	}
 	return createResp.ID, nil
 }
 
@@ -1322,7 +1324,7 @@ func applyEditToContainerConfig(cfg mobyContainer.Config, previousBindings mobyN
 	return mobyContainer.Config{ //exhaustruct:enforce
 		Hostname:        kit.Ternary(req.Hostname != nil, strings.TrimSpace(kit.FromPtr(req.Hostname)), cfg.Hostname),
 		Domainname:      cfg.Domainname,
-		User:            mo.PointerToOption(req.User).OrElse(cfg.User),
+		User:            kit.PointerToOption(req.User).OrElse(cfg.User),
 		AttachStdin:     cfg.AttachStdin,
 		AttachStdout:    cfg.AttachStdout,
 		AttachStderr:    cfg.AttachStderr,
@@ -1336,7 +1338,7 @@ func applyEditToContainerConfig(cfg mobyContainer.Config, previousBindings mobyN
 		ArgsEscaped:     cfg.ArgsEscaped,
 		Image:           cmp.Or(strings.TrimSpace(kit.FromPtr(req.Image)), cfg.Image),
 		Volumes:         cfg.Volumes,
-		WorkingDir:      mo.PointerToOption(req.WorkingDir).OrElse(cfg.WorkingDir),
+		WorkingDir:      kit.PointerToOption(req.WorkingDir).OrElse(cfg.WorkingDir),
 		Entrypoint:      kit.Ternary(req.Entrypoint != nil, append([]string{}, kit.FromPtr(req.Entrypoint)...), cfg.Entrypoint),
 		NetworkDisabled: cfg.NetworkDisabled,
 		OnBuild:         cfg.OnBuild,
@@ -1366,15 +1368,15 @@ func applyEditToHostConfig(hc *mobyContainer.HostConfig, req types.ContainerEdit
 	hc.Binds = kit.Ternary(req.HostConfig.Binds != nil, append([]string{}, kit.FromPtr(req.HostConfig.Binds)...), hc.Binds)          // keep: ~70-field HostConfig
 	hc.Mounts = kit.Ternary(req.HostConfig.Mounts != nil, mergeEditMounts(hc.Mounts, kit.FromPtr(req.HostConfig.Mounts)), hc.Mounts) // keep: ~70-field HostConfig
 	hc.PortBindings = kit.Ternary(req.HostConfig.PortBindings != nil, newBindings, hc.PortBindings)                                  // keep: ~70-field HostConfig
-	hc.Privileged = mo.PointerToOption(req.HostConfig.Privileged).OrElse(hc.Privileged)                                              // keep: ~70-field HostConfig
+	hc.Privileged = kit.PointerToOption(req.HostConfig.Privileged).OrElse(hc.Privileged)                                             // keep: ~70-field HostConfig
 	hc.CapAdd = kit.Ternary(req.HostConfig.CapAdd != nil, append([]string{}, kit.FromPtr(req.HostConfig.CapAdd)...), hc.CapAdd)      // keep: ~70-field HostConfig
 	hc.CapDrop = kit.Ternary(req.HostConfig.CapDrop != nil, append([]string{}, kit.FromPtr(req.HostConfig.CapDrop)...), hc.CapDrop)  // keep: ~70-field HostConfig
-	hc.AutoRemove = mo.PointerToOption(req.HostConfig.AutoRemove).OrElse(hc.AutoRemove)                                              // keep: ~70-field HostConfig
-	hc.ReadonlyRootfs = mo.PointerToOption(req.HostConfig.ReadonlyRootfs).OrElse(hc.ReadonlyRootfs)                                  // keep: ~70-field HostConfig
-	hc.Memory = mo.PointerToOption(req.HostConfig.Memory).OrElse(hc.Memory)                                                          // keep: ~70-field HostConfig
-	hc.MemorySwap = mo.PointerToOption(req.HostConfig.MemorySwap).OrElse(hc.MemorySwap)                                              // keep: ~70-field HostConfig
-	hc.NanoCPUs = mo.PointerToOption(req.HostConfig.NanoCPUs).OrElse(hc.NanoCPUs)                                                    // keep: ~70-field HostConfig
-	hc.CPUShares = mo.PointerToOption(req.HostConfig.CPUShares).OrElse(hc.CPUShares)                                                 // keep: ~70-field HostConfig
+	hc.AutoRemove = kit.PointerToOption(req.HostConfig.AutoRemove).OrElse(hc.AutoRemove)                                             // keep: ~70-field HostConfig
+	hc.ReadonlyRootfs = kit.PointerToOption(req.HostConfig.ReadonlyRootfs).OrElse(hc.ReadonlyRootfs)                                 // keep: ~70-field HostConfig
+	hc.Memory = kit.PointerToOption(req.HostConfig.Memory).OrElse(hc.Memory)                                                         // keep: ~70-field HostConfig
+	hc.MemorySwap = kit.PointerToOption(req.HostConfig.MemorySwap).OrElse(hc.MemorySwap)                                             // keep: ~70-field HostConfig
+	hc.NanoCPUs = kit.PointerToOption(req.HostConfig.NanoCPUs).OrElse(hc.NanoCPUs)                                                   // keep: ~70-field HostConfig
+	hc.CPUShares = kit.PointerToOption(req.HostConfig.CPUShares).OrElse(hc.CPUShares)                                                // keep: ~70-field HostConfig
 
 	return nil
 }
@@ -1507,6 +1509,9 @@ func (s *ContainerService) EditContainer(ctx context.Context, containerID string
 	}
 
 	newName := cmp.Or(strings.TrimPrefix(strings.TrimSpace(kit.FromPtr(req.Name)), "/"), containerName)
+	if common.HasDotSegment(newName) {
+		return "", common.Classify(common.ErrBadRequest, common.ErrDotSegmentReference)
+	}
 	if newName != containerName {
 		if _, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
 			return compat.ContainerInspectWithCompatibility(ctx, dockerClient, newName, mobyClient.ContainerInspectOptions{})
@@ -1535,9 +1540,11 @@ func (s *ContainerService) EditContainer(ctx context.Context, containerID string
 	// Unlike redeploy, edit only pulls when the effective image is missing
 	// locally so an unrelated config change never surprise-upgrades the image.
 	if newConfig.Image != "" {
-		if _, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-			return dockerClient.ImageInspect(ctx, newConfig.Image)
-		}); inspectErr != nil {
+		exists, _, inspectErr := s.imageService.InspectLocalImage(ctx, newConfig.Image)
+		if inspectErr != nil {
+			return "", inspectErr
+		}
+		if !exists {
 			if pullRedeployImageErr := s.pullRedeployImage(ctx, newConfig.Image, containerID, containerName, "edit", req.Credentials, user); pullRedeployImageErr != nil {
 				return "", pullRedeployImageErr
 			}
@@ -1548,6 +1555,9 @@ func (s *ContainerService) EditContainer(ctx context.Context, containerID string
 }
 
 func (s *ContainerService) GetContainerByReference(ctx context.Context, ref string) (*mobyContainer.InspectResponse, error) {
+	if common.HasDotSegment(ref) {
+		return nil, fmt.Errorf("container not found: %w", common.ErrDotSegmentReference)
+	}
 	containerInspect, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
 		return compat.ContainerInspectWithCompatibility(ctx, dockerClient, ref, mobyClient.ContainerInspectOptions{})
 	})
@@ -1558,11 +1568,16 @@ func (s *ContainerService) GetContainerByReference(ctx context.Context, ref stri
 	return new(containerInspect.Container), nil
 }
 
-// GetSwarmTaskHostnames omits failed inspections and returns an empty value for a task with a default hostname.
-func (s *ContainerService) GetSwarmTaskHostnames(ctx context.Context, ids []string) (map[string]string, error) {
+// GetSwarmTaskHostnames requires access to the entire batch, but permits partial results for unrestricted callers.
+func (s *ContainerService) GetSwarmTaskHostnames(ctx context.Context, envID string, ids []string) (map[string]string, error) {
 	batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	allowedCompose, unrestricted, permErr := middleware.AllowedComposeProjects(batchCtx, s.db, s.dockerService.ListContainers, envID, authz.PermContainersRead)
+	if permErr != nil {
+		return nil, permErr
+	}
+	ps, _ := middleware.PermissionsFromContext(ctx)
 	hostnames := make(map[string]string, len(ids))
 	seen := make(map[string]struct{}, len(ids))
 	var mu sync.Mutex
@@ -1590,6 +1605,9 @@ func (s *ContainerService) GetSwarmTaskHostnames(ctx context.Context, ids []stri
 				return err
 			}
 			inspected, err := s.GetContainerByReference(groupCtx, id)
+			if !unrestricted && (err != nil || !inspectedContainerPermitted(ps, envID, authz.PermContainersRead, inspected, allowedCompose)) {
+				return huma.Error403Forbidden("permission denied: " + authz.PermContainersRead)
+			}
 			if err != nil {
 				return groupCtx.Err()
 			}
@@ -1599,6 +1617,9 @@ func (s *ContainerService) GetSwarmTaskHostnames(ctx context.Context, ids []stri
 				hostname = ""
 			}
 			if hostname != "" && kit.FromPtr(inspected.HostConfig).NetworkMode.IsHost() && hostname == engineHostname() {
+				if common.HasDotSegment(config.Labels["com.docker.swarm.task.id"]) {
+					return groupCtx.Err()
+				}
 				task, taskErr := s.dockerService.Call(groupCtx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskInspectResult, error) {
 					return dockerClient.TaskInspect(ctx, config.Labels["com.docker.swarm.task.id"], mobyClient.TaskInspectOptions{})
 				})
@@ -1615,7 +1636,10 @@ func (s *ContainerService) GetSwarmTaskHostnames(ctx context.Context, ids []stri
 			return nil
 		})
 	}
-	if group.Wait() != nil {
+	if err := cmp.Or(group.Wait(), batchCtx.Err()); err != nil {
+		if !unrestricted {
+			return nil, err
+		}
 		// Return completed lookups when the batch budget is exhausted.
 		return hostnames, ctx.Err()
 	}
@@ -1672,6 +1696,7 @@ func (s *ContainerService) GetContainerDetails(ctx context.Context, id string) (
 		}),
 		AutoUpdateEnabled: !labels.IsUpdateDisabled(details.Labels) && autoUpdatePolicy.Allows(details.Labels, []string{details.Name}),
 		AutoUpdateInclude: autoUpdatePolicy.Include,
+		SecretEnvKeys:     projects.RuntimeGlobalEnvKeys(details.Config.Env),
 		UpdateInfo:        updates[details.ID],
 		Hardened:          dhi.Info(kit.FromPtr(imageInspect.Config).Labels, time.Now()),
 		ActivityID:        details.ActivityID,
@@ -1754,31 +1779,7 @@ func (s *ContainerService) DeleteContainer(ctx context.Context, containerID stri
 		return guardErr
 	}
 
-	var volumesToRemove []string
-	if opts.RemoveVolumes {
-		backupVolume := strings.TrimSpace(s.backupRepo.StorageVolume(ctx))
-		for _, mount := range containerJSON.Container.Mounts {
-			if mount.Type != "volume" || mount.Name == "" {
-				continue
-			}
-			if s.isInternalVolume(ctx, mount.Name, backupVolume) {
-				slog.DebugContext(ctx, "Keeping internal volume on container delete", "containerId", containerID, "volume", mount.Name)
-				continue
-			}
-			volumesToRemove = append(volumesToRemove, mount.Name)
-		}
-	}
-
 	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerID, "")()
-	volumeReleases := make([]func(), 0, len(volumesToRemove))
-	defer func() {
-		for _, release := range slices.Backward(volumeReleases) {
-			release()
-		}
-	}()
-	for _, volumeName := range volumesToRemove {
-		volumeReleases = append(volumeReleases, s.eventService.BeginDockerResourceSuppressionWindow("volume", volumeName, volumeName))
-	}
 	_, err = s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
 		return dockerClient.ContainerRemove(ctx, containerID, mobyClient.ContainerRemoveOptions{
 			Force:         opts.Force,
@@ -1803,20 +1804,14 @@ func (s *ContainerService) DeleteContainer(ctx context.Context, containerID stri
 		return fmt.Errorf("failed to delete container: %w", err)
 	}
 
-	for _, volumeName := range volumesToRemove {
-		if _, removeErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.VolumeRemoveResult, error) {
-			return dockerClient.VolumeRemove(ctx, volumeName, mobyClient.VolumeRemoveOptions{Force: false})
-		}); removeErr != nil {
-			// Log but don't fail if volume removal fails (might be in use by another container)
-			s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
-				Type:          eventInternal.EventTypeVolumeError,
-				ResourceType:  "volume",
-				ResourceID:    volumeName,
-				UserID:        user.ID,
-				Username:      user.Username,
-				EnvironmentID: "0",
-				Metadata:      database.JSON{"action": "delete", "container": containerID},
-			}, removeErr)
+	if opts.RemoveVolumes {
+		for _, mount := range containerJSON.Container.Mounts {
+			if mount.Type != mobyMount.TypeVolume || mount.Name == "" {
+				continue
+			}
+			if removeErr := opts.DeleteVolume(ctx, mount.Name, false, user); removeErr != nil {
+				slog.DebugContext(ctx, "Keeping volume after container deletion", "containerId", containerID, "volume", mount.Name, "error", removeErr)
+			}
 		}
 	}
 
@@ -1837,20 +1832,6 @@ func (s *ContainerService) DeleteContainer(ctx context.Context, containerID stri
 	}
 
 	return nil
-}
-
-func (s *ContainerService) isInternalVolume(ctx context.Context, name, backupVolume string) bool {
-	if backupVolume != "" && strings.EqualFold(name, backupVolume) {
-		return true
-	}
-	inspected, err := s.dockerService.Call(ctx, dockerInternal.TimeoutVolume, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.VolumeInspectResult, error) {
-		return dockerClient.VolumeInspect(ctx, name, mobyClient.VolumeInspectOptions{})
-	})
-	if err != nil {
-		return false
-	}
-	internal, _ := kit.ParseBool(inspected.Volume.Labels[selfcontainer.InternalResourceLabel])
-	return internal
 }
 
 func validateContainerHostname(hostname string) error {
@@ -1896,9 +1877,11 @@ func (s *ContainerService) CreateContainer(
 	if err := validateContainerHostname(config.Hostname); err != nil {
 		return nil, err
 	}
-	if _, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
-		return dockerClient.ImageInspect(ctx, config.Image)
-	}); inspectErr != nil {
+	exists, _, inspectErr := s.imageService.InspectLocalImage(ctx, config.Image)
+	if inspectErr != nil {
+		return nil, inspectErr
+	}
+	if !exists {
 		if pullErr := s.pullRedeployImage(ctx, config.Image, "", containerName, "create", credentials, user); pullErr != nil {
 			return nil, pullErr
 		}
@@ -1995,7 +1978,13 @@ func (s *ContainerService) CreateContainer(
 }
 
 func (s *ContainerService) StreamStats(ctx context.Context, containerID string, statsChan chan<- any) error {
-	return s.stats.Stream(ctx, containerID, statsChan)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	unsubscribe := s.settingsService.SubscribeSettingsChanges([]string{types.FeatureContainerStatsSettingKey}, func([]types.SettingUpdate) {
+		cancel()
+	})
+	defer unsubscribe()
+	return s.stats.Stream(streamCtx, containerID, statsChan)
 }
 
 func (s *ContainerService) SampleResources(ctx context.Context, ids []string, opts ResourceSampleOptions) (map[string]*types.ContainerResourceSample, error) {
@@ -2057,29 +2046,33 @@ func (s *ContainerService) TotalContainerResources(ctx context.Context) (cpuPerc
 }
 
 func (s *ContainerService) CheckContainerAccess(ctx context.Context, envID, perm, containerID string) error {
-	ps, ok := middleware.PermissionsFromContext(ctx)
-	if !ok || ps.Allows(perm, envID) {
+	ps, _ := middleware.PermissionsFromContext(ctx)
+	if ps.Allows(perm, envID) {
 		return nil
 	}
 	inspected, err := s.GetContainerByReference(ctx, containerID)
 	if err != nil {
 		return huma.Error403Forbidden("permission denied: " + perm)
 	}
-	allowedCompose, _, err := middleware.AllowedComposeProjects(ctx, s.db, envID, perm)
+	allowedCompose, _, err := middleware.AllowedComposeProjects(ctx, s.db, s.dockerService.ListContainers, envID, perm)
 	if err != nil {
 		return err
 	}
-	if !middleware.ContainerPermitted(ps, middleware.ContainerAccessInput{
+	if !inspectedContainerPermitted(ps, envID, perm, inspected, allowedCompose) {
+		return huma.Error403Forbidden("permission denied: " + perm)
+	}
+	return nil
+}
+
+func inspectedContainerPermitted(ps *authz.PermissionSet, envID, perm string, inspected *mobyContainer.InspectResponse, allowedCompose map[string]struct{}) bool {
+	return middleware.ContainerPermitted(ps, middleware.ContainerAccessInput{ //exhaustruct:enforce
 		EnvID:          envID,
 		Permission:     perm,
 		ContainerID:    inspected.ID,
 		Names:          []string{inspected.Name},
 		Labels:         kit.FromPtr(inspected.Config).Labels,
 		AllowedCompose: allowedCompose,
-	}) {
-		return huma.Error403Forbidden("permission denied: " + perm)
-	}
-	return nil
+	})
 }
 
 func (s *ContainerService) ListContainersPaginated(
@@ -2106,7 +2099,7 @@ func (s *ContainerService) ListContainersPaginated(
 
 	dockerContainers = FilterExcludedContainers(dockerContainers, includeInternal, includeHidden)
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
-	if allowedCompose, unrestricted, permErr := middleware.AllowedComposeProjects(ctx, s.db, envID, authz.PermContainersList); permErr != nil {
+	if allowedCompose, unrestricted, permErr := middleware.AllowedComposeProjects(ctx, s.db, s.dockerService.ListContainers, envID, authz.PermContainersList); permErr != nil {
 		return ContainerListResult{}, permErr
 	} else if !unrestricted {
 		ps, _ := middleware.PermissionsFromContext(ctx)
@@ -2121,6 +2114,7 @@ func (s *ContainerService) ListContainersPaginated(
 			})
 		})
 	}
+	ctx = buildInternal.WithSourceBuildCache(ctx)
 	// Only the updates filter needs update info for every row; otherwise only the returned page loads it.
 	filterByUpdates := strings.TrimSpace(params.Filters["updates"]) != ""
 	var updateInfoMap map[string]*types.ImageUpdateInfo
@@ -2166,8 +2160,8 @@ func (s *ContainerService) ListContainersPaginated(
 			}
 		}
 
-		// Only CPU needs a previous sample; waiting for one costs two Docker collection cycles per container.
-		samples, collectErr := s.stats.Collect(ctx, filtered, stats.ContainerResourceSampleTTL, params.Sort == types.ContainerSortCPUUsage)
+		// Only CPU and network rates need a previous sample; waiting for one costs two Docker collection cycles per container.
+		samples, collectErr := s.stats.Collect(ctx, filtered, stats.ContainerResourceSampleTTL, params.Sort != types.ContainerSortMemoryUsage)
 		if collectErr != nil {
 			return ContainerListResult{}, collectErr
 		}
@@ -2637,6 +2631,11 @@ func (s *ContainerService) buildContainerPaginationConfig() pagination.Config[ty
 				Key:    types.ContainerSortMemoryUsage,
 				Fn:     stats.ContainerResourceSampleSort(types.ContainerSortMemoryUsage, false),
 				DescFn: stats.ContainerResourceSampleSort(types.ContainerSortMemoryUsage, true),
+			},
+			{
+				Key:    types.ContainerSortNetworkRate,
+				Fn:     stats.ContainerResourceSampleSort(types.ContainerSortNetworkRate, false),
+				DescFn: stats.ContainerResourceSampleSort(types.ContainerSortNetworkRate, true),
 			},
 		},
 		FilterAccessors: []pagination.FilterAccessor[types.ContainerSummary]{

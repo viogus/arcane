@@ -46,9 +46,9 @@
 {#snippet metadata(entry: ProjectRevision)}
 	<span class="flex min-w-0 flex-col gap-1 text-left text-sm">
 		<time datetime={entry.createdAt} class="font-medium">{formatDateTimeShort(entry.createdAt)}</time>
-		<span class="text-xs break-words text-muted-foreground"
-			>{m.replaced_by({ actor: entry.createdBy, source: sources[entry.source] })}</span
-		>
+		<span class="text-xs break-words text-muted-foreground">
+			{m.replaced_by({ actor: entry.createdBy, source: sources[entry.source] })}
+		</span>
 	</span>
 {/snippet}
 
@@ -78,8 +78,8 @@
 		{#if revision.isError}
 			<p role="alert" class="text-sm text-destructive">{extractApiErrorMessage(revision.error)}</p>
 		{:else if revision.data}
-			{@const detail = revision.data}
-			{@const overrideName = detail.overrideFileName ?? project.overrideFileName}
+			{const detail = $derived(revision.data)}
+			{const overrideName = $derived(detail.overrideFileName ?? project.overrideFileName)}
 			<div class="my-3">{@render metadata(detail)}</div>
 			{#if canRestore && !detail.restoreSupported}
 				<p class="mb-3 text-sm text-warning">{m.incompatible_compose_files()}</p>
@@ -109,7 +109,7 @@
 		{#if history.isError}
 			<p role="alert" class="text-sm text-destructive">{extractApiErrorMessage(history.error)}</p>
 		{:else if history.data}
-			{@const total = history.data.pagination.totalPages}
+			{const total = $derived(history.data.pagination.totalPages)}
 			<ul class="divide-y border-y">
 				{#each history.data.data as entry (entry.id)}
 					<li>
@@ -151,13 +151,15 @@
 			<p role="status">{m.common_loading()}</p>
 		{/if}
 		<p class="py-3 text-xs text-muted-foreground">
-			{project.composeHistoryLimit ? m.versions_retained({ count: project.composeHistoryLimit }) : m.version_history_paused()}
+			{project.composeHistoryLimit
+				? m.versions_retained({ count: project.composeHistoryLimit })
+				: m.version_history_paused()}
 		</p>
 	{/if}
 	{#snippet footer()}
 		<ArcaneButton action="cancel" onclick={() => (open = false)} />
 		{#if canRestore && selectedId && revision.data?.restoreSupported && !revision.isError}
-			{@const detail = revision.data}
+			{const detail = $derived(revision.data)}
 			<ArcaneButton
 				action="base"
 				tone="outline-primary"

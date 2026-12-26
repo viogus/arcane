@@ -16,18 +16,17 @@
 		type ColumnSpec,
 		type MobileFieldVisibility
 	} from '#lib/components/arcane-table/index.js';
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
 	import ImageReleaseNotesDialog from '#lib/components/dialogs/image-release-notes-dialog.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import ResourceName from '#lib/components/resource-name.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { ContainersIcon, UpdateIcon, EyeOffIcon, EyeOnIcon, FileTextIcon } from '#lib/icons/index.js';
+	import { ContainersIcon, UpdateIcon, EyeOffIcon, EyeOnIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { refetchEnvironmentSettings } from '#lib/query/environments.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { containerService } from '#lib/services/container-service.js';
-	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
+	import type { Activity } from '#lib/types/activity.js';
 	import type { PaginatedWithCounts } from '#lib/types/base.js';
 	import type { ContainerPaginatedResponse, ContainerSummary } from '#lib/types/container.js';
 	import type { ImageUpdateInfo } from '#lib/types/image.js';
@@ -36,15 +35,15 @@
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { bulkConfirmAndRun } from '#lib/utils/bulk-actions.js';
-	import { confirmAndUpdateContainer } from '#lib/utils/container-actions.js';
+	import { bulkContainerUpdateOptions, confirmAndUpdateContainer } from '#lib/utils/container-actions.js';
 	import { AUTO_UPDATE_LABEL, UPDATE_CHECK_LABEL, autoUpdateLabelControl } from '#lib/utils/container-auto-update.js';
-	import { createContainerUpdateActivityTracker } from '#lib/utils/container-update-activities.js';
-	import { hasShownPermission, listScopes, rowKey, type EnvironmentPage, type EnvironmentRow } from '#lib/utils/environments.js';
+	import { hasShownPermission, rowKey, type EnvironmentPage, type EnvironmentRow } from '#lib/utils/environments.js';
 	import { blockedUpdateTitle, formatImageUpdateCheckedAt, formatImageUpdateValue } from '#lib/utils/image-updates.js';
 	import { quadletUnitHref } from '#lib/utils/podman.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	import { getContainerDisplayName } from '../../containers/container-table.helpers';
+	import UpdateRowActions from './update-row-actions.svelte';
 
 	type ContainerRow = EnvironmentRow<ContainerSummary>;
 	type ContainerUpdateRow = {
@@ -78,40 +77,28 @@
 		requestOptions: SearchPaginationSortRequest;
 		onRetry: () => Promise<unknown>;
 		onAutoUpdateChanged?: () => Promise<unknown> | unknown;
+		onActivityAccepted: (activity: Activity) => void;
 	}
 
-	let { containers, requestOptions = $bindable(), onRetry, onAutoUpdateChanged }: Props = $props();
+	let { containers, requestOptions = $bindable(), onRetry, onAutoUpdateChanged, onActivityAccepted }: Props = $props();
 
-	let selectedIds = $state<string[]>([]);
-	let mobileFieldVisibility = $state<MobileFieldVisibility>({});
-	let updatingContainerIds = $state<Record<string, boolean>>({});
-	let togglingAutoUpdateIds = $state<Record<string, boolean>>({});
+	let selectedIds = $derived.by<string[]>(() => {
+		void environmentStore.shownKey;
+		return [];
+	});
+	let mobileFieldVisibility = $state.raw<MobileFieldVisibility>({});
+	let updatingContainerIds = $state.raw<Record<string, boolean>>({});
+	let togglingAutoUpdateIds = $state.raw<Record<string, boolean>>({});
 	let bulkUpdating = $state(false);
-	let releaseNotesTarget = $state<ContainerUpdateRow | null>(null);
+	let releaseNotesTarget = $state.raw<ContainerUpdateRow | null>(null);
 	let releaseNotesOpen = $state(false);
 	let updateTableMounted = false;
 	const queryClient = useQueryClient();
 	const scope = $derived(environmentStore.shownKey);
-	const updateActivities = createContainerUpdateActivityTracker(
-		() => environmentStore.shown.map((env) => env.id),
-		() => {
-			if (!updateTableMounted) return;
-			void refreshRows();
-			// Compose containers also drive the project update badges.
-			for (const listScope of listScopes(environmentStore.shown.map((env) => env.id))) {
-				void queryClient.invalidateQueries({ queryKey: queryKeys.projects.listPrefix(listScope) });
-			}
-			for (const env of environmentStore.shown) {
-				void queryClient.invalidateQueries({ queryKey: queryKeys.projects.environment(env.id) });
-			}
-		}
-	);
 	onMount(() => {
 		updateTableMounted = true;
-		const unsubscribe = activityStore.subscribeActivities(updateActivities.observe);
 		return () => {
 			updateTableMounted = false;
-			unsubscribe();
 		};
 	});
 
@@ -196,7 +183,7 @@
 			},
 			onRefresh: () => (updateTableMounted ? refreshRows() : undefined),
 			onAccepted: (activity) => {
-				if (updateTableMounted) updateActivities.accept(activity);
+				if (updateTableMounted) onActivityAccepted(activity);
 			}
 		});
 	}
@@ -239,17 +226,9 @@
 			title: m.updates_bulk_update_confirm_title({ count: ids.length }),
 			message: m.updates_bulk_update_confirm_message({ count: ids.length }),
 			confirmLabel: m.common_update(),
-			runInEnvironment: (id, environmentId) => containerService.updateContainer(id, environmentId),
-			messages: {
-				success: (count) => m.containers_bulk_update_accepted({ count }),
-				partial: (success, total, failed) => m.containers_bulk_update_accept_partial({ success, total, failed }),
-				failure: () => m.containers_bulk_update_accept_failed()
-			},
-			acceptanceOnly: true,
-			activityLink: hasShownPermission('activities:read'),
-			onItemSuccess: (_id, activity) => {
-				if (updateTableMounted) updateActivities.accept(activity);
-			},
+			...bulkContainerUpdateOptions((activity) => {
+				if (updateTableMounted) onActivityAccepted(activity);
+			}),
 			setLoading: (loading) => (bulkUpdating = loading),
 			onComplete: () => (updateTableMounted && updateScope === scope && !tracksActivities ? refreshRows() : undefined),
 			clearSelection: () => (selectedIds = [])
@@ -329,7 +308,7 @@
 		class="size-7"
 		icon={item.autoUpdateDisabled ? EyeOnIcon : EyeOffIcon}
 		customLabel={item.autoUpdateDisabled ? m.updates_enable_auto_update() : m.updates_disable_auto_update()}
-		title={item.lockReason ? undefined : item.autoUpdateTitle}
+		title={item.lockReason ?? item.autoUpdateTitle}
 		disabled={!!item.lockReason}
 		loading={!!togglingAutoUpdateIds[rowKey(item)]}
 		onclick={() => handleToggleAutoUpdate(item)}
@@ -337,60 +316,22 @@
 {/snippet}
 
 {#snippet RowActions({ item }: { item: ContainerUpdateRow })}
-	<IfPermitted perm={['image-updates:read', 'image-updates:apply', 'containers:autoupdate']} envId={item.environmentId}>
-		<div class="flex items-center justify-end gap-1">
-			{#if item.updateInfo?.hasUpdate}
-				<IfPermitted perm="image-updates:read" envId={item.environmentId}>
-					<ArcaneButton
-						action="base"
-						tone="ghost"
-						size="icon"
-						class="size-7"
-						icon={FileTextIcon}
-						customLabel={m.image_update_release_notes_button()}
-						title={m.image_update_release_notes_button()}
-						onclick={() => {
-							releaseNotesTarget = item;
-							releaseNotesOpen = true;
-						}}
-					/>
-				</IfPermitted>
-			{/if}
-
-			<IfPermitted perm="image-updates:apply" envId={item.environmentId}>
-				<ArcaneButton
-					action="base"
-					tone="ghost"
-					size="icon"
-					class="size-7"
-					icon={UpdateIcon}
-					customLabel={m.update_container()}
-					title={m.update_container()}
-					loading={!!updatingContainerIds[rowKey(item)]}
-					onclick={() => handleUpdateContainer(item.container)}
-				/>
-			</IfPermitted>
-
-			<IfPermitted perm="containers:autoupdate" envId={item.environmentId}>
-				{#if item.lockReason}
-					<!-- A disabled button takes no pointer or focus, so the focusable trigger carries the lock reason. -->
-					<ArcaneTooltip.Root>
-						<ArcaneTooltip.Trigger
-							disabledChild
-							aria-label={item.autoUpdateDisabled ? m.updates_enable_auto_update() : m.updates_disable_auto_update()}
-						>
-							{@render AutoUpdateButton({ item })}
-						</ArcaneTooltip.Trigger>
-						<ArcaneTooltip.Content>
-							<p class="max-w-xs text-xs break-words">{item.lockReason}</p>
-						</ArcaneTooltip.Content>
-					</ArcaneTooltip.Root>
-				{:else}
-					{@render AutoUpdateButton({ item })}
-				{/if}
-			</IfPermitted>
-		</div>
-	</IfPermitted>
+	<UpdateRowActions
+		environmentId={item.environmentId}
+		hasReleaseNotes={!!item.updateInfo?.hasUpdate}
+		onReleaseNotes={() => {
+			releaseNotesTarget = item;
+			releaseNotesOpen = true;
+		}}
+		updateLabel={m.update_container()}
+		updating={!!updatingContainerIds[rowKey(item)]}
+		onUpdate={() => handleUpdateContainer(item.container)}
+		extraPermissions={['containers:autoupdate']}
+	>
+		<IfPermitted perm="containers:autoupdate" envId={item.environmentId}>
+			{@render AutoUpdateButton({ item })}
+		</IfPermitted>
+	</UpdateRowActions>
 {/snippet}
 
 {#snippet ContainerUpdatesMobileCard({ item }: { item: ContainerUpdateRow })}
@@ -425,7 +366,8 @@
 		href={(item: ContainerUpdateRow) =>
 			resolve(`/(app)/containers/[containerId]?env=${encodeURIComponent(item.environmentId)}`, {
 				containerId: item.containerId
-			})}
+			})
+		}
 	/>
 {/snippet}
 
@@ -450,7 +392,9 @@
 		bind:open={releaseNotesOpen}
 		environmentId={releaseNotesTarget.environmentId}
 		imageRef={releaseNotesTarget.imageRef}
-		version={releaseNotesTarget.updateInfo?.updateType === 'tag' ? releaseNotesTarget.updateInfo.latestVersion : undefined}
+		version={
+			releaseNotesTarget.updateInfo?.updateType === 'tag' ? releaseNotesTarget.updateInfo.latestVersion : undefined
+		}
 		digest={releaseNotesTarget.updateInfo?.latestDigest}
 	/>
 {/if}

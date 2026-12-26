@@ -1,5 +1,4 @@
-import type { AvatarRootProps, DialogContentProps, WithChildren, WithoutChild, WithoutChildren } from 'bits-ui';
-import type { Snippet } from 'svelte';
+import type { DialogContentProps, WithChildren, WithoutChildren } from 'bits-ui';
 import type { CropperProps } from 'svelte-easy-crop';
 import type { HTMLAttributes, HTMLButtonAttributes, HTMLInputAttributes } from 'svelte/elements';
 
@@ -21,16 +20,12 @@ export type ImageCropperControlsWithoutHTML = WithChildren<{
 	ref?: HTMLDivElement | null;
 }>;
 
-export type ImageCropperControlsProps = ImageCropperControlsWithoutHTML & WithoutChildren<HTMLAttributes<HTMLDivElement>>;
-
-export type ImageCropperPreviewPropsWithoutHTML = {
-	child?: Snippet<[{ src: string }]>;
-};
-
-export type ImageCropperPreviewProps = ImageCropperPreviewPropsWithoutHTML & WithoutChild<AvatarRootProps>;
+export type ImageCropperControlsProps = ImageCropperControlsWithoutHTML &
+	WithoutChildren<HTMLAttributes<HTMLDivElement>>;
 
 export type ImageCropperUploadTriggerPropsWithoutHTML = WithChildren<{
 	ref?: HTMLButtonElement | null;
 }>;
 
-export type ImageCropperUploadTriggerProps = ImageCropperUploadTriggerPropsWithoutHTML & WithoutChildren<HTMLButtonAttributes>;
+export type ImageCropperUploadTriggerProps = ImageCropperUploadTriggerPropsWithoutHTML &
+	WithoutChildren<HTMLButtonAttributes>;

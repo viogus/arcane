@@ -1,6 +1,8 @@
 import path from 'node:path';
+
 import { devices } from 'playwright';
 import { defineConfig } from 'vite-plus';
+
 import { authStateFile, reportDirectory } from './utils/report';
 
 const ci = !!process.env.CI;
@@ -10,13 +12,23 @@ const shared = {
 	retry: ci ? 2 : 0
 };
 const chromiumContext = {
-	contextOptions: { ...devices['Desktop Chrome'], storageState: authStateFile }
+	contextOptions: {
+		...devices['Desktop Chrome'],
+		reducedMotion: 'reduce' as const,
+		storageState: authStateFile
+	}
 };
 // Specs grouped into later phases to avoid cross-file Docker count, remote-agent, or global-state races.
-const group1Specs = ['spec/projects.spec.ts', 'spec/backups.spec.ts'];
-const group2Specs = ['spec/containers.spec.ts', 'spec/customize.spec.ts'];
-const group3Specs = ['spec/environments.spec.ts', 'spec/permissions.spec.ts'];
-const group4Specs = ['spec/backup-restore.spec.ts'];
+const resourceSpecs = [
+	'spec/projects.spec.ts',
+	'spec/restore/project.spec.ts',
+	'spec/backups.spec.ts',
+	'spec/restore/volume.spec.ts',
+	'spec/containers.spec.ts',
+	'spec/customize.spec.ts'
+];
+const agentSpecs = ['spec/environments.spec.ts', 'spec/permissions.spec.ts'];
+const systemRestoreSpecs = ['spec/restore/system.spec.ts'];
 const responsive = {
 	...shared,
 	include: ['spec/responsive.spec.ts'],
@@ -33,7 +45,7 @@ export default defineConfig({
 			'./setup/gitops.setup.ts'
 		],
 		fileParallelism: true,
-		maxWorkers: 3,
+		maxWorkers: 5,
 		allowOnly: !ci,
 		bail: ci ? 20 : 0,
 		reporters: [
@@ -43,10 +55,7 @@ export default defineConfig({
 			[
 				'junit',
 				{
-					outputFile: path.join(
-						reportDirectory,
-						path.basename(process.env.E2E_JUNIT_OUTPUT_FILE || 'junit.xml')
-					)
+					outputFile: path.join(reportDirectory, path.basename(process.env.E2E_JUNIT_OUTPUT_FILE || 'junit.xml'))
 				}
 			],
 			...(ci ? ['github-actions', './utils/flaky-reporter.ts'] : [])
@@ -61,10 +70,9 @@ export default defineConfig({
 						'spec/cli.spec.ts',
 						'spec/responsive.spec.ts',
 						'spec/accessibility.spec.ts',
-						...group1Specs,
-						...group2Specs,
-						...group3Specs,
-						...group4Specs
+						...resourceSpecs,
+						...agentSpecs,
+						...systemRestoreSpecs
 					],
 					sequence: { groupOrder: 0 },
 					provide: chromiumContext
@@ -73,8 +81,8 @@ export default defineConfig({
 			{
 				test: {
 					...shared,
-					name: 'chromium-projects',
-					include: group1Specs,
+					name: 'chromium-resources',
+					include: resourceSpecs,
 					sequence: { groupOrder: 1 },
 					provide: chromiumContext
 				}
@@ -82,8 +90,8 @@ export default defineConfig({
 			{
 				test: {
 					...shared,
-					name: 'chromium-lifecycle',
-					include: group2Specs,
+					name: 'chromium-agents',
+					include: agentSpecs,
 					sequence: { groupOrder: 2 },
 					provide: chromiumContext
 				}
@@ -91,18 +99,9 @@ export default defineConfig({
 			{
 				test: {
 					...shared,
-					name: 'chromium-agents',
-					include: group3Specs,
-					sequence: { groupOrder: 3 },
-					provide: chromiumContext
-				}
-			},
-			{
-				test: {
-					...shared,
 					name: 'chromium-restore',
-					include: group4Specs,
-					sequence: { groupOrder: 4 },
+					include: systemRestoreSpecs,
+					sequence: { groupOrder: 3 },
 					provide: chromiumContext
 				}
 			},

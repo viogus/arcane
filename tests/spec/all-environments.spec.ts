@@ -64,10 +64,7 @@ async function withPreferences(
 	};
 	const applyPrefs = (user: { preferences?: Preferences }) => ({
 		...user,
-		preferences: mergePrefs(
-			mergePrefs({ ...user.preferences, tablePreferences: {} }, localPrefs),
-			preferences()
-		)
+		preferences: mergePrefs(mergePrefs({ ...user.preferences, tablePreferences: {} }, localPrefs), preferences())
 	});
 
 	await page.route(/\/api\/auth\/(?:me|bootstrap)(?:\?.*)?$/, async (route) => {
@@ -118,9 +115,7 @@ async function mockRemoteEnvironment(page: Page, preferences: Preferences = {}) 
 	// The merged request names the current environment first, which is the remote one when the
 	// spec selects it, so match either order.
 	await page.route(
-		new RegExp(
-			`/api/agents/(?:0|${remoteEnvironment.id})(?:,|%2C)(?:0|${remoteEnvironment.id})/containers(?:\\?.*)?$`
-		),
+		new RegExp(`/api/agents/(?:0|${remoteEnvironment.id})(?:,|%2C)(?:0|${remoteEnvironment.id})/containers(?:\\?.*)?$`),
 		async (route) => {
 			const url = new URL(route.request().url());
 			const query = new URLSearchParams(url.search);
@@ -158,16 +153,14 @@ async function mockRemoteEnvironment(page: Page, preferences: Preferences = {}) 
 			});
 		}
 	);
-	await page.route(
-		new RegExp(`/api/agents/${remoteEnvironment.id}/containers(?:\\?.*)?$`),
-		(route) =>
-			route.fulfill({
-				json: paginated([remoteContainer], {
-					runningContainers: 0,
-					stoppedContainers: 1,
-					totalContainers: 1
-				})
+	await page.route(new RegExp(`/api/agents/${remoteEnvironment.id}/containers(?:\\?.*)?$`), (route) =>
+		route.fulfill({
+			json: paginated([remoteContainer], {
+				runningContainers: 0,
+				stoppedContainers: 1,
+				totalContainers: 1
 			})
+		})
 	);
 	return remote;
 }
@@ -185,6 +178,10 @@ test.describe('All environments', () => {
 		);
 
 		await page.goto('/account?tab=preferences');
+		const agents = page
+			.getByRole('navigation', { name: 'Settings', exact: true })
+			.getByRole('button', { name: 'Agents', exact: true });
+		await agents.click();
 		const labelStyle = page.locator('#account-environment-label-style');
 		await expect(labelStyle).toContainText('Name');
 
@@ -193,12 +190,11 @@ test.describe('All environments', () => {
 		await expect.poll(() => saved.environmentLabelStyle).toBe('dot');
 
 		await page.reload();
-		await expect(page.locator('#account-environment-label-style')).toContainText('Color dot');
+		await agents.click();
+		await expect(labelStyle).toContainText('Color dot');
 	});
 
-	test('lists rows from every environment and links details to their environment', async ({
-		page
-	}) => {
+	test('lists rows from every environment and links details to their environment', async ({ page }) => {
 		await mockRemoteEnvironment(page);
 
 		await page.goto('/containers');
@@ -220,16 +216,13 @@ test.describe('All environments', () => {
 
 		const listRequests: string[] = [];
 		page.on('request', (request) => {
-			if (/\/api\/agents\/[^/]+\/containers(?:\?.*)?$/.test(request.url()))
-				listRequests.push(request.url());
+			if (/\/api\/agents\/[^/]+\/containers(?:\?.*)?$/.test(request.url())) listRequests.push(request.url());
 		});
 		await page.getByTestId('facet-agent-trigger').click();
 		await page.getByTestId(`facet-agent-option-${remoteEnvironment.id}`).click();
 
 		await expect.poll(() => listRequests.length).toBeGreaterThan(0);
-		expect(listRequests.every((url) => url.includes(`/api/agents/${remoteEnvironment.id}/`))).toBe(
-			true
-		);
+		expect(listRequests.every((url) => url.includes(`/api/agents/${remoteEnvironment.id}/`))).toBe(true);
 		expect(listRequests.some((url) => /[?&]environment=/.test(url))).toBe(false);
 		await expect(page.getByRole('row').filter({ hasText: 'remote-preview-web' })).toBeVisible();
 	});
@@ -241,9 +234,7 @@ test.describe('All environments', () => {
 		await page.goto('/containers');
 		const indicator = page.getByRole('button', { name: '1 unavailable', exact: true });
 		await indicator.click();
-		const issues = page
-			.locator('[data-slot="popover-content"]')
-			.filter({ hasText: remoteEnvironment.name });
+		const issues = page.locator('[data-slot="popover-content"]').filter({ hasText: remoteEnvironment.name });
 		await expect(issues).toContainText('remote unavailable');
 		await expect(page.getByRole('row').filter({ hasText: 'remote-preview-web' })).toHaveCount(0);
 
@@ -254,9 +245,7 @@ test.describe('All environments', () => {
 		await expect(indicator).toHaveCount(0);
 	});
 
-	test('the build history popup warns when an agent fails and no builds are returned', async ({
-		page
-	}) => {
+	test('the build history popup warns when an agent fails and no builds are returned', async ({ page }) => {
 		await mockRemoteEnvironment(page);
 		// The merged request names the current environment first, and any extra agent rewrites the scope,
 		// so match the agent-scoped builds list instead of the environment ids in its path.
@@ -274,9 +263,7 @@ test.describe('All environments', () => {
 		await page.goto('/images/builds');
 		await page.getByRole('button', { name: 'Build History', exact: true }).click();
 		const menu = page.getByRole('menu');
-		await expect(menu.getByRole('alert')).toContainText(
-			`${remoteEnvironment.name} (remote unavailable)`
-		);
+		await expect(menu.getByRole('alert')).toContainText(`${remoteEnvironment.name} (remote unavailable)`);
 		await expect(menu.getByText('No builds yet', { exact: true })).toHaveCount(0);
 	});
 
@@ -296,8 +283,7 @@ test.describe('All environments', () => {
 		await mockRemoteEnvironment(page);
 		const listRequests: string[] = [];
 		page.on('request', (request) => {
-			if (/\/api\/agents\/[^/]+\/containers(?:\?.*)?$/.test(request.url()))
-				listRequests.push(request.url());
+			if (/\/api\/agents\/[^/]+\/containers(?:\?.*)?$/.test(request.url())) listRequests.push(request.url());
 		});
 
 		await page.goto('/containers');
@@ -305,9 +291,7 @@ test.describe('All environments', () => {
 		await sortByColumn(page, 'Agent', 'desc');
 
 		await expect(page.getByRole('row').nth(1)).toContainText(remoteEnvironment.name);
-		expect(
-			listRequests.some((url) => /[?&]sort=environment/.test(url) && /[?&]order=desc/.test(url))
-		).toBe(true);
+		expect(listRequests.some((url) => /[?&]sort=environment/.test(url) && /[?&]order=desc/.test(url))).toBe(true);
 	});
 
 	test('the dot label style shows the environment name on hover', async ({ page }) => {

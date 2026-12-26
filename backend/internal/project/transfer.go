@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/containerd/errdefs"
+
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyNetwork "github.com/moby/moby/api/types/network"
 	mobyClient "github.com/moby/moby/client"
@@ -72,6 +73,9 @@ func (e localTransferEnvironment) Volume(ctx context.Context, name string) (type
 }
 
 func (e localTransferEnvironment) Network(ctx context.Context, name string) (types.NetworkInspect, bool, error) {
+	if common.HasDotSegment(name) {
+		return types.NetworkInspect{}, false, nil
+	}
 	dockerClient, err := e.projects.dockerService.GetClient(ctx)
 	if err != nil {
 		return types.NetworkInspect{}, false, err

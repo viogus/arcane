@@ -7,7 +7,12 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { cn } from '#lib/utils.js';
 
-	import { sortAttentionItems, type AttentionItem, type AttentionSeverity, type AttentionSort } from '../overview.helpers';
+	import {
+		sortAttentionItems,
+		type AttentionItem,
+		type AttentionSeverity,
+		type AttentionSort
+	} from '../overview.helpers';
 	import DashboardPanel from './dashboard-panel.svelte';
 
 	let {
@@ -63,22 +68,24 @@
 					<span class={cn('mt-1.5 size-2 shrink-0 rounded-full', severityDotClass[item.severity])}></span>
 					<span class="min-w-0 space-y-1">
 						<span class="flex min-w-0 items-center gap-1.5">
-							<span class="line-clamp-2 text-sm font-medium wrap-break-word sm:line-clamp-1" title={item.fullId}
-								>{item.title}</span
-							>
+							<span class="line-clamp-2 text-sm font-medium wrap-break-word sm:line-clamp-1" title={item.fullId}>
+								{item.title}
+							</span>
 							{#if item.count && item.count > 1}
 								<Badge variant="gray" size="xs">{m.times_count({ count: item.count })}</Badge>
 							{/if}
 						</span>
 						<EnvironmentCell value={item.environmentId} />
 						{#if item.detail}
-							<span class="block text-xs wrap-break-word whitespace-normal text-muted-foreground sm:truncate">{item.detail}</span>
+							<span class="block text-xs wrap-break-word whitespace-normal text-muted-foreground sm:truncate">
+								{item.detail}
+							</span>
 						{/if}
 					</span>
 					{#if item.target.kind === 'link'}
-						<a href={item.target.href} class="touch-hit relative text-sm font-medium text-primary-text hover:underline"
-							>{item.actionLabel}</a
-						>
+						<a href={item.target.href} class="touch-hit relative text-sm font-medium text-primary-text hover:underline">
+							{item.actionLabel}
+						</a>
 					{:else}
 						<button
 							type="button"

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+
 	mobyStdCopy "github.com/moby/moby/api/pkg/stdcopy"
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
@@ -22,10 +23,10 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/capture"
 	"kit.getarcane.app/docker"
 
+	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	"getarcane.dev/arcane/v3/pkg/paths"
@@ -135,6 +136,9 @@ func (s *Service) RunScript(
 	actor types.Actor,
 ) (stdoutContent, stderrContent string, exitCode int64, err error) {
 	// Pull a missing runner image through the image service so credentials and the pull timeout apply.
+	if common.HasDotSegment(runnerImage) {
+		return "", "", 0, common.ErrDotSegmentReference
+	}
 	if _, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutProject, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return dockerClient.ImageInspect(ctx, runnerImage)
 	}); inspectErr != nil {
@@ -298,7 +302,7 @@ func ValidateScriptPath(ctx context.Context, projectPath, scriptPath string) err
 		return fmt.Errorf("script path %q escapes project directory", scriptPath)
 	}
 
-	entry, err := acfs.Root{Path: absProject}.Stat(ctx, "/"+filepath.ToSlash(scriptPath), acfstypes.StatOptions{})
+	entry, err := acfs.Root{Path: absProject}.Stat(ctx, "/"+filepath.ToSlash(scriptPath), acfs.StatOptions{})
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			// The runner image's user may read a path Arcane's uid cannot traverse (#3373); let the run surface real problems.

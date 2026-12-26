@@ -4,6 +4,7 @@
 	import * as Checkbox from '#lib/components/ui/checkbox/index.js';
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import { ArrowDownIcon, ArrowRightIcon, FileTextIcon, FolderOpenIcon, LockIcon } from '#lib/icons/index.js';
+	import { m } from '#lib/paraglide/messages.js';
 	import { cn } from '#lib/utils.js';
 
 	let {
@@ -24,7 +25,6 @@
 		expandLabel,
 		collapseLabel,
 		lockedLabel,
-		pendingLabel,
 		onToggle,
 		onActivate,
 		onCheckedChange,
@@ -47,7 +47,6 @@
 		expandLabel: string;
 		collapseLabel: string;
 		lockedLabel?: string;
-		pendingLabel?: string;
 		onToggle?: () => void;
 		onActivate?: () => void;
 		onCheckedChange?: (checked: boolean) => void;
@@ -60,7 +59,7 @@
 		'group flex min-h-8 w-full items-center gap-1.5 rounded-lg pr-2 pl-(--indent) text-xs-plus transition-colors',
 		selected ? 'bg-foreground/7' : 'hover:bg-foreground/4'
 	)}
-	style={`--indent: ${0.5 + depth * 1}rem`}
+	style:--indent="{0.5 + depth}rem"
 	data-path={path}
 	data-directory={isDirectory}
 >
@@ -110,12 +109,17 @@
 		{/if}
 		<span class="min-w-0 flex-1 truncate">{name}</span>
 		{#if pending}
-			<span class="size-1.5 shrink-0 rounded-full bg-primary" role="img" aria-label={pendingLabel} title={pendingLabel}></span>
+			<span
+				class="size-1.5 shrink-0 rounded-full bg-primary"
+				role="img"
+				aria-label={m.common_unsaved_changes()}
+				title={m.common_unsaved_changes()}
+			></span>
 		{/if}
 	</button>
 
 	{#if locked}
-		<LockIcon class="mx-1 size-3.5 shrink-0 text-muted-foreground" aria-label={lockedLabel} />
+		<LockIcon class="mx-1 size-3.5 shrink-0 text-muted-foreground" aria-hidden={false} aria-label={lockedLabel} />
 	{/if}
 	{@render trailing?.()}
 </div>

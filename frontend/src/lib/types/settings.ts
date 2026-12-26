@@ -12,7 +12,10 @@ export type Settings = {
 	followProjectSymlinks: boolean;
 	swarmStackSourcesDirectory: string;
 	diskUsagePath: string;
+	dashboardDiskWarningPercent: number;
+	dashboardDiskCriticalPercent: number;
 	autoUpdate: boolean;
+	pruneAfterUpdating?: boolean;
 	autoUpdateInterval: number;
 	autoUpdateDelay?: number;
 	autoUpdateMode?: 'exclude' | 'include';
@@ -58,6 +61,8 @@ export type Settings = {
 	vulnerabilityScanEnabled?: boolean;
 	featureVulnerabilityManagementEnabled?: boolean;
 	featureSwarmEnabled?: boolean;
+	dockerDiskUsageEnabled?: boolean;
+	containerStatsEnabled?: boolean;
 	vulnerabilityScanInterval?: number;
 	autoHealEnabled?: boolean;
 	autoHealMode?: 'exclude' | 'include';
@@ -98,6 +103,8 @@ export type Settings = {
 	authPasswordRequireSymbol: boolean;
 	hstsEnabled: boolean;
 	toolsImageRegistry: 'ghcr.io' | 'docker.io';
+	toolsImageVersion: string;
+	toolsImageAlwaysPull: boolean;
 	updateCheckRegistry: UpdateCheckRegistry;
 	trivyDbRegistry: 'ghcr.io' | 'docker.io';
 	trivyNetwork: string;
@@ -161,6 +168,9 @@ export type Settings = {
 	ldapAttributeGroupName: string;
 	ldapSoftDeleteUsers: boolean;
 	ldapSyncInterval: string;
+	scimEnabled: boolean;
+	providerRefreshEnabled?: boolean;
+	providerRefreshInterval?: string;
 
 	dockerApiTimeout: number;
 	dockerImagePullTimeout: number;
@@ -184,6 +194,9 @@ export type Settings = {
 	agentTunnelStreamWindowMb?: number;
 	buildProvider: 'local' | 'depot';
 	buildsDirectory: string;
+	buildDefaultPlatforms?: string;
+	buildDefaultPull?: boolean;
+	buildDefaultNoCache?: boolean;
 	buildTimeout: number;
 	// Missing on agents that predate the setting.
 	buildHistoryRetentionDays?: number;

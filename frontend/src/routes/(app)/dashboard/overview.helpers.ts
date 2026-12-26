@@ -12,6 +12,7 @@ import type { Event } from '#lib/types/event.js';
 import type { ImageUsageCounts } from '#lib/types/image.js';
 import type { JobStatus } from '#lib/types/jobschedule.js';
 import type { RunStatus } from '#lib/types/scheduler.js';
+import type { Settings } from '#lib/types/settings.js';
 import type { SystemDiskUsage, SystemStats } from '#lib/types/system.js';
 import type { DashboardEnvironmentOverview } from '#lib/types/ui/dashboard.js';
 import type { VersionInfo } from '#lib/types/version.js';
@@ -27,7 +28,13 @@ export function shouldLoadEnvironment(environment: Environment): boolean {
 export function createBaseEnvironmentOverview(environment: Environment): DashboardEnvironmentOverview {
 	return {
 		environment,
-		containers: { runningContainers: 0, stoppedContainers: 0, totalContainers: 0, unhealthyContainers: 0, updatesAvailable: 0 },
+		containers: {
+			runningContainers: 0,
+			stoppedContainers: 0,
+			totalContainers: 0,
+			unhealthyContainers: 0,
+			updatesAvailable: 0
+		},
 		imageUsageCounts: { imagesInuse: 0, imagesUnused: 0, totalImages: 0, totalImageSize: 0 },
 		updates: 0,
 		vulnerabilities: 0
@@ -44,7 +51,7 @@ export function getRoleBadge(environment: Environment): { text: string; variant:
 	return { text: m.agent(), variant: 'gray' };
 }
 
-export function getResolvedStatusLabel(environment: Environment): string {
+function getResolvedStatusLabel(environment: Environment): string {
 	switch (resolveEnvironmentStatus(environment)) {
 		case 'online':
 			return m.common_online();
@@ -82,8 +89,10 @@ export function getAgentConnectionStateLabel(environment: Environment): string {
 }
 
 function getActivityLabelAndValue(environment: Environment): { label: string; raw: string } | null {
-	if (environment.lastHeartbeat) return { label: m.environments_agent_last_heartbeat_label(), raw: environment.lastHeartbeat };
-	if (environment.connectedAt) return { label: m.environments_agent_connected_since_label(), raw: environment.connectedAt };
+	if (environment.lastHeartbeat)
+		return { label: m.environments_agent_last_heartbeat_label(), raw: environment.lastHeartbeat };
+	if (environment.connectedAt)
+		return { label: m.environments_agent_connected_since_label(), raw: environment.connectedAt };
 	if (environment.lastSeen) return { label: m.dashboard_all_last_seen(), raw: environment.lastSeen };
 	return null;
 }
@@ -99,7 +108,11 @@ export function getActivityMeta(environment: Environment): { label: string; valu
 	if (!labelAndValue?.raw) return { label: m.activity(), value: m.common_never(), title: m.common_never() };
 	const parsed = parseInstant(labelAndValue.raw);
 	if (!parsed) return { label: labelAndValue.label, value: m.common_unknown(), title: m.common_unknown() };
-	return { label: labelAndValue.label, value: formatRelativeTime(parsed), title: formatDateTime(parsed) };
+	return {
+		label: labelAndValue.label,
+		value: formatRelativeTime(parsed, { past: true }),
+		title: formatDateTime(parsed)
+	};
 }
 
 export function formatPercent(value: number | null | undefined): string {
@@ -182,7 +195,7 @@ export interface AttentionItem {
 	environmentId: string;
 	title: string;
 	detail: string;
-	timestamp: string | null;
+	timestamp: string | Temporal.Instant | null;
 	actionLabel: string;
 	target: AttentionTarget;
 	count?: number;
@@ -204,6 +217,7 @@ export interface EnvironmentJob {
 export interface EnvironmentEvent {
 	environmentId: string;
 	event: Event;
+	at: Temporal.Instant;
 }
 
 export interface DiskPressure {
@@ -218,6 +232,8 @@ export interface AttentionSources {
 	events: EnvironmentEvent[];
 	findings: EnvironmentRow<RiskFinding>[];
 	disk: ReadonlyMap<string, DiskPressure>;
+	/** Each environment's settings once known; disk items wait for them, and unset thresholds use the defaults. */
+	settings: ReadonlyMap<string, Partial<Settings>>;
 	jobs: EnvironmentJob[];
 	activityGroups: CollapsedActivity[];
 	expiringApiKeys: ApiKey[];
@@ -250,18 +266,40 @@ function failedJobHref(environmentId: string, jobId: string): string {
 	return resolve(`/(app)/agents/[id]?tab=history&job=${encodeURIComponent(jobId)}`, { id: environmentId });
 }
 
+function isBatchImageCheck(activity: Activity): boolean {
+	return activity.type === 'image_update_check' && activity.resourceType === 'images';
+}
+
+/** Tells apart operations that share a type and resource: a project's jobs, and check-all from partial image checks. */
+function activityScope(activity: Activity): string {
+	if (activity.type === 'project_job_run') {
+		const job = activity.metadata?.['job'];
+		return typeof job === 'string' ? job : '';
+	}
+	if (isBatchImageCheck(activity) && activity.metadata?.['all'] === true) return 'all';
+	return '';
+}
+
+function activityGroupKey(activity: Activity, status = activity.status, scope = activityScope(activity)): string {
+	return [
+		activity.type,
+		activity.resourceType ?? '',
+		activity.resourceId || activity.resourceName || '',
+		scope,
+		status,
+		activity.sourceEnvironmentId || activity.environmentId
+	].join('|');
+}
+
 export function collapseActivities(activities: Activity[]): CollapsedActivity[] {
 	const groups = new Map<string, CollapsedActivity>();
 	for (const activity of activities) {
-		const key = [
-			activity.type,
-			activity.resourceType ?? '',
-			activity.resourceId || activity.resourceName || '',
-			activity.status,
-			activity.sourceEnvironmentId || activity.environmentId
-		].join('|');
+		const key = activityGroupKey(activity);
 		const existing = groups.get(key);
-		groups.set(key, existing ? { ...existing, ids: [...existing.ids, activity.id] } : { key, activity, ids: [activity.id] });
+		groups.set(
+			key,
+			existing ? { ...existing, ids: [...existing.ids, activity.id] } : { key, activity, ids: [activity.id] }
+		);
 	}
 	return [...groups.values()];
 }
@@ -283,7 +321,9 @@ function failingActivityHref(activity: Activity, environmentId: string): string 
 		});
 	}
 	if (activity.resourceId && activity.type.startsWith('project_')) {
-		return resolve(`/(app)/projects/[projectId]?env=${encodeURIComponent(environmentId)}`, { projectId: activity.resourceId });
+		return resolve(`/(app)/projects/[projectId]?env=${encodeURIComponent(environmentId)}`, {
+			projectId: activity.resourceId
+		});
 	}
 	return environmentDetailHref(environmentId);
 }
@@ -291,20 +331,33 @@ function failingActivityHref(activity: Activity, environmentId: string): string 
 function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionItem[] {
 	const cutoff = sources.now.subtract({ hours: REPEATED_FAILURE_WINDOW_HOURS });
 	const failedGroups = sources.activityGroups.filter(({ activity }) => activity.status === 'failed');
-	const failedJobs = sources.jobs
-		.filter(({ job }) => job.lastRun !== undefined && FAILED_RUN_STATUSES.has(job.lastRun.status))
-		.map((entry) => {
-			const runActivityIds = new Set([
-				entry.job.lastRun?.activityId,
-				entry.job.lastRun?.outcome.activityId,
-				...(entry.job.lastRun?.outcome.targets ?? []).map((target) => target.activityId)
-			]);
-			return { ...entry, group: failedGroups.find((group) => group.ids.some((id) => runActivityIds.has(id))) };
-		});
-	const jobGroupKeys = new Set(failedJobs.flatMap(({ group }) => (group ? [group.key] : [])));
+	const failedJobs = sources.jobs.filter(
+		({ job }) => job.lastRun !== undefined && FAILED_RUN_STATUSES.has(job.lastRun.status)
+	);
+	const failedGroupIndex = new Map<string, number>();
+	if (failedJobs.length > 0) {
+		for (const [index, group] of failedGroups.entries()) {
+			for (const id of group.ids) {
+				if (!failedGroupIndex.has(id)) failedGroupIndex.set(id, index);
+			}
+		}
+	}
+
+	const matchedJobs = failedJobs.map((entry) => {
+		const run = entry.job.lastRun;
+		let firstIndex = failedGroups.length;
+		for (const source of [run, run?.outcome, ...(run?.outcome.targets ?? [])]) {
+			if (source?.activityId === undefined) continue;
+			const index = failedGroupIndex.get(source.activityId);
+			if (index !== undefined && index < firstIndex) firstIndex = index;
+		}
+		return { ...entry, group: failedGroups[firstIndex] };
+	});
+	const jobGroupKeys = new Set(matchedJobs.flatMap(({ group }) => (group ? [group.key] : [])));
+	const groupsByKey = new Map(sources.activityGroups.map((group) => [group.key, group]));
 
 	return [
-		...failedJobs.map(({ environmentId, job, group }): AttentionItem => ({
+		...matchedJobs.map(({ environmentId, job, group }): AttentionItem => ({
 			key: `job:${environmentId}:${job.id}`,
 			severity: job.lastRun?.status === 'failed' ? 'critical' : 'warning',
 			environmentId,
@@ -318,13 +371,14 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 		})),
 		...failedGroups
 			.filter((group) => {
+				if (jobGroupKeys.has(group.key) || group.ids.length < REPEATED_FAILURE_THRESHOLD) return false;
 				const failedAt = parseInstant(group.activity.endedAt || group.activity.startedAt);
-				return (
-					!jobGroupKeys.has(group.key) &&
-					group.ids.length >= REPEATED_FAILURE_THRESHOLD &&
-					failedAt !== null &&
-					Temporal.Instant.compare(failedAt, cutoff) >= 0
-				);
+				if (failedAt === null || Temporal.Instant.compare(failedAt, cutoff) < 0) return false;
+				// A later success of the same operation means it recovered; only a check-all covers a batch image check.
+				const scope = isBatchImageCheck(group.activity) ? 'all' : activityScope(group.activity);
+				const succeeded = groupsByKey.get(activityGroupKey(group.activity, 'success', scope))?.activity;
+				const succeededAt = parseInstant(succeeded?.endedAt || succeeded?.startedAt);
+				return succeededAt === null || Temporal.Instant.compare(succeededAt, failedAt) < 0;
 			})
 			.map(({ key, activity, ids }): AttentionItem => {
 				const environmentId = activity.sourceEnvironmentId || activity.environmentId;
@@ -356,39 +410,38 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 	const cutoff = now.subtract({ hours: CONTAINER_EVENT_WINDOW_HOURS });
 	const latest = new Map<string, EnvironmentEvent>();
 	const failures = new Map<string, number>();
-	const started = new Map<string, number>();
-	const deleted = new Map<string, number>();
+	const started = new Map<string, Temporal.Instant>();
+	const deleted = new Map<string, Temporal.Instant>();
 	for (const entry of events) {
-		const { event } = entry;
-		const at = parseInstant(event.timestamp);
-		if (!at || Temporal.Instant.compare(at, cutoff) < 0 || !event.resourceId) continue;
+		const { event, at } = entry;
+		if (Temporal.Instant.compare(at, cutoff) < 0) continue;
 		const key = `${entry.environmentId}:${event.resourceId}`;
-		const atMs = at.epochMilliseconds;
 		if (event.type === 'container.delete') {
-			deleted.set(key, Math.max(deleted.get(key) ?? 0, atMs));
+			const previous = deleted.get(key);
+			if (!previous || Temporal.Instant.compare(at, previous) > 0) deleted.set(key, at);
 			continue;
 		}
 		if (event.type === 'container.start' || event.type === 'container.restart') {
-			started.set(key, Math.max(started.get(key) ?? 0, atMs));
+			const previous = started.get(key);
+			if (!previous || Temporal.Instant.compare(at, previous) > 0) started.set(key, at);
 			continue;
 		}
 		const failedExit = event.type === 'container.die' && eventMetadataText(event.metadata?.['exitCode'], '0') !== '0';
 		if (failedExit) failures.set(key, (failures.get(key) ?? 0) + 1);
 		if (!failedExit && event.type !== 'container.oom') continue;
 		const existing = latest.get(key);
-		if (!existing || (parseInstant(existing.event.timestamp)?.epochMilliseconds ?? 0) < atMs) {
+		if (!existing || Temporal.Instant.compare(existing.at, at) < 0) {
 			latest.set(key, entry);
 		}
 	}
-	const quietSince = now.subtract({ minutes: CONTAINER_RECOVERY_QUIET_MINUTES }).epochMilliseconds;
+	const quietSince = now.subtract({ minutes: CONTAINER_RECOVERY_QUIET_MINUTES });
 	const failing = [...latest.entries()]
-		.filter(([key, { event }]) => {
-			const failedAt = parseInstant(event.timestamp)?.epochMilliseconds ?? 0;
+		.filter(([key, { at }]) => {
 			const deletedAt = deleted.get(key);
-			if (deletedAt !== undefined && deletedAt >= failedAt) return false;
-			const startedAt = started.get(key) ?? 0;
-			if (startedAt <= failedAt) return true;
-			return (failures.get(key) ?? 0) > 1 && startedAt > quietSince;
+			if (deletedAt !== undefined && Temporal.Instant.compare(deletedAt, at) >= 0) return false;
+			const startedAt = started.get(key);
+			if (startedAt === undefined || Temporal.Instant.compare(startedAt, at) <= 0) return true;
+			return (failures.get(key) ?? 0) > 1 && Temporal.Instant.compare(startedAt, quietSince) > 0;
 		})
 		.map(([key, entry]) => ({
 			key,
@@ -399,9 +452,11 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 	for (const { entry, name } of failing) {
 		nameCounts.set(`${entry.environmentId}:${name}`, (nameCounts.get(`${entry.environmentId}:${name}`) ?? 0) + 1);
 	}
-	return failing.map(({ key, entry: { environmentId, event }, name: displayName }): AttentionItem => {
+	return failing.map(({ key, entry: { environmentId, event, at }, name: displayName }): AttentionItem => {
 		const sharedName = (nameCounts.get(`${environmentId}:${displayName}`) ?? 0) > 1;
-		const name = sharedName ? m.name_with_short_id({ name: displayName, id: (event.resourceId ?? '').slice(0, 8) }) : displayName;
+		const name = sharedName
+			? m.name_with_short_id({ name: displayName, id: (event.resourceId ?? '').slice(0, 8) })
+			: displayName;
 		const oom = event.type === 'container.oom';
 		let title = m.name_exited_with_code({ name, code: eventMetadataText(event.metadata?.['exitCode']) });
 		if (oom) {
@@ -412,8 +467,8 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 			severity: oom ? 'critical' : 'warning',
 			environmentId,
 			title,
-			detail: formatRelativeTime(event.timestamp),
-			timestamp: event.timestamp,
+			detail: formatRelativeTime(at),
+			timestamp: at,
 			actionLabel: m.common_logs(),
 			target: {
 				kind: 'link',
@@ -429,8 +484,17 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 
 export function diskPressure(stats: SystemStats | null): DiskPressure | null {
 	const percent = getDiskMetric(stats);
-	if (percent === null || Math.round(percent) < DISK_WARNING_PERCENT) return null;
+	if (percent === null) return null;
 	return { percent: Math.round(percent), detail: getCapacityLabel(stats?.diskUsage, stats?.diskTotal) };
+}
+
+/** A threshold of 0 turns that level off. */
+function diskSeverity(percent: number, settings: Partial<Settings>): AttentionSeverity | null {
+	const critical = settings.dashboardDiskCriticalPercent ?? DISK_CRITICAL_PERCENT;
+	const warning = settings.dashboardDiskWarningPercent ?? DISK_WARNING_PERCENT;
+	if (critical > 0 && percent >= critical) return 'critical';
+	if (warning > 0 && percent >= warning) return 'warning';
+	return null;
 }
 
 function hardenedImageItems(environmentId: string, counts: ImageUsageCounts | undefined): AttentionItem[] {
@@ -447,8 +511,12 @@ function hardenedImageItems(environmentId: string, counts: ImageUsageCounts | un
 	const endOfLife = counts?.hardenedEndOfLife ?? 0;
 	const endingSoon = counts?.hardenedEndingSoon ?? 0;
 	return [
-		...(endOfLife > 0 ? [item('hardened-eol', 'warning', m.count_hardened_images_end_of_life({ count: endOfLife }))] : []),
-		...(endingSoon > 0 ? [item('hardened-ending', 'info', m.count_hardened_images_ending_soon({ count: endingSoon }))] : [])
+		...(endOfLife > 0
+			? [item('hardened-eol', 'warning', m.count_hardened_images_end_of_life({ count: endOfLife }))]
+			: []),
+		...(endingSoon > 0
+			? [item('hardened-ending', 'info', m.count_hardened_images_ending_soon({ count: endingSoon }))]
+			: [])
 	];
 }
 
@@ -479,7 +547,7 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 		...offline.map((environment): AttentionItem => {
 			let detail = getResolvedStatusLabel(environment);
 			if (environment.lastSeen) {
-				detail = m.last_seen_time({ time: formatRelativeTime(environment.lastSeen) });
+				detail = m.last_seen_time({ time: formatRelativeTime(environment.lastSeen, { past: true }) });
 			}
 			return {
 				key: `offline:${environment.id}`,
@@ -526,11 +594,13 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 		...online.flatMap((environment) => hardenedImageItems(environment.id, sources.images.get(environment.id))),
 		...online.flatMap((environment): AttentionItem[] => {
 			const disk = sources.disk.get(environment.id);
-			if (!disk) return [];
+			const settings = sources.settings.get(environment.id);
+			const severity = disk && settings ? diskSeverity(disk.percent, settings) : null;
+			if (!disk || !severity) return [];
 			return [
 				{
 					key: `disk:${environment.id}`,
-					severity: disk.percent >= DISK_CRITICAL_PERCENT ? 'critical' : 'warning',
+					severity,
 					environmentId: environment.id,
 					title: m.disk_percent_full({ percent: disk.percent }),
 					detail: disk.detail,
@@ -572,7 +642,11 @@ export function sortAttentionItems(items: AttentionItem[], sort: AttentionSort):
 	);
 }
 
-const DEPLOY_ACTIVITY_TYPES: ReadonlySet<ActivityType> = new Set(['project_deploy', 'project_redeploy', 'container_redeploy']);
+const DEPLOY_ACTIVITY_TYPES: ReadonlySet<ActivityType> = new Set([
+	'project_deploy',
+	'project_redeploy',
+	'container_redeploy'
+]);
 
 export function isDeployActivity(activity: Activity): boolean {
 	return DEPLOY_ACTIVITY_TYPES.has(activity.type);

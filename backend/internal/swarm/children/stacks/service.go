@@ -12,16 +12,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/containerd/errdefs"
+
 	mobySwarm "github.com/moby/moby/api/types/swarm"
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
+	"kit.getarcane.app/concurrency"
 	kitfs "kit.getarcane.app/fs"
 
 	"getarcane.dev/arcane/v3/internal/common"
@@ -45,6 +47,7 @@ type (
 		forceUpdate      func(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error)
 		registryAuth     func(ctx context.Context, imageRef string) (string, error)
 		settingsService  *settingsInternal.SettingsService
+		sourceLocks      concurrency.KeyedMutex
 	}
 
 	ServiceParams struct {
@@ -71,6 +74,15 @@ const (
 )
 
 var (
+	stoppedSwarmTaskStates = []mobySwarm.TaskState{
+		mobySwarm.TaskStateComplete,
+		mobySwarm.TaskStateShutdown,
+		mobySwarm.TaskStateFailed,
+		mobySwarm.TaskStateRejected,
+		mobySwarm.TaskStateRemove,
+		mobySwarm.TaskStateOrphaned,
+	}
+
 	stackPagination = pagination.Config[types.SwarmStackSummary]{
 		SearchAccessors: []pagination.SearchAccessor[types.SwarmStackSummary]{
 			func(stack types.SwarmStackSummary) (string, error) { return stack.Name, nil },
@@ -81,6 +93,8 @@ var (
 			{Key: "services", Fn: func(a, b types.SwarmStackSummary) int { return cmp.Compare(a.Services, b.Services) }},
 			{Key: "created", Fn: func(a, b types.SwarmStackSummary) int { return a.CreatedAt.Compare(b.CreatedAt) }},
 			{Key: "updated", Fn: func(a, b types.SwarmStackSummary) int { return a.UpdatedAt.Compare(b.UpdatedAt) }},
+			{Key: "createdAt", Fn: func(a, b types.SwarmStackSummary) int { return a.CreatedAt.Compare(b.CreatedAt) }},
+			{Key: "updatedAt", Fn: func(a, b types.SwarmStackSummary) int { return a.UpdatedAt.Compare(b.UpdatedAt) }},
 		},
 	}
 
@@ -104,19 +118,40 @@ func (s *Service) ListStacksPaginated(ctx context.Context, environmentID string,
 		return nil, pagination.Response{}, err
 	}
 
-	servicesResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceListResult, error) {
-		return dockerClient.ServiceList(ctx, mobyClient.ServiceListOptions{})
+	var (
+		reads          sync.WaitGroup
+		servicesResult mobyClient.ServiceListResult
+		servicesErr    error
+		infoResult     mobyClient.SystemInfoResult
+		infoErr        error
+	)
+	infoCtx, cancelInfo := context.WithCancel(ctx)
+	defer cancelInfo()
+	reads.Go(func() {
+		defer concurrency.RecoverToError(&servicesErr, "swarm worker")
+
+		servicesResult, servicesErr = s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceListResult, error) {
+			return dockerClient.ServiceList(ctx, mobyClient.ServiceListOptions{})
+		})
+		if servicesErr != nil {
+			cancelInfo()
+		}
 	})
-	if err != nil {
-		return nil, pagination.Response{}, fmt.Errorf("failed to list swarm services: %w", err)
+	reads.Go(func() {
+		defer concurrency.RecoverToError(&infoErr, "swarm worker")
+
+		infoResult, infoErr = s.docker.Call(infoCtx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.SystemInfoResult, error) {
+			return dockerClient.Info(ctx, mobyClient.InfoOptions{})
+		})
+	})
+	reads.Wait()
+	if servicesErr != nil {
+		return nil, pagination.Response{}, fmt.Errorf("failed to list swarm services: %w", servicesErr)
 	}
 	services := servicesResult.Items
 
-	infoResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.SystemInfoResult, error) {
-		return dockerClient.Info(ctx, mobyClient.InfoOptions{})
-	})
-	if err != nil {
-		return nil, pagination.Response{}, fmt.Errorf("failed to get Docker info: %w", err)
+	if infoErr != nil {
+		return nil, pagination.Response{}, fmt.Errorf("failed to get Docker info: %w", infoErr)
 	}
 
 	stacks := make(map[string]*types.SwarmStackSummary)
@@ -220,10 +255,14 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 	if err := s.ensureManager(ctx); err != nil {
 		return nil, err
 	}
+	if err := projects.RequireRuntimeGlobalEnv(); err != nil {
+		return nil, err
+	}
 
 	stackName := strings.TrimSpace(req.Name)
-	if stackName == "" {
-		return nil, errors.New("stack name is required")
+	_, err := swarm.NormalizeResolveImageMode(req.ResolveImage)
+	if err = cmp.Or(swarm.ValidateStackName(stackName), err); err != nil {
+		return nil, classifySwarmStackError(fmt.Errorf("%w: %w", swarm.ErrInvalidStack, err))
 	}
 
 	dockerClient, err := s.docker.GetClient(ctx)
@@ -235,6 +274,11 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := s.sourceLocks.LockContext(ctx, stackSourceDir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	overrideContent := reservedFileContent(req.OverrideContent, swarmStackOverrideFilename, req.Files)
 	envContent := reservedFileContent(req.EnvContent, swarmStackEnvFilename, req.Files)
@@ -242,6 +286,10 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		if envContent, err = readStackEnvContent(ctx, stackSourceDir); err != nil {
 			return nil, err
 		}
+	}
+	previous, err := s.GetStackSource(ctx, environmentID, stackName)
+	if err != nil && !errors.Is(err, errdefs.ErrNotFound) {
+		return nil, err
 	}
 	if upsertStackSourceErr := s.upsertStackSource(ctx, environmentID, stackName, req.ComposeContent, overrideContent, envContent, req.Files); upsertStackSourceErr != nil {
 		slog.WarnContext(ctx, "failed to persist swarm stack source", "environmentId", cmp.Or(strings.TrimSpace(environmentID), "0"), "stackName", stackName, "error", upsertStackSourceErr)
@@ -270,6 +318,15 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		ProjectsDirectory:    s.projectsDirectory(ctx),
 	})
 	if deployStackErr != nil {
+		var restoreErr error
+		if previous != nil {
+			restoreErr = s.upsertStackSource(context.WithoutCancel(ctx), environmentID, stackName, previous.ComposeContent, previous.OverrideContent, previous.EnvContent, previous.Files)
+		} else {
+			restoreErr = s.deleteStackSource(context.WithoutCancel(ctx), environmentID, stackName)
+		}
+		if restoreErr != nil {
+			slog.WarnContext(ctx, "failed to restore swarm stack source after deploy failure", "environmentId", cmp.Or(strings.TrimSpace(environmentID), "0"), "stackName", stackName, "error", restoreErr)
+		}
 		return nil, classifySwarmStackError(deployStackErr)
 	}
 
@@ -356,8 +413,8 @@ func (s *Service) GetStackSource(ctx context.Context, environmentID, stackName s
 	_, err = acfs.Root{Path: stackSourceDir}.Walk(
 		ctx,
 		"/",
-		acfstypes.WalkOptions{},
-		func(entry acfstypes.Entry) error {
+		acfs.WalkOptions{},
+		func(entry acfs.Entry) error {
 			if entry.IsDirectory || entry.IsSymlink {
 				return nil
 			}
@@ -450,9 +507,9 @@ func (s *Service) UpdateStackSource(ctx context.Context, environmentID, stackNam
 		// was never successfully deployed.
 		var restoreErr error
 		if previous != nil {
-			restoreErr = s.upsertStackSource(ctx, environmentID, stackName, previous.ComposeContent, previous.OverrideContent, previous.EnvContent, previous.Files)
+			restoreErr = s.upsertStackSource(context.WithoutCancel(ctx), environmentID, stackName, previous.ComposeContent, previous.OverrideContent, previous.EnvContent, previous.Files)
 		} else {
-			restoreErr = s.deleteStackSource(ctx, environmentID, stackName)
+			restoreErr = s.deleteStackSource(context.WithoutCancel(ctx), environmentID, stackName)
 		}
 		if restoreErr != nil {
 			slog.WarnContext(ctx, "failed to restore swarm stack source after deploy failure", "environmentId", cmp.Or(strings.TrimSpace(environmentID), "0"), "stackName", stackName, "error", restoreErr)
@@ -511,7 +568,7 @@ func (s *Service) getPersistedStackSourceSummary(ctx context.Context, environmen
 }
 
 func (s *Service) buildPersistedStackSourceSummary(ctx context.Context, stackSourceDir, stackName string) (*types.SwarmStackSummary, error) {
-	composeEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackComposeFilename, acfstypes.StatOptions{FollowFinal: true})
+	composeEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackComposeFilename, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errdefs.ErrNotFound
@@ -522,7 +579,7 @@ func (s *Service) buildPersistedStackSourceSummary(ctx context.Context, stackSou
 	createdAt := composeEntry.ModTime
 	updatedAt := composeEntry.ModTime
 
-	envEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackEnvFilename, acfstypes.StatOptions{FollowFinal: true})
+	envEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackEnvFilename, acfs.StatOptions{FollowFinal: true})
 	if err == nil {
 		if envEntry.ModTime.Before(createdAt) {
 			createdAt = envEntry.ModTime
@@ -592,6 +649,9 @@ func (s *Service) DownStack(ctx context.Context, environmentID, stackName string
 		OverrideContent: source.OverrideContent,
 		EnvContent:      source.EnvContent,
 	}); renderErr != nil {
+		if !errors.Is(renderErr, swarm.ErrInvalidStack) {
+			return renderErr
+		}
 		return common.Classify(common.ErrValidation, fmt.Errorf("swarm stack %s cannot be brought back up from its saved source: %s", stackName, renderErr.Error()))
 	}
 	return s.removeStackRuntime(ctx, environmentID, stackName, true)
@@ -656,10 +716,33 @@ func (s *Service) removeStackRuntime(ctx context.Context, environmentID, stackNa
 	return nil
 }
 
+func swarmStopGracePeriod(containerSpec *mobySwarm.ContainerSpec) time.Duration {
+	if containerSpec == nil || containerSpec.StopGracePeriod == nil {
+		return 10 * time.Second
+	}
+	return *containerSpec.StopGracePeriod
+}
+
 func (s *Service) removeStackServices(ctx context.Context, stackName string, services []mobySwarm.Service) error {
+	taskFilters := make(mobyClient.Filters).Add("label", fmt.Sprintf("%s=%s", types.SwarmStackNamespaceLabel, stackName))
+	tasksResult, taskListErr := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskListResult, error) {
+		return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{Filters: taskFilters})
+	})
+	if taskListErr != nil {
+		return fmt.Errorf("failed to list stack tasks: %w", taskListErr)
+	}
+
+	var stopGracePeriod time.Duration
+	for _, task := range tasksResult.Items {
+		if !slices.Contains(stoppedSwarmTaskStates, task.Status.State) {
+			stopGracePeriod = max(stopGracePeriod, swarmStopGracePeriod(task.Spec.ContainerSpec))
+		}
+	}
+
 	serviceIDs := make(map[string]struct{}, len(services))
 	for _, service := range services {
 		serviceIDs[service.ID] = struct{}{}
+		stopGracePeriod = max(stopGracePeriod, swarmStopGracePeriod(service.Spec.TaskTemplate.ContainerSpec))
 		if _, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceRemoveResult, error) {
 			return dockerClient.ServiceRemove(ctx, service.ID, mobyClient.ServiceRemoveOptions{})
 		}); err != nil && !errdefs.IsNotFound(err) {
@@ -667,7 +750,7 @@ func (s *Service) removeStackServices(ctx context.Context, stackName string, ser
 		}
 	}
 
-	if err := s.waitForRemovedServiceTasks(ctx, stackName, serviceIDs, s.docker.CallTimeout(dockerInternal.TimeoutSwarm)); err != nil {
+	if err := s.waitForRemovedServiceTasks(ctx, stackName, serviceIDs, s.docker.CallTimeout(dockerInternal.TimeoutSwarm)+stopGracePeriod); err != nil {
 		return err
 	}
 
@@ -816,14 +899,7 @@ func (s *Service) waitForRemovedServiceTasks(ctx context.Context, stackName stri
 			if _, removed := serviceIDs[task.ServiceID]; !removed {
 				return false
 			}
-			return !slices.Contains([]mobySwarm.TaskState{
-				mobySwarm.TaskStateComplete,
-				mobySwarm.TaskStateShutdown,
-				mobySwarm.TaskStateFailed,
-				mobySwarm.TaskStateRejected,
-				mobySwarm.TaskStateRemove,
-				mobySwarm.TaskStateOrphaned,
-			}, task.Status.State)
+			return !slices.Contains(stoppedSwarmTaskStates, task.Status.State)
 		})
 		if !hasActiveTasks {
 			return nil
@@ -892,8 +968,8 @@ func (s *Service) upsertStackSource(ctx context.Context, environmentID, stackNam
 	if _, walkErr := (acfs.Root{Path: stackSourceDir}).Walk(
 		ctx,
 		"/",
-		acfstypes.WalkOptions{},
-		func(entry acfstypes.Entry) error {
+		acfs.WalkOptions{},
+		func(entry acfs.Entry) error {
 			if entry.IsDirectory || entry.IsSymlink {
 				return nil
 			}

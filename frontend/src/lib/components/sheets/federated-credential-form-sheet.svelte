@@ -22,11 +22,7 @@
 	} from '#lib/types/ui/federated.js';
 	import { parseList } from '#lib/utils/form-parsers.js';
 	import { plainDateFromInstant, plainDateToInstantString } from '#lib/utils/formatting.js';
-	import {
-		buildGlobalEnvironmentOptions,
-		createRoleEnvironmentLabelers,
-		GLOBAL_ENVIRONMENT_OPTION_ID
-	} from '#lib/utils/options.js';
+	import { GLOBAL_ENVIRONMENT_OPTION_ID } from '#lib/utils/options.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
@@ -52,29 +48,40 @@
 
 	const isEditMode = $derived(!!credentialToEdit);
 
-	const envOptions = $derived(buildGlobalEnvironmentOptions(environments, m.global()));
-	const selectedLabel = $derived(createRoleEnvironmentLabelers(roles, envOptions, m.common_select_option()));
+	const formSchema = z
+		.object({
+			name: z
+				.string()
+				.trim()
+				.min(1, m.common_field_required({ field: m.common_name() })),
+			description: z.string().trim(),
+			enabled: z.boolean(),
+			issuerUrl: z
+				.string()
+				.trim()
+				.min(1, m.common_field_required({ field: m.federated_credential_issuer_label() }))
+				.pipe(z.url({ protocol: /^https$/, error: m.federated_credential_issuer_required() })),
+			audience: z
+				.string()
+				.trim()
+				.refine((value) => parseList(value).length > 0, m.federated_credential_audience_required()),
+			subjectClaim: z.string().trim(),
+			subjectMatch: z.string().trim().min(1, m.federated_credential_subject_required()),
+			matchType: z.enum(['exact', 'glob']),
+			roleId: z.string().min(1, m.federated_credential_role_required()),
+			environmentId: z.string(),
+			tokenTtlSeconds: z
+				.int(m.whole_number_range({ min: 60, max: 3600 }))
+				.min(60, m.federated_credential_ttl_min())
+				.max(3600, m.federated_credential_ttl_max()),
+			expiresAt: z.instanceof(Temporal.PlainDate).optional()
+		})
+		.superRefine(({ matchType, subjectMatch }, ctx) => {
+			if (matchType !== 'glob' || subjectMatch !== '*') return;
+			ctx.addIssue({ code: 'custom', path: ['subjectMatch'], message: m.federated_credential_subject_too_broad() });
+		});
 
-	const formSchema = z.object({
-		name: z.string().min(1, m.common_field_required({ field: m.common_name() })),
-		description: z.string().optional(),
-		enabled: z.boolean(),
-		issuerUrl: z.url().min(1, m.federated_credential_issuer_required()),
-		audience: z.string().min(1, m.federated_credential_audience_required()),
-		subjectClaim: z.string().optional(),
-		subjectMatch: z.string().min(1, m.federated_credential_subject_required()),
-		matchType: z.enum(['exact', 'glob']),
-		roleId: z.string().min(1, m.federated_credential_role_required()),
-		environmentId: z.string(),
-		tokenTtlSeconds: z.coerce
-			.number()
-			.int()
-			.min(60, m.federated_credential_ttl_min())
-			.max(3600, m.federated_credential_ttl_max()),
-		expiresAt: z.instanceof(Temporal.PlainDate).optional()
-	});
-
-	function formValues() {
+	function formValues(): z.infer<typeof formSchema> {
 		return {
 			name: credentialToEdit?.name ?? '',
 			description: credentialToEdit?.description ?? '',
@@ -83,7 +90,7 @@
 			audience: credentialToEdit?.audiences?.join('\n') ?? '',
 			subjectClaim: credentialToEdit?.subjectClaim ?? 'sub',
 			subjectMatch: credentialToEdit?.subjectMatch ?? '',
-			matchType: credentialToEdit?.matchType ?? ('exact' as FederatedCredentialMatchType),
+			matchType: credentialToEdit?.matchType ?? 'exact',
 			roleId: credentialToEdit?.roleId ?? roles[0]?.id ?? '',
 			environmentId: credentialToEdit?.environmentId ?? GLOBAL_ENVIRONMENT_OPTION_ID,
 			tokenTtlSeconds: credentialToEdit?.tokenTtlSeconds ?? 900,
@@ -91,7 +98,10 @@
 		};
 	}
 
-	const form = createForm<typeof formSchema>(formSchema, untrack(formValues));
+	const form = $derived.by(() => {
+		void open;
+		return createForm(formSchema, untrack(formValues));
+	});
 
 	const hasWildcardWarning = $derived(
 		String(form.inputs.subjectMatch.value ?? '')
@@ -151,23 +161,17 @@
 			)
 		});
 	}
-
-	function handleOpenChange(newOpenState: boolean) {
-		open = newOpenState;
-		if (!newOpenState) {
-			form.reset(formValues());
-		}
-	}
 </script>
 
 <ResponsiveDialog.Root
 	bind:open
-	onOpenChange={handleOpenChange}
 	variant="sheet"
 	title={isEditMode ? m.federated_credential_edit_title() : m.create_federated_credential()}
-	description={isEditMode
-		? m.federated_credential_edit_description({ name: credentialToEdit?.name ?? m.common_unknown() })
-		: m.federated_credential_create_description()}
+	description={
+		isEditMode
+			? m.federated_credential_edit_description({ name: credentialToEdit?.name ?? m.common_unknown() })
+			: m.federated_credential_create_description()
+	}
 	contentClass="sm:max-w-140"
 >
 	<form onsubmit={preventDefault(handleSubmit)} novalidate class="grid gap-4 py-6">
@@ -245,15 +249,12 @@
 		{/if}
 		<RoleScopeSelects
 			idPrefix="federated"
-			roleLabel={m.common_role()}
 			scopeLabel={m.common_scope()}
 			{roles}
-			{envOptions}
-			bind:roleValue={form.inputs.roleId.value}
-			bind:environmentValue={form.inputs.environmentId.value}
-			roleError={form.inputs.roleId.error}
-			roleSelectedLabel={selectedLabel.role}
-			envSelectedLabel={selectedLabel.environment}
+			globalLabel={m.global()}
+			{environments}
+			bind:role={form.inputs.roleId}
+			bind:environment={form.inputs.environmentId}
 			disabled={isLoading}
 			class="grid grid-cols-1 gap-4 sm:grid-cols-2"
 		/>
@@ -283,20 +284,16 @@
 					{m.federated_credential_enabled_description()}
 				</p>
 			</div>
-			<!-- fallow-ignore-next-line code-duplication -- per-sheet footer wrapper ({#snippet footer} -> shared SheetFooterActions); ResponsiveDialog requires a footer snippet in each sheet -->
 		</div>
 	</form>
 
 	{#snippet footer()}
 		<SheetFooterActions
 			bind:open
-			onCancel={() => handleOpenChange(false)}
-			cancelDisabled={isLoading}
-			submitAction={isEditMode ? 'save' : 'create'}
-			submitDisabled={isLoading}
-			submitLoading={isLoading}
+			loading={isLoading}
+			editing={isEditMode}
+			submitLabel={isEditMode ? m.common_save_changes() : undefined}
 			onSubmit={handleSubmit}
-			submitLabel={isEditMode ? m.common_save() : m.common_create()}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

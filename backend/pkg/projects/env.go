@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -17,10 +18,10 @@ import (
 
 	"github.com/compose-spec/compose-go/v2/consts"
 	"github.com/compose-spec/compose-go/v2/dotenv"
+	"github.com/docker/cli/pkg/kvfile"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/cache"
 
 	"getarcane.dev/arcane/v3/internal/common"
@@ -109,6 +110,24 @@ var (
 	envKeyLineRegex = regexp.MustCompile(`^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.-]*)(\s*=)(.*)$`)
 	EnvKeyPattern   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
+
+// Compose CLI registers env_file `format: raw` in its cmd package, which Arcane doesn't import.
+func init() {
+	dotenv.RegisterFormat("raw", parseRawEnvFile)
+}
+
+// parseRawEnvFile mirrors docker compose's rawEnv: docker run --env-file parsing, no interpolation.
+func parseRawEnvFile(r io.Reader, filename string, vars map[string]string, lookup func(key string) (string, bool)) error {
+	lines, err := kvfile.ParseFromReader(r, lookup)
+	if err != nil {
+		return fmt.Errorf("failed to parse env_file %s: %w", filename, err)
+	}
+	for _, line := range lines {
+		key, value, _ := strings.Cut(line, "=")
+		vars[key] = value
+	}
+	return nil
+}
 
 func NewEnvLoader(projectsDir, workdir string, autoInjectEnv bool) *EnvLoader {
 	return &EnvLoader{
@@ -245,7 +264,7 @@ func loadCachedEnvFile(ctx context.Context, envCache *cache.Cache[string, envFil
 	}
 
 	entry, found, err := envCache.GetOrLoad(key, func(string) (envFileCacheEntry, bool, error) {
-		info, err := acfs.Host{}.Stat(ctx, path, acfstypes.StatOptions{FollowFinal: true})
+		info, err := acfs.Host{}.Stat(ctx, path, acfs.StatOptions{FollowFinal: true})
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return envFileCacheEntry{path: path}, true, nil
@@ -283,7 +302,7 @@ func loadCachedEnvFile(ctx context.Context, envCache *cache.Cache[string, envFil
 }
 
 func validEnvFileCacheEntry(ctx context.Context, entry envFileCacheEntry) bool {
-	info, err := acfs.Host{}.Stat(ctx, entry.path, acfstypes.StatOptions{FollowFinal: true})
+	info, err := acfs.Host{}.Stat(ctx, entry.path, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		return !entry.exists && errors.Is(err, os.ErrNotExist)
 	}
@@ -332,7 +351,7 @@ func ParseNoInjectDirectives(content string) map[string]bool {
 }
 
 func ParseProjectEnvFile(ctx context.Context, path string, contextEnv EnvMap) (EnvMap, error) {
-	info, err := acfs.Host{}.Stat(ctx, path, acfstypes.StatOptions{FollowFinal: true})
+	info, err := acfs.Host{}.Stat(ctx, path, acfs.StatOptions{FollowFinal: true})
 	if err != nil || info.IsDirectory {
 		return nil, nil //nolint:nilerr // missing .env is not an error
 	}
@@ -389,7 +408,7 @@ func WithTransientValidationEnvFile(ctx context.Context, projectPath string, eff
 			default:
 				// A dangling symlink also reads as missing; never remove it on write failure.
 				root := acfs.Root{Path: projectPath}
-				entry, statErr := root.Stat(restoreCtx, "/.env", acfstypes.StatOptions{})
+				entry, statErr := root.Stat(restoreCtx, "/.env", acfs.StatOptions{})
 				restoreErr = statErr
 				if statErr == nil && os.FileMode(entry.UnixMode).IsRegular() {
 					restoreErr = root.Remove(restoreCtx, "/.env")
@@ -686,6 +705,66 @@ func ReadProjectEnvState(ctx context.Context, projectPath string) (ProjectEnvSta
 	return state, nil
 }
 
+func (s *ProjectEnvState) DropRemovedSyncEnv(syncContent, appliedContent *string, effectiveContent string) error {
+	if kit.FromPtr(syncContent) == "" || !s.HasGitSource || s.EffectiveUnreadable {
+		return nil
+	}
+	effectiveEnv, err := ParseProjectEnvContent(effectiveContent, nil)
+	if err != nil {
+		return fmt.Errorf("parse effective env content: %w", err)
+	}
+	gitEnv, err := ParseProjectEnvContent(s.GitContent, nil)
+	if err != nil {
+		return fmt.Errorf("parse git env content: %w", err)
+	}
+	removed, err := ParseProjectEnvContent(*syncContent, nil)
+	if err != nil {
+		return fmt.Errorf("parse sync env content: %w", err)
+	}
+	appliedEnv, err := ParseProjectEnvContent(kit.FromPtr(appliedContent), nil)
+	if err != nil {
+		return fmt.Errorf("parse applied sync env content: %w", err)
+	}
+	maps.DeleteFunc(removed, func(key, value string) bool {
+		appliedValue, applied := appliedEnv[key]
+		_, written := gitEnv[key]
+		_, kept := effectiveEnv[key]
+		return !applied || appliedValue != value || !written || kept
+	})
+	if len(removed) == 0 {
+		return nil
+	}
+	for _, content := range []*string{syncContent, &s.GitContent, &s.OverrideContent} {
+		*content = removeEnvKeys(*content, removed)
+	}
+	return nil
+}
+
+func removeEnvKeys(content string, removed EnvMap) string {
+	lines := strings.SplitAfter(content, "\n")
+	contextEnv := make(EnvMap)
+	var kept strings.Builder
+	for len(lines) > 0 {
+		size := 1
+		assigned, err := ParseProjectEnvContent(lines[0], contextEnv)
+		for next := 2; err != nil && next <= len(lines); next++ {
+			if assigned, err = ParseProjectEnvContent(strings.Join(lines[:next], ""), contextEnv); err == nil {
+				size = next
+			}
+		}
+		maps.Copy(contextEnv, assigned)
+		maps.DeleteFunc(assigned, func(key, _ string) bool {
+			_, drop := removed[key]
+			return !drop
+		})
+		if len(assigned) == 0 {
+			kept.WriteString(strings.Join(lines[:size], ""))
+		}
+		lines = lines[size:]
+	}
+	return kept.String()
+}
+
 func WriteManagedEnvFile(ctx context.Context, projectsDirectory, projectPath, fileName string, unreadable bool, content string) error {
 	if unreadable {
 		slog.WarnContext(ctx, "skipping unreadable project env file; leaving it untouched", "projectPath", projectPath, "file", fileName)
@@ -694,7 +773,7 @@ func WriteManagedEnvFile(ctx context.Context, projectsDirectory, projectPath, fi
 
 	switch fileName {
 	case EffectiveEnvFileName:
-		entry, statErr := acfs.Host{}.Stat(ctx, filepath.Join(projectPath, EffectiveEnvFileName), acfstypes.StatOptions{})
+		entry, statErr := acfs.Host{}.Stat(ctx, filepath.Join(projectPath, EffectiveEnvFileName), acfs.StatOptions{})
 		if strings.TrimSpace(content) == "" && (statErr != nil || !entry.IsSymlink) {
 			return RemoveProjectFile(ctx, projectsDirectory, projectPath, EffectiveEnvFileName)
 		}
@@ -949,7 +1028,7 @@ func resolveFirstComposeFilePath(absWorkdir, entry string) (string, error) {
 }
 
 func statComposeFileEntry(ctx context.Context, resolved, entry string) error {
-	info, err := acfs.Host{}.Stat(ctx, resolved, acfstypes.StatOptions{FollowFinal: true})
+	info, err := acfs.Host{}.Stat(ctx, resolved, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		return common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q: %w", entry, err))
 	}
@@ -966,7 +1045,7 @@ func mergeComposeEnvFiles(ctx context.Context, workdir string, envMap EnvMap, pa
 			slog.WarnContext(ctx, "skipping COMPOSE_ENV_FILES entry outside project directory", "entry", entry, "error", err)
 			continue
 		}
-		if _, statErr := (acfs.Host{}).Stat(ctx, resolved, acfstypes.StatOptions{FollowFinal: true}); statErr != nil {
+		if _, statErr := (acfs.Host{}).Stat(ctx, resolved, acfs.StatOptions{FollowFinal: true}); statErr != nil {
 			slog.WarnContext(ctx, "COMPOSE_ENV_FILES entry not found", "path", resolved, "error", statErr)
 			continue
 		}

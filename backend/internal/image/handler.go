@@ -12,11 +12,9 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/danielgtaylor/huma/v2"
-	"github.com/samber/mo"
 	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
-	buildtypes "kit.getarcane.app/builds/types"
 
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	buildInternal "getarcane.dev/arcane/v3/internal/build"
@@ -113,7 +111,7 @@ type (
 
 	BuildImageInput struct {
 		EnvironmentID string `path:"id" doc:"Environment ID"`
-		Body          buildtypes.BuildRequest
+		Body          types.BuildRequest
 	}
 
 	ListImageBuildsInput struct {
@@ -220,7 +218,7 @@ func (h *ImageHandler) TagImage(ctx context.Context, input *TagImageInput) (*han
 		return nil, huma.Error400BadRequest("repository is required")
 	}
 	target := strings.TrimSuffix(strings.TrimSpace(input.Body.Repository)+":"+strings.TrimSpace(input.Body.Tag), ":")
-	if exists, existsErr := h.imageService.ImageExistsLocally(ctx, target); existsErr != nil || exists {
+	if exists, _, existsErr := h.imageService.InspectLocalImage(ctx, target); existsErr != nil || exists {
 		if accessErr := h.imageService.CheckImageAccess(ctx, input.EnvironmentID, authz.PermImagesTag, target); accessErr != nil {
 			return nil, accessErr
 		}
@@ -325,7 +323,7 @@ func (h *ImageHandler) RemoveImage(ctx context.Context, input *RemoveImageInput)
 		return nil, err
 	}
 
-	if removeImageErr := h.imageService.RemoveImage(ctx, input.ImageID, input.Force, *user); removeImageErr != nil {
+	if removeImageErr := h.imageService.RemoveImage(ctx, input.ImageID, RemoveOptions{Force: input.Force}, *user); removeImageErr != nil {
 		switch {
 		case errdefs.IsConflict(removeImageErr):
 			return nil, huma.Error409Conflict(removeImageErr.Error())
@@ -519,7 +517,7 @@ func (h *ImageHandler) PruneImages(ctx context.Context, input *PruneImagesInput)
 			if mode := strings.TrimSpace(kit.FromPtr(kit.FromPtr(input.Body).Mode)); mode != "" {
 				return mode
 			}
-			if dangling, ok := mo.PointerToOption(kit.FromPtr(input.Body).Dangling).Get(); ok {
+			if dangling, ok := kit.PointerToOption(kit.FromPtr(input.Body).Dangling).Get(); ok {
 				return kit.Ternary(dangling, "dangling", "all")
 			}
 			for _, value := range kit.FromPtr(input.Body).Filters["dangling"] {
@@ -530,7 +528,7 @@ func (h *ImageHandler) PruneImages(ctx context.Context, input *PruneImagesInput)
 			return kit.Ternary(input.Dangling, "dangling", "all")
 		}()),
 		Until: func() string {
-			if until, ok := mo.PointerToOption(kit.FromPtr(input.Body).Until).Get(); ok {
+			if until, ok := kit.PointerToOption(kit.FromPtr(input.Body).Until).Get(); ok {
 				return strings.TrimSpace(until)
 			}
 			if vals := kit.FromPtr(input.Body).Filters["until"]; len(vals) > 0 {

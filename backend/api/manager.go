@@ -25,6 +25,7 @@ import (
 	oidcInternal "getarcane.dev/arcane/v3/internal/oidc"
 	passkeyInternal "getarcane.dev/arcane/v3/internal/passkey"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
+	scimInternal "getarcane.dev/arcane/v3/internal/scim"
 	searchInternal "getarcane.dev/arcane/v3/internal/search"
 	telemetryInternal "getarcane.dev/arcane/v3/internal/telemetry"
 	templateInternal "getarcane.dev/arcane/v3/internal/template"
@@ -53,6 +54,7 @@ type ManagerHandlerDeps struct {
 	Role         *roleInternal.Module
 	Group        *groupInternal.Module
 	Ldap         *ldapInternal.Module
+	Scim         *scimInternal.Module
 }
 
 const scalarDocsHTML = `<!doctype html>
@@ -78,7 +80,7 @@ const scalarDocsHTML = `<!doctype html>
 </html>`
 
 func registerManagerRoutes(api huma.API, p SetupParams) {
-	p.ManagerDeps.Auth.RegisterRoutes(api)
+	p.ManagerDeps.Auth.RegisterRoutes(api, p.Deps.Plugin.SignIn)
 	passkeyInternal.RegisterPasskeys(api, p.ManagerDeps.Passkey, p.Deps.AuthService, p.ManagerDeps.User.Service())
 	p.ManagerDeps.ApiKey.RegisterRoutes(api)
 	federatedInternal.RegisterFederatedCredentials(api, p.ManagerDeps.Federated)
@@ -105,7 +107,9 @@ func registerManagerRoutes(api huma.API, p SetupParams) {
 		SystemService:      p.Deps.System.Service(),
 	})
 	telemetryInternal.RegisterRoutes(api, telemetryInternal.NewService())
+	p.Deps.Plugin.RegisterProxy(api, p.PluginProxy)
 	p.ManagerDeps.Ldap.RegisterRoutes(api)
+	p.ManagerDeps.Scim.RegisterRoutes(api)
 	huma.Register(api, huma.Operation{
 		OperationID: "get-api-docs",
 		Method:      http.MethodGet,

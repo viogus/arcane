@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
@@ -11,11 +10,15 @@
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import type { ContainerStatusCounts } from '#lib/types/container.js';
 	import { pinViewAction } from '#lib/utils/dashboard-layout.js';
-	import { ENVIRONMENT_FILTER, environmentFilterIds, hasShownPermission, readableEnvironments } from '#lib/utils/environments.js';
+	import {
+		ENVIRONMENT_FILTER,
+		environmentFilterIds,
+		hasShownPermission,
+		readableEnvironments
+	} from '#lib/utils/environments.js';
 	import { ResourceListPageState } from '#lib/utils/resource-list-page.svelte.js';
 	import { confirmAndApplyAllUpdates } from '#lib/utils/update-actions.js';
 
-	import ContainerEnvironmentSync from './components/container-environment-sync.svelte';
 	import ContainerTable from './components/container-table.svelte';
 
 	let { data } = $props();
@@ -23,8 +26,6 @@
 
 	const pageState = new ResourceListPageState(untrack(() => data.containerRequestOptions));
 	let containerTable: { retryHostnames(): Promise<void> } | undefined = $state();
-	let groupByProject = $state(false);
-	let hasSeenEnvironmentSync = $state(false);
 	let isApplyingUpdates = $state(false);
 
 	const countsFallback: ContainerStatusCounts = {
@@ -37,7 +38,7 @@
 
 	const containersQuery = createQuery(() => {
 		const scope = pageState.scope;
-		const options = { ...pageState.requestOptions, groupByProject };
+		const options = pageState.requestOptions;
 		return {
 			...containerListQuery(scope, readableEnvironments('containers:list'), options),
 			placeholderData: (previous, query) => {
@@ -58,22 +59,6 @@
 		await Promise.all([containersQuery.refetch(), containerTable?.retryHostnames()]);
 	}
 
-	function handleEnvironmentChange() {
-		if (!hasSeenEnvironmentSync) {
-			hasSeenEnvironmentSync = true;
-			return;
-		}
-
-		pageState.selectedIds = [];
-		pageState.requestOptions = {
-			...pageState.requestOptions,
-			pagination: {
-				page: 1,
-				limit: pageState.requestOptions.pagination?.limit ?? containers.pagination?.itemsPerPage ?? 20
-			}
-		};
-	}
-
 	const containerStatusCounts = $derived(resourcesReady ? (containers.counts ?? countsFallback) : countsFallback);
 
 	const canCreateContainers = $derived(hasShownPermission('containers:create'));
@@ -87,7 +72,7 @@
 				action: 'create',
 				placement: 'primary',
 				label: m.common_create_button({ resource: m.container() }),
-				onclick: () => goto(resolve('/(app)/containers/new')),
+				href: resolve('/(app)/containers/new'),
 				disabled: !resourcesReady
 			});
 		}
@@ -99,7 +84,8 @@
 				onclick: () =>
 					confirmAndApplyAllUpdates({
 						setLoading: (loading) => (isApplyingUpdates = loading),
-						onRefresh: () => queryClient.invalidateQueries({ queryKey: queryKeys.containers.listPrefix(pageState.scope) })
+						onRefresh: () =>
+							queryClient.invalidateQueries({ queryKey: queryKeys.containers.listPrefix(pageState.scope) })
 					}),
 				loading: isApplyingUpdates,
 				disabled: !resourcesReady || isApplyingUpdates
@@ -161,10 +147,6 @@
 	]);
 </script>
 
-{#key pageState.scope}
-	<ContainerEnvironmentSync onActivate={handleEnvironmentChange} />
-{/key}
-
 <ResourcePageLayout title={m.containers()} {actionButtons} {statCards}>
 	{#snippet mainContent()}
 		{#if resourcesReady}
@@ -174,7 +156,6 @@
 				{containers}
 				bind:selectedIds={pageState.selectedIds}
 				bind:requestOptions={pageState.requestOptions}
-				bind:groupByProject
 				loading={containersQuery.isPlaceholderData}
 				onRetry={refreshContainers}
 				refreshError={containersQuery.error}

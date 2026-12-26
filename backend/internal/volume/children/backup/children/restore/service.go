@@ -2,6 +2,7 @@ package restore
 
 import (
 	"archive/tar"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
@@ -30,6 +32,7 @@ import (
 	uploadInternal "getarcane.dev/arcane/v3/internal/upload"
 	"getarcane.dev/arcane/v3/pkg/backupbrowser"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
@@ -139,6 +142,9 @@ func (s *Service) RestoreBackup(ctx context.Context, volumeName, backupID string
 	}
 	if entry.Status == types.VolumeBackupStatusRunning {
 		return errBackupRunning
+	}
+	if entry.Format != types.VolumeBackupFormatArchive && s.deps.Engine.Disabled() {
+		return rustic.ErrDisabled
 	}
 	unlock := s.deps.Locks.Lock(volumeName)
 	defer unlock()
@@ -417,6 +423,10 @@ func (s *Service) resolveRestoreSelection(
 }
 
 func archiveMembersForSelection(paths []string, selected []types.BackupFileEntry) []string {
+	selectedPaths := make(map[string]bool, len(selected))
+	for _, entry := range selected {
+		selectedPaths[entry.Path] = selectedPaths[entry.Path] || entry.IsDirectory
+	}
 	files := make([]string, 0, len(paths))
 	for _, raw := range paths {
 		directory := strings.HasSuffix(strings.TrimSpace(raw), "/")
@@ -424,15 +434,17 @@ func archiveMembersForSelection(paths []string, selected []types.BackupFileEntry
 		if err != nil {
 			continue
 		}
-		for _, entry := range selected {
-			if cleaned == entry.Path || (entry.IsDirectory && strings.HasPrefix(cleaned, entry.Path+"/")) {
-				if directory {
-					cleaned += "/"
-				}
-				files = append(files, cleaned)
-				break
-			}
+		_, matched := selectedPaths[cleaned]
+		for index := 0; !matched && index < len(cleaned); index++ {
+			matched = cleaned[index] == '/' && selectedPaths[cleaned[:index]]
 		}
+		if !matched {
+			continue
+		}
+		if directory {
+			cleaned += "/"
+		}
+		files = append(files, cleaned)
 	}
 	slices.Sort(files)
 	return slices.Compact(files)
@@ -482,6 +494,9 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, volumeName, backupID s
 	}
 	if entry.Status == types.VolumeBackupStatusRunning {
 		return errBackupRunning
+	}
+	if entry.Format != types.VolumeBackupFormatArchive && s.deps.Engine.Disabled() {
+		return rustic.ErrDisabled
 	}
 	unlock := s.deps.Locks.Lock(volumeName)
 	defer unlock()
@@ -676,12 +691,12 @@ func (s *Service) UploadAndRestore(ctx context.Context, volumeName, uploadID str
 			archive, session, release = file, consumed, cleanup
 			gzr, gzipErr := gzip.NewReader(file)
 			if gzipErr != nil {
-				return fmt.Errorf("invalid archive: %w", gzipErr)
+				return invalidArchive(gzipErr)
 			}
 			header, nextErr := tar.NewReader(gzr).Next()
 			_ = gzr.Close()
 			if nextErr != nil {
-				return fmt.Errorf("invalid archive: %w", nextErr)
+				return invalidArchive(nextErr)
 			}
 			first = header
 			return nil
@@ -720,6 +735,22 @@ func (s *Service) UploadAndRestore(ctx context.Context, volumeName, uploadID str
 	}
 
 	return nil
+}
+
+func invalidArchive(err error) error {
+	wrapped := fmt.Errorf("invalid archive: %w", err)
+	_, corrupt := errors.AsType[flate.CorruptInputError](err)
+	switch {
+	case corrupt,
+		errors.Is(err, gzip.ErrHeader),
+		errors.Is(err, gzip.ErrChecksum),
+		errors.Is(err, tar.ErrHeader),
+		errors.Is(err, tar.ErrFieldTooLong),
+		errors.Is(err, io.EOF),
+		errors.Is(err, io.ErrUnexpectedEOF):
+		return common.Classify(common.ErrValidation, wrapped)
+	}
+	return wrapped
 }
 
 func (s *Service) writeUpload(ctx context.Context, dockerClient *mobyClient.Client, job uploadWrite) (err error) {

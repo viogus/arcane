@@ -83,6 +83,7 @@ type (
 		effects       []func()
 		writes        sync.Mutex
 		effectsMu     sync.Mutex
+		QNAPDocker    atomic.Bool
 		effectsClosed bool
 	}
 
@@ -117,14 +118,29 @@ const (
 	LockReasonReadOnly LockReason = "readOnly"
 )
 
-var dockerAPITimeoutHeirs = []string{
-	"containerOperationTimeout",
-	"imageOperationTimeout",
-	"volumeOperationTimeout",
-	"networkOperationTimeout",
-	"swarmOperationTimeout",
-	"projectOperationTimeout",
-}
+var (
+	dockerAPITimeoutHeirs = []string{
+		"containerOperationTimeout",
+		"imageOperationTimeout",
+		"volumeOperationTimeout",
+		"networkOperationTimeout",
+		"swarmOperationTimeout",
+		"projectOperationTimeout",
+	}
+
+	jobScheduleKeys = []string{
+		"environmentHealthInterval",
+		"eventCleanupInterval",
+		"expiredSessionsCleanupInterval",
+		"autoUpdateInterval",
+		"dockerClientRefreshInterval",
+		"pollingInterval",
+		"scheduledPruneInterval",
+		"vulnerabilityScanInterval",
+		"imageAutoPatchInterval",
+		"autoHealInterval",
+	}
+)
 
 func NewSettingsService(p SettingsServiceParams) (*SettingsService, error) {
 	svc := &SettingsService{
@@ -298,6 +314,12 @@ func DefaultSettingsConfig() *Settings {
 	return cfg
 }
 
+func (s *SettingsService) IsConfigured(key string) bool {
+	_, byKey := settingsFields()
+	field, ok := byKey[key]
+	return ok && s.snapshot.Load().sources[field.position] != SourceDefault
+}
+
 func (s *SettingsService) IsLocked(key string) (bool, LockReason) {
 	_, byKey := settingsFields()
 	field, ok := byKey[key]
@@ -403,6 +425,8 @@ func (s *SettingsService) UpdateSettings(ctx context.Context, updates types.Sett
 		switch {
 		case !ok || field.isInternal:
 			return fieldErr(key, fmt.Errorf("unknown setting %s", key))
+		case slices.Contains(jobScheduleKeys, key):
+			return fieldErr(key, fmt.Errorf("%s is a job schedule and must be updated through job schedules", key))
 		case !field.isSensitive || updates[key] != redactionMask:
 			pending[key] = updates[key]
 		}
@@ -554,7 +578,7 @@ func (s *SettingsService) UpdateSettings(ctx context.Context, updates types.Sett
 		submittedValue("trivyServerUrl"),
 		normalizeTargetURL,
 		map[string]bool{"trivyServerToken": cfg.TrivyServerToken.Value != ""},
-		map[string]bool{"trivyServerToken": pending["trivyServerToken"] != ""},
+		map[string]bool{"trivyServerToken": submittedValue("trivyServerToken") != nil},
 	); err != nil {
 		return err
 	}
@@ -610,12 +634,17 @@ func (s *SettingsService) prepareUpdateValues(updates []types.SettingUpdate) ([]
 		if err := validateValue(field, update.Value); err != nil {
 			return nil, err
 		}
-		if slices.Contains([]string{"depotToken", "trivyServerToken"}, update.Key) && strings.TrimSpace(update.Value) == "" {
+		if update.Key == "depotToken" && strings.TrimSpace(update.Value) == "" {
 			continue
 		}
 		value := cmp.Or(update.Value, field.defaultValue)
 		current, _, _, _ := cfg.FieldByKey(update.Key)
-		if value == current {
+		if s.disabledByEngineDefault(update.Key) && !s.IsConfigured(update.Key) {
+			current = "false"
+		}
+		// Saving a Git limit makes it agent-wide even when it equals the built-in default.
+		gitLimit := update.Key == "gitSyncMaxFiles" || update.Key == "gitSyncMaxTotalSizeMb" || update.Key == "gitSyncMaxBinarySizeMb"
+		if value == current && (!gitLimit || s.IsConfigured(update.Key)) {
 			continue
 		}
 		locked, reason := s.IsLocked(update.Key)
@@ -768,12 +797,19 @@ func (s *SettingsService) SettingsSnapshot(visibility SettingVisibility, scopes 
 			continue
 		}
 		value := values.Field(field.index).FieldByName("Value").String()
+		defaultValue := field.defaultValue
+		if s.disabledByEngineDefault(field.key) {
+			defaultValue = "false"
+			if current.sources[field.position] == SourceDefault {
+				value = defaultValue
+			}
+		}
 		locked, reason := s.IsLocked(field.key)
 		states = append(states, types.SettingState{
 			Key:        field.key,
 			Value:      kit.Ternary(field.isSensitive && value != "", redactionMask, value),
 			Type:       field.valueType,
-			Default:    field.defaultValue,
+			Default:    defaultValue,
 			Source:     string(current.sources[field.position]),
 			Locked:     locked,
 			LockReason: string(reason),
@@ -1079,9 +1115,16 @@ func (s *SettingsService) Stop(ctx context.Context) error {
 	}
 }
 
+func (s *SettingsService) disabledByEngineDefault(key string) bool {
+	return s.QNAPDocker.Load() && (key == types.FeatureDockerDiskUsageSettingKey || key == types.FeatureContainerStatsSettingKey)
+}
+
 func (s *SettingsService) IsFeatureEnabled(ctx context.Context, id types.FeatureID) bool {
 	definition, ok := types.LookupFeature(id)
 	if !ok {
+		return false
+	}
+	if s.disabledByEngineDefault(definition.SettingKey) && !s.IsConfigured(definition.SettingKey) {
 		return false
 	}
 	cfg := s.GetSettingsConfig()

@@ -220,6 +220,26 @@ func (s *Service) Update(ctx context.Context, name string, req types.QuadletUpda
 		return types.QuadletInstallReport{}, err
 	}
 
+	// Podman replaces only <install dir>[/<app> on 6.1+]/<name>; anywhere else it would write a second copy.
+	dir := path.Dir(entry.Path)
+	if rt.AppsSupported && entry.App != "" && path.Base(dir) == entry.App {
+		dir = path.Dir(dir)
+	}
+	inInstallDir := dir == "/etc/containers/systemd"
+	reload := "systemctl daemon-reload"
+	if rt.Rootless {
+		// The API does not expose the user's config dir; its quadlet root is the first containers/systemd in the path.
+		configDir, _, found := strings.Cut(dir+"/", "/containers/systemd/")
+		inInstallDir = found && configDir+"/containers/systemd" == dir && !strings.HasPrefix(dir, "/run/")
+		reload = "systemctl --user daemon-reload as the user that owns it"
+	}
+	if !inInstallDir {
+		return types.QuadletInstallReport{}, common.Classify(common.ErrConflict, fmt.Errorf(
+			"quadlet %s is stored at %s, outside the Podman quadlet install directory, and Podman can only save edits there; edit the file on the host and run %s instead",
+			name, entry.Path, reload,
+		))
+	}
+
 	return rt.Client.QuadletInstall(ctx, podman.QuadletInstallOptions{
 		File: types.QuadletFile{
 			Name:    entry.Name,
@@ -268,7 +288,17 @@ func (s *Service) Lifecycle(ctx context.Context, name string, action func(podman
 	}
 	actionErr := action(rt.Systemd, ctx, detail.UnitName)
 	if errors.Is(actionErr, common.ErrNotFound) {
-		return types.PodmanUnitStatus{}, common.Classify(common.ErrConflict, fmt.Errorf("quadlet %s has no systemd unit %s; systemd skips quadlet files it cannot parse", name, detail.UnitName))
+		// Files written outside Arcane have no unit until systemd reruns the quadlet generator.
+		if reloadErr := rt.Systemd.Reload(ctx); reloadErr != nil {
+			return types.PodmanUnitStatus{}, reloadErr
+		}
+		actionErr = action(rt.Systemd, ctx, detail.UnitName)
+	}
+	if errors.Is(actionErr, common.ErrNotFound) {
+		return types.PodmanUnitStatus{}, common.Classify(common.ErrConflict, fmt.Errorf(
+			"quadlet %s has no systemd unit %s even after a systemd daemon-reload; the quadlet generator could not parse the file",
+			name, detail.UnitName,
+		))
 	}
 	if actionErr != nil {
 		return types.PodmanUnitStatus{}, actionErr

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
+	import { watch } from 'runed';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
@@ -11,15 +12,14 @@
 	import { ActivityIcon, ContainersIcon, ProjectsIcon } from '#lib/icons/index.js';
 	import { ResourcePageLayout, type ActionButton } from '#lib/layouts/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import { containerListQuery } from '#lib/query/containers.js';
+	import { containerListQuery, invalidateContainerUpdateQueries } from '#lib/query/containers.js';
 	import { updaterOverviewQuery } from '#lib/query/images.js';
 	import { projectListQuery } from '#lib/query/projects.js';
-	import { queryKeys } from '#lib/query/query-keys.js';
 	import { imageService } from '#lib/services/image-service.js';
+	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import { environmentStore, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-	import type { ContainerListRequestOptions } from '#lib/types/ui/container.js';
-	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
+	import { createContainerUpdateActivityTracker } from '#lib/utils/container-update-activities.js';
 	import { ensureStandaloneContainerUpdatesFilter, ensureUpdatesFilter } from '#lib/utils/docker.js';
 	import {
 		actAcrossEnvironments,
@@ -28,7 +28,7 @@
 		listScopes,
 		readableEnvironments
 	} from '#lib/utils/environments.js';
-	import { scopedQueryOptions } from '#lib/utils/resource-list-page.svelte.js';
+	import { ResourceListPageState, scopedQueryOptions } from '#lib/utils/resource-list-page.svelte.js';
 	import { confirmAndApplyAllUpdates } from '#lib/utils/update-actions.js';
 
 	import ContainerUpdatesTable from './components/container-updates-table.svelte';
@@ -38,8 +38,8 @@
 	let { data } = $props();
 	const queryClient = useQueryClient();
 
-	let containerRequestOptions = $state<ContainerListRequestOptions>(untrack(() => data.containerRequestOptions));
-	let projectRequestOptions = $state<SearchPaginationSortRequest>(untrack(() => data.projectRequestOptions));
+	const containerList = new ResourceListPageState(untrack(() => data.containerRequestOptions));
+	const projectList = new ResourceListPageState(untrack(() => data.projectRequestOptions));
 	const scope = $derived(environmentStore.shownKey);
 
 	// The page loader already populated these keys, so no initialData is needed.
@@ -50,7 +50,7 @@
 			...containerListQuery(
 				scope,
 				readableEnvironments('containers:list'),
-				ensureStandaloneContainerUpdatesFilter(containerRequestOptions)
+				ensureStandaloneContainerUpdatesFilter(containerList.requestOptions)
 			),
 			refetchOnMount: false
 		})
@@ -58,7 +58,11 @@
 
 	const projectsQuery = createQuery(() =>
 		scopedQueryOptions(scope, {
-			...projectListQuery(scope, readableEnvironments('projects:list'), ensureUpdatesFilter(projectRequestOptions)),
+			...projectListQuery(
+				scope,
+				readableEnvironments('projects:list'),
+				ensureUpdatesFilter(projectList.requestOptions)
+			),
 			refetchOnMount: false
 		})
 	);
@@ -66,17 +70,32 @@
 	const containers = $derived(containersQuery.data?.envId === scope ? containersQuery.data.value : null);
 	const projects = $derived(projectsQuery.data?.envId === scope ? projectsQuery.data.value : null);
 
+	const updateActivities = createContainerUpdateActivityTracker(
+		() => environmentStore.shown.map((env) => env.id),
+		() => void invalidateContainerUpdateQueries(queryClient, 'updates')
+	);
+	watch(
+		() => scope,
+		() => activityStore.subscribeActivities(updateActivities.observe)
+	);
+
 	// Ignoring a container changes its `autoUpdateEnabled` on every container
 	// response for this environment. The table refetches its own rows afterwards,
 	// so other cached lists are only marked stale here.
 	async function invalidateContainerQueries() {
+		const environmentIds = environmentStore.shown.map((env) => env.id);
+		const ids = new Set(environmentIds);
+		const scopes = new Set(listScopes(environmentIds));
 		await Promise.all([
-			...listScopes(environmentStore.shown.map((env) => env.id)).map((scope) =>
-				queryClient.invalidateQueries({ queryKey: queryKeys.containers.listPrefix(scope), refetchType: 'none' })
-			),
-			...environmentStore.shown.map((env) =>
-				queryClient.invalidateQueries({ queryKey: queryKeys.containers.environment(env.id) })
-			)
+			queryClient.invalidateQueries({
+				predicate: ({ queryKey: [domain, scope] }) =>
+					domain === 'containers' && typeof scope === 'string' && scopes.has(scope),
+				refetchType: 'none'
+			}),
+			queryClient.invalidateQueries({
+				predicate: ({ queryKey: [domain, scope] }) =>
+					domain === 'container' && typeof scope === 'string' && ids.has(scope)
+			})
 		]);
 	}
 
@@ -86,18 +105,16 @@
 			actAcrossEnvironments(environments, (scope, config) => imageService.checkAllImages(scope, config)),
 		onSuccess: async (_result, environments) => {
 			toast.success(m.images_update_check_completed());
-			await Promise.all([
-				...listScopes(environments.map((env) => env.id)).flatMap((scope) =>
-					[queryKeys.containers, queryKeys.projects, queryKeys.images].map((keys) =>
-						queryClient.invalidateQueries({ queryKey: keys.listPrefix(scope) })
-					)
-				),
-				...environments.flatMap((env) => [
-					queryClient.invalidateQueries({ queryKey: queryKeys.containers.environment(env.id) }),
-					queryClient.invalidateQueries({ queryKey: queryKeys.projects.environment(env.id) }),
-					queryClient.invalidateQueries({ queryKey: queryKeys.images.environment(env.id) })
-				])
-			]);
+			const environmentIds = environments.map((env) => env.id);
+			const ids = new Set(environmentIds);
+			const scopes = new Set(listScopes(environmentIds));
+			await queryClient.invalidateQueries({
+				predicate: ({ queryKey: [domain, scope] }) => {
+					if (typeof scope !== 'string') return false;
+					if (domain === 'containers' || domain === 'projects' || domain === 'images') return scopes.has(scope);
+					return (domain === 'container' || domain === 'project' || domain === 'image') && ids.has(scope);
+				}
+			});
 		},
 		onError: (error) => {
 			toast.error(m.images_update_check_failed(), { description: extractApiErrorMessage(error) });
@@ -218,7 +235,11 @@
 </script>
 
 {#snippet loadingState()}
-	<div class="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground" role="status" aria-live="polite">
+	<div
+		class="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
+		role="status"
+		aria-live="polite"
+	>
 		<Spinner tone="muted" />
 		<span>{m.common_loading()}</span>
 	</div>
@@ -254,48 +275,45 @@
 				</Tabs.Content>
 
 				<Tabs.Content value="containers" class="mt-4">
-					{#key `${scope}-containers`}
-						{#if containersQuery.isError}
-							<EmptyState
-								icon={ContainersIcon}
-								title={m.common_load_failed({ resource: m.standalone_containers() })}
-								description={extractApiErrorMessage(containersQuery.error)}
-								actionLabel={m.common_retry()}
-								onAction={() => containersQuery.refetch()}
-							/>
-						{:else if containers}
-							<ContainerUpdatesTable
-								{containers}
-								bind:requestOptions={containerRequestOptions}
-								onAutoUpdateChanged={invalidateContainerQueries}
-								onRetry={() => containersQuery.refetch()}
-							/>
-						{:else}
-							{@render loadingState()}
-						{/if}
-					{/key}
+					{#if containersQuery.isError}
+						<EmptyState
+							icon={ContainersIcon}
+							title={m.common_load_failed({ resource: m.standalone_containers() })}
+							description={extractApiErrorMessage(containersQuery.error)}
+							actionLabel={m.common_retry()}
+							onAction={() => containersQuery.refetch()}
+						/>
+					{:else if containers}
+						<ContainerUpdatesTable
+							{containers}
+							bind:requestOptions={containerList.requestOptions}
+							onAutoUpdateChanged={invalidateContainerQueries}
+							onActivityAccepted={updateActivities.accept}
+							onRetry={() => containersQuery.refetch()}
+						/>
+					{:else}
+						{@render loadingState()}
+					{/if}
 				</Tabs.Content>
 
 				<Tabs.Content value="projects" class="mt-4">
-					{#key `${scope}-projects`}
-						{#if projectsQuery.isError}
-							<EmptyState
-								icon={ProjectsIcon}
-								title={m.common_load_failed({ resource: m.projects_title() })}
-								description={extractApiErrorMessage(projectsQuery.error)}
-								actionLabel={m.common_retry()}
-								onAction={() => projectsQuery.refetch()}
-							/>
-						{:else if projects}
-							<ProjectUpdatesTable
-								{projects}
-								bind:requestOptions={projectRequestOptions}
-								onRetry={() => projectsQuery.refetch()}
-							/>
-						{:else}
-							{@render loadingState()}
-						{/if}
-					{/key}
+					{#if projectsQuery.isError}
+						<EmptyState
+							icon={ProjectsIcon}
+							title={m.common_load_failed({ resource: m.projects_title() })}
+							description={extractApiErrorMessage(projectsQuery.error)}
+							actionLabel={m.common_retry()}
+							onAction={() => projectsQuery.refetch()}
+						/>
+					{:else if projects}
+						<ProjectUpdatesTable
+							{projects}
+							bind:requestOptions={projectList.requestOptions}
+							onRetry={() => projectsQuery.refetch()}
+						/>
+					{:else}
+						{@render loadingState()}
+					{/if}
 				</Tabs.Content>
 			</Tabs.Root>
 		</div>

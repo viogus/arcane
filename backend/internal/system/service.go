@@ -11,13 +11,13 @@ import (
 	"sync"
 	"time"
 
-	mobyContainer "github.com/moby/moby/api/types/container"
-	mobyMount "github.com/moby/moby/api/types/mount"
-	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
 	"go.uber.org/fx"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
+
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
@@ -37,8 +37,9 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
-	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	networkInternal "getarcane.dev/arcane/v3/internal/network"
+	podmanInternal "getarcane.dev/arcane/v3/internal/podman"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
@@ -53,6 +54,7 @@ import (
 	versionInternal "getarcane.dev/arcane/v3/internal/version"
 	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/francis"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
@@ -78,29 +80,30 @@ type (
 	SystemServiceParams struct {
 		fx.In
 
-		DB                 *database.DB
-		DockerService      *dockerInternal.DockerClientService
-		ContainerService   *containerInternal.ContainerService
-		ImageUpdateService *imageupdateInternal.ImageUpdateService
-		VolumeService      *volumeInternal.VolumeService
-		NetworkService     *networkInternal.NetworkService
-		SettingsService    *settingsInternal.SettingsService
-		ActivityService    *activityInternal.ActivityService
-		VersionService     *versionInternal.VersionService
-		EventService       *eventInternal.EventService
-		ProjectService     *projectInternal.ProjectService
-		RegistryService    *registryInternal.ContainerRegistryService
-		BackupEngine       *backupInternal.Engine
-		BackupRepository   *backupInternal.VolumeRepository
-		S3Destinations     *s3Internal.S3DestinationService
-		RecoveryKeys       *backupInternal.RecoveryKeyStore
-		Policies           *backupInternal.Policies
-		Actors             *francis.Runtime
-		Config             *config.Config
-		SettingsEnv        settingsInternal.Env
-		Ctx                context.Context
-		Scheduler          types.DynamicScheduler
-		Admission          *runs.Admission
+		DB               *database.DB
+		DockerService    *dockerInternal.DockerClientService
+		ContainerService *containerInternal.ContainerService
+		ImageService     *imageInternal.ImageService
+		VolumeService    *volumeInternal.VolumeService
+		NetworkService   *networkInternal.NetworkService
+		PodmanService    *podmanInternal.Service
+		SettingsService  *settingsInternal.SettingsService
+		ActivityService  *activityInternal.ActivityService
+		VersionService   *versionInternal.VersionService
+		EventService     *eventInternal.EventService
+		ProjectService   *projectInternal.ProjectService
+		RegistryService  *registryInternal.ContainerRegistryService
+		BackupEngine     *backupInternal.Engine
+		BackupRepository *backupInternal.VolumeRepository
+		S3Destinations   *s3Internal.S3DestinationService
+		RecoveryKeys     *backupInternal.RecoveryKeyStore
+		Policies         *backupInternal.Policies
+		Actors           *francis.Runtime
+		Config           *config.Config
+		SettingsEnv      settingsInternal.Env
+		Ctx              context.Context
+		Scheduler        types.DynamicScheduler
+		Admission        *runs.Admission
 	}
 
 	startMatchingContainersOptions struct {
@@ -127,7 +130,7 @@ const (
 		"resource_type, 'Arcane' AS resource_name, '' AS resource_id, FALSE AS resource_missing FROM system_backup_runs UNION ALL SELECT id, size, " +
 		"created_at, status, trigger, destination, format, local_snapshot_id, remote_snapshot_id, COALESCE(remote_instance_id, '') AS remote_instance_id, " +
 		"s3_destination_id, policy_id, error, 'volume' AS type, 'volume' AS resource_type, volume_name AS resource_name, " +
-		"'' AS resource_id, FALSE AS resource_missing FROM volume_backups UNION ALL " +
+		"'' AS resource_id, FALSE AS resource_missing FROM volume_backups WHERE environment_id = ? UNION ALL " +
 		"SELECT id, size, created_at, status, trigger, destination, '' AS format, local_snapshot_id, remote_snapshot_id, COALESCE(remote_instance_id, '') AS remote_instance_id, " +
 		"s3_destination_id, policy_id, error, 'project' AS type, 'project' AS resource_type, project_name AS resource_name, " +
 		"project_id AS resource_id, NOT EXISTS (SELECT 1 FROM projects WHERE projects.id = project_backups.project_id) AS resource_missing " +
@@ -146,12 +149,13 @@ func NewSystemService(p SystemServiceParams) *SystemService {
 			TTL:      dockerHostMemoryCacheTTL,
 		},
 		prune: prune.NewService(prune.ServiceParams{
-			Location:           p.Config.GetLocation(),
-			DockerService:      p.DockerService,
-			ActivityService:    p.ActivityService,
-			ImageUpdateService: p.ImageUpdateService,
-			VolumeService:      p.VolumeService,
-			NetworkService:     p.NetworkService,
+			Location:        p.Config.GetLocation(),
+			DockerService:   p.DockerService,
+			ActivityService: p.ActivityService,
+			ImageService:    p.ImageService,
+			VolumeService:   p.VolumeService,
+			NetworkService:  p.NetworkService,
+			PodmanService:   p.PodmanService,
 		}),
 		upgrade: upgrade.NewService(upgrade.ServiceParams{
 			DB:                    p.DB,
@@ -347,7 +351,7 @@ func (s *SystemService) performBatchContainerAction(ctx context.Context, environ
 		Stopped:    kit.Ternary(opts.ActionName == "start", nil, processed),
 		Failed:     failed,
 		Errors:     errs,
-		ActivityID: mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer(),
+		ActivityID: kit.NonZeroPtr(strings.TrimSpace(activityID)),
 	}
 	if activityID != "" {
 		_, completeErr := s.activityService.CompleteActivity(
@@ -677,7 +681,9 @@ func (s *SystemService) backupStore() systembackup.Store {
 		CountVolumeRepositoryRuns: func(ctx context.Context) (int64, error) {
 			var volumeRuns, projectRuns int64
 			err := errors.Join(
-				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).Where("format = ?", volumeInternal.VolumeBackupFormatRustic).Count(&volumeRuns).Error,
+				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
+					Where("environment_id = ? AND format = ?", envcontext.EnvironmentIDOrDefault(ctx), volumeInternal.VolumeBackupFormatRustic).
+					Count(&volumeRuns).Error,
 				s.db.WithContext(ctx).Table("project_backups").Count(&projectRuns).Error,
 			)
 			return volumeRuns + projectRuns, err
@@ -685,13 +691,15 @@ func (s *SystemService) backupStore() systembackup.Store {
 		CountRunningVolumeBackups: func(ctx context.Context) (int64, error) {
 			var volumeRuns, projectRuns int64
 			err := errors.Join(
-				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).Where("status = ?", volumeInternal.VolumeBackupStatusRunning).Count(&volumeRuns).Error,
+				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
+					Where("environment_id = ? AND status = ?", envcontext.EnvironmentIDOrDefault(ctx), volumeInternal.VolumeBackupStatusRunning).
+					Count(&volumeRuns).Error,
 				s.db.WithContext(ctx).Table("project_backups").Where("status = ?", types.VolumeBackupStatusRunning).Count(&projectRuns).Error,
 			)
 			return volumeRuns + projectRuns, err
 		},
 		ListHistory: func(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
-			query := s.db.WithContext(ctx).Table("(?) AS backup_history", s.db.Raw(systemBackupHistoryUnion))
+			query := s.db.WithContext(ctx).Table("(?) AS backup_history", s.db.Raw(systemBackupHistoryUnion, envcontext.EnvironmentIDOrDefault(ctx)))
 			if term := strings.TrimSpace(params.Search); term != "" {
 				pattern := "%" + term + "%"
 				query = query.Where("id LIKE ? OR status LIKE ? OR trigger LIKE ? OR destination LIKE ? OR COALESCE(error, '') LIKE ? OR "+

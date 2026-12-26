@@ -2,11 +2,14 @@
 	import { goto, refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { createQuery } from '@tanstack/svelte-query';
+	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import { z } from 'zod/v4';
 
 	import { ActionButtonGroup, type ActionButton } from '#lib/components/action-button-group/index.js';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import ServiceEditorDialog from '#lib/components/dialogs/service-editor-dialog.svelte';
+	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import { LabelsList } from '#lib/components/labels/index.js';
 	import ResourceNotFound from '#lib/components/resource-not-found.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
@@ -59,6 +62,7 @@
 		getSwarmServiceModeVariant,
 		isSwarmServiceModeScalable
 	} from '#lib/utils/docker.js';
+	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	import ServiceConfiguration from '../components/service-configuration.svelte';
@@ -67,14 +71,13 @@
 	import ServiceOverview from '../components/service-overview.svelte';
 	import ServiceStorage from '../components/service-storage.svelte';
 	import ServiceTasksPanel from '../components/service-tasks-panel.svelte';
+	import { confirmDeleteService } from '../delete-service';
 
 	let { data } = $props();
 	const serviceQuery = createQuery(() => swarmServiceQuery(data.envId, data.serviceId));
 	const service = $derived<SwarmServiceInspect>(serviceQuery.data ?? data.service);
 
 	let scaleDialogOpen = $state(false);
-	let userScaleReplicas = $state<number | null>(null);
-	let userScaleReplicasServiceId = $state<string | null>(null);
 	const isLoading = $state({ update: false, rollback: false, forceUpdate: false, remove: false, scale: false });
 
 	let editOpen = $state(false);
@@ -116,9 +119,12 @@
 		}
 		return spec?.Mode?.Replicated?.Replicas ?? 1;
 	});
-	const scaleReplicas = $derived.by(() => {
-		if (userScaleReplicasServiceId === service?.id && userScaleReplicas !== null) return userScaleReplicas;
-		return desiredReplicas;
+	const nonNegativeInteger = { error: () => m.non_negative_integer() };
+	const scaleSchema = z.object({ replicas: z.int(nonNegativeInteger).min(0, nonNegativeInteger) });
+	// Starts from the current count for each service and each time the dialog opens.
+	const scaleForm = $derived.by(() => {
+		void [data.envId, service?.id, scaleDialogOpen];
+		return createForm(scaleSchema, { replicas: untrack(() => desiredReplicas) });
 	});
 
 	const envVars = $derived(containerSpec?.Env || []);
@@ -169,7 +175,9 @@
 	const endpointPorts = $derived<SwarmServicePort[]>(
 		((service?.endpoint?.['Ports'] as RawSwarmServicePort[] | undefined) ?? []).map(normalizePort)
 	);
-	const specNetworks = $derived<ServiceNetworkAttachment[]>((spec?.TaskTemplate?.Networks ?? []).map(normalizeNetworkAttachment));
+	const specNetworks = $derived<ServiceNetworkAttachment[]>(
+		(spec?.TaskTemplate?.Networks ?? []).map(normalizeNetworkAttachment)
+	);
 	const virtualIPs = $derived<ServiceVirtualIP[]>(
 		((service?.endpoint?.['VirtualIPs'] as RawServiceVirtualIP[] | undefined) ?? []).map(normalizeVirtualIP)
 	);
@@ -279,12 +287,6 @@
 		urlTab.select(value);
 	}
 
-	function onScaleReplicasInput(event: Event) {
-		const input = event.currentTarget as HTMLInputElement;
-		userScaleReplicasServiceId = service?.id ?? null;
-		userScaleReplicas = Number(input.value);
-	}
-
 	async function refreshData() {
 		await refreshAll();
 	}
@@ -355,32 +357,21 @@
 
 	function handleDelete() {
 		// Captured now: the dialog outlives navigation to another service.
-		const target = { id: service.id, envId, name: serviceName };
-		openConfirmDialog({
-			title: m.common_delete_title({ resource: m.swarm_service() }),
-			message: m.common_delete_confirm({ resource: m.swarm_service() }),
-			confirm: {
-				label: m.common_delete(),
-				destructive: true,
-				action: async () => {
-					isLoading.remove = true;
-					await handleApiResultWithCallbacks({
-						result: await tryCatch(swarmService.removeService(target.id, target.envId)),
-						message: m.common_delete_failed({ resource: `${m.swarm_service()} "${target.name}"` }),
-						setLoadingState: (v) => (isLoading.remove = v),
-						onSuccess: async () => {
-							toast.success(m.common_delete_success({ resource: `${m.swarm_service()} "${target.name}"` }));
-							if (service?.id === target.id) goto(resolve('/(app)/swarm/services'));
-						}
-					});
-				}
+		const target = { id: service.id, environmentId: envId, name: serviceName };
+		confirmDeleteService(
+			target,
+			(loading) => (isLoading.remove = loading),
+			() => {
+				if (service?.id === target.id) goto(resolve('/(app)/swarm/services'));
 			}
-		});
+		);
 	}
 
 	async function handleScale() {
 		if (!service?.id || !canScaleService) return;
-		const replicas = Math.max(0, Number(scaleReplicas) || 0);
+		const values = scaleForm.validate();
+		if (!values) return;
+		const { replicas } = values;
 		isLoading.scale = true;
 		await handleApiResultWithCallbacks({
 			result: await tryCatch(swarmService.scaleService(service.id, { replicas }, envId)),
@@ -396,16 +387,27 @@
 </script>
 
 {#if service}
-	<TabbedPageLayout backUrl="/swarm/services" backLabel={m.common_back()} {tabItems} {selectedTab} {onTabChange}>
+	<TabbedPageLayout
+		backUrl={resolve('/(app)/swarm/services')}
+		backLabel={m.common_back()}
+		{tabItems}
+		{selectedTab}
+		{onTabChange}
+	>
 		{#snippet headerInfo()}
 			<div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-				<div class="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary/10">
-					<ContainersIcon class="size-5 text-primary" />
+				<div class="flex min-h-9 min-w-0 items-center">
+					<EnvironmentDestinationSelect value={envId} variant="prefix" readonly />
+					<h1
+						class="max-w-40 min-w-0 truncate text-sm font-semibold sm:max-w-56 md:max-w-72 lg:max-w-88"
+						title={serviceName}
+					>
+						{serviceName}
+					</h1>
 				</div>
-				<h1 class="max-w-40 min-w-0 truncate text-sm font-semibold sm:max-w-56 md:max-w-72 lg:max-w-88" title={serviceName}>
-					{serviceName}
-				</h1>
-				<Badge variant={getSwarmServiceModeVariant(serviceMode)} minWidth="20">{getSwarmServiceModeLabel(serviceMode)}</Badge>
+				<Badge variant={getSwarmServiceModeVariant(serviceMode)} minWidth="20">
+					{getSwarmServiceModeLabel(serviceMode)}
+				</Badge>
 				{#if showsReplicas}
 					<span class="font-mono text-sm text-muted-foreground">
 						{desiredReplicas}
@@ -417,13 +419,13 @@
 
 		{#snippet headerActions()}
 			{#if serviceActions.length > 0}
-				<ActionButtonGroup size="sm" buttons={serviceActions} />
+				<ActionButtonGroup buttons={serviceActions} />
 			{/if}
 		{/snippet}
 
 		{#snippet tabContent(_activeTab)}
 			<Tabs.Content value="overview" class="h-full">
-				<ServiceOverview {service} {serviceName} {serviceImage} {serviceMode} {desiredReplicas} {labels} />
+				<ServiceOverview {service} {serviceName} {serviceImage} {labels} />
 			</Tabs.Content>
 
 			<Tabs.Content value="logs" class="h-full">
@@ -442,7 +444,16 @@
 
 			{#if showConfiguration}
 				<Tabs.Content value="config" class="h-full">
-					<ServiceConfiguration {envVars} {command} {args} {workingDir} {user} {hostname} {hasEnvVars} {hasAdvancedConfig} />
+					<ServiceConfiguration
+						{envVars}
+						{command}
+						{args}
+						{workingDir}
+						{user}
+						{hostname}
+						{hasEnvVars}
+						{hasAdvancedConfig}
+					/>
 				</Tabs.Content>
 			{/if}
 
@@ -472,23 +483,20 @@
 			title={m.swarm_service_scale()}
 			description={m.swarm_service_scale_description({ name: serviceName })}
 		>
-			<form
-				class="grid gap-2 py-4"
-				onsubmit={(event) => {
-					event.preventDefault();
-					void handleScale();
-				}}
-			>
+			<form class="grid gap-2 py-4" onsubmit={preventDefault(handleScale)}>
 				<Label for="swarm-service-scale-replicas">{m.swarm_replicas()}</Label>
 				<Input
 					id="swarm-service-scale-replicas"
 					type="number"
 					min="0"
 					step="1"
-					value={scaleReplicas}
-					oninput={onScaleReplicasInput}
+					bind:value={scaleForm.inputs.replicas.value}
 					disabled={isLoading.scale}
+					aria-invalid={!!scaleForm.inputs.replicas.error}
 				/>
+				{#if scaleForm.inputs.replicas.error}
+					<p class="text-xs font-medium text-destructive">{scaleForm.inputs.replicas.error}</p>
+				{/if}
 			</form>
 
 			{#snippet footer()}
@@ -519,7 +527,7 @@
 	<ResourceNotFound
 		resource={m.swarm_service()}
 		resourceListTitle={m.services()}
-		backHref="/swarm/services"
+		backHref={resolve('/(app)/swarm/services')}
 		onRetry={refreshData}
 	/>
 {/if}

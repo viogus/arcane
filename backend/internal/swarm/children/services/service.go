@@ -14,11 +14,14 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
+	"golang.org/x/sync/errgroup"
+
 	mobyNetwork "github.com/moby/moby/api/types/network"
 	mobySwarm "github.com/moby/moby/api/types/swarm"
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
+	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker"
 
 	"getarcane.dev/arcane/v3/internal/common"
@@ -60,6 +63,7 @@ var servicePagination = pagination.Config[types.SwarmServiceSummary]{
 	},
 	SortBindings: []pagination.SortBinding[types.SwarmServiceSummary]{
 		{Key: "name", Fn: func(a, b types.SwarmServiceSummary) int { return strings.Compare(a.Name, b.Name) }},
+		{Key: "stackName", Fn: func(a, b types.SwarmServiceSummary) int { return strings.Compare(a.StackName, b.StackName) }},
 		{Key: "image", Fn: func(a, b types.SwarmServiceSummary) int { return strings.Compare(a.Image, b.Image) }},
 		{Key: "mode", Fn: func(a, b types.SwarmServiceSummary) int { return strings.Compare(a.Mode, b.Mode) }},
 		{Key: "replicas", Fn: func(a, b types.SwarmServiceSummary) int {
@@ -245,10 +249,14 @@ func (s *Service) enrichServiceMounts(
 	}
 
 	mounts := make([]types.SwarmServiceMount, 0, len(containerSpec.Mounts))
+	volumes := make(map[string]mobyClient.VolumeInspectResult)
 	for _, serviceMount := range containerSpec.Mounts {
 		volumeInfo := func() mobyClient.VolumeInspectResult {
-			if serviceMount.Type != "volume" || serviceMount.Source == "" {
+			if serviceMount.Type != "volume" || serviceMount.Source == "" || common.HasDotSegment(serviceMount.Source) {
 				return mobyClient.VolumeInspectResult{}
+			}
+			if cached, ok := volumes[serviceMount.Source]; ok {
+				return cached
 			}
 			result, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.VolumeInspectResult, error) {
 				return dockerClient.VolumeInspect(ctx, serviceMount.Source, mobyClient.VolumeInspectOptions{})
@@ -256,8 +264,10 @@ func (s *Service) enrichServiceMounts(
 			if err != nil {
 				return mobyClient.VolumeInspectResult{}
 			}
+			volumes[serviceMount.Source] = result
 			return result
 		}().Volume
+		//exhaustruct:enforce
 		mounts = append(mounts, types.SwarmServiceMount{
 			Type:          string(serviceMount.Type),
 			Source:        serviceMount.Source,
@@ -520,23 +530,52 @@ func (s *Service) ScaleService(ctx context.Context, serviceID string, replicas u
 }
 
 func (s *Service) summarizeServices(ctx context.Context, services []mobySwarm.Service) ([]types.SwarmServiceSummary, error) {
-	nodesResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NodeListResult, error) {
-		return dockerClient.NodeList(ctx, mobyClient.NodeListOptions{})
+	var (
+		nodesResult    mobyClient.NodeListResult
+		networksResult mobyClient.NetworkListResult
+		tasksResult    mobyClient.TaskListResult
+	)
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.Go(func() (workerErr error) {
+		defer concurrency.RecoverToError(&workerErr, "swarm worker")
+
+		nodesResult, workerErr = s.docker.Call(groupCtx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NodeListResult, error) {
+			return dockerClient.NodeList(ctx, mobyClient.NodeListOptions{})
+		})
+		if workerErr != nil {
+			return fmt.Errorf("failed to list swarm nodes: %w", workerErr)
+		}
+		return nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list swarm nodes: %w", err)
+	group.Go(func() (workerErr error) {
+		defer concurrency.RecoverToError(&workerErr, "swarm worker")
+
+		networksResult, workerErr = s.docker.Call(groupCtx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NetworkListResult, error) {
+			return dockerClient.NetworkList(ctx, mobyClient.NetworkListOptions{})
+		})
+		if workerErr != nil {
+			return fmt.Errorf("failed to list networks: %w", workerErr)
+		}
+		return nil
+	})
+	group.Go(func() (workerErr error) {
+		defer concurrency.RecoverToError(&workerErr, "swarm worker")
+
+		tasksResult, workerErr = s.docker.Call(groupCtx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskListResult, error) {
+			return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{})
+		})
+		if workerErr != nil {
+			return fmt.Errorf("failed to list swarm tasks: %w", workerErr)
+		}
+		return nil
+	})
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 
 	nodeNameByID := make(map[string]string, len(nodesResult.Items))
 	for _, node := range nodesResult.Items {
 		nodeNameByID[node.ID] = node.Description.Hostname
-	}
-
-	networksResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NetworkListResult, error) {
-		return dockerClient.NetworkList(ctx, mobyClient.NetworkListOptions{})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list networks: %w", err)
 	}
 
 	networkNameByID := make(map[string]string, len(networksResult.Items))
@@ -547,13 +586,6 @@ func (s *Service) summarizeServices(ctx context.Context, services []mobySwarm.Se
 	serviceIDs := make(map[string]struct{}, len(services))
 	for _, service := range services {
 		serviceIDs[service.ID] = struct{}{}
-	}
-
-	tasksResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskListResult, error) {
-		return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list swarm tasks: %w", err)
 	}
 
 	serviceNodes := make(map[string]map[string]struct{})

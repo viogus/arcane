@@ -22,4 +22,6 @@
 	});
 </script>
 
-<AllEnvironmentsView heroGreeting={dashboardHeroGreeting} />
+<div class="flex flex-col gap-4 pb-6">
+	<AllEnvironmentsView heroGreeting={dashboardHeroGreeting} />
+</div>

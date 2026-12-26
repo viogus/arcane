@@ -1,3 +1,5 @@
+import { SvelteSet } from 'svelte/reactivity';
+
 import { m } from '#lib/paraglide/messages.js';
 import type { WorkspaceFileDraft } from '#lib/types/ui/workspace.js';
 import {
@@ -37,14 +39,15 @@ type WorkspaceDraftStateOptions = {
 };
 
 export class WorkspaceDraftState {
-	files = $state<WorkspaceFileDraft[]>([]);
+	files = $state.raw<WorkspaceFileDraft[]>([]);
+	initialPaths = $state.raw<Record<string, string>>({});
 	contents = $state<Record<string, string>>({});
-	stagedFiles = $state<Record<string, File>>({});
-	binaryFiles = $state<Record<string, boolean>>({});
-	uploadedText = $state<Record<string, string>>({});
+	stagedFiles = $state.raw<Record<string, File>>({});
+	binaryFiles = $state.raw<Record<string, boolean>>({});
+	uploadedText = $state.raw<Record<string, string>>({});
 	hasErrors = $state<Record<string, boolean>>({});
 	validationReady = $state<Record<string, boolean>>({});
-	openTabs = $state<string[]>([]);
+	openTabs = $state.raw<string[]>([]);
 	selectedKey = $state('');
 
 	readonly #fallbackTab: string;
@@ -58,6 +61,7 @@ export class WorkspaceDraftState {
 
 	constructor(options: WorkspaceDraftStateOptions) {
 		this.files = options.initialFiles?.map((file) => ({ ...file })) ?? [];
+		this.initialPaths = Object.fromEntries(this.files.map(({ relativePath }) => [relativePath, relativePath]));
 		this.contents = { ...options.initialContents };
 		this.hasErrors = { ...options.initialErrors };
 		this.validationReady = { ...options.initialValidationReady };
@@ -121,7 +125,7 @@ export class WorkspaceDraftState {
 	}
 
 	get paths(): ReadonlySet<string> {
-		return new Set(this.entries.map((file) => file.relativePath));
+		return new SvelteSet(this.entries.map((file) => file.relativePath));
 	}
 
 	get validOpenTabs(): string[] {
@@ -217,6 +221,7 @@ export class WorkspaceDraftState {
 
 	remove = (relativePath: string) => {
 		this.files = this.files.filter((file) => !workspaceFilePathMatches(file.relativePath, relativePath));
+		this.initialPaths = removeWorkspaceFileRecord(this.initialPaths, relativePath);
 		this.contents = removeWorkspaceFileRecord(this.contents, relativePath);
 		this.stagedFiles = removeWorkspaceFileRecord(this.stagedFiles, relativePath);
 		this.binaryFiles = removeWorkspaceFileRecord(this.binaryFiles, relativePath);
@@ -265,6 +270,7 @@ export class WorkspaceDraftState {
 			...file,
 			relativePath: remapWorkspaceFilePath(file.relativePath, oldPath, newPath)
 		}));
+		this.initialPaths = remapWorkspaceFileRecord(this.initialPaths, oldPath, newPath);
 		this.contents = remapWorkspaceFileRecord(this.contents, oldPath, newPath);
 		this.stagedFiles = remapWorkspaceFileRecord(this.stagedFiles, oldPath, newPath);
 		this.binaryFiles = remapWorkspaceFileRecord(this.binaryFiles, oldPath, newPath);

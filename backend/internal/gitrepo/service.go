@@ -9,12 +9,12 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/samber/mo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/builds/pkg/contextsource"
+	"kit.getarcane.app/cache"
 	"kit.getarcane.app/normalization"
 	"kit.getarcane.app/sys/crypto"
 
@@ -36,6 +36,7 @@ type (
 		*git.Client
 
 		db                    *database.DB
+		publicKeys            *cache.Cache[string, string]
 		eventService          *eventInternal.EventService
 		settingsService       *settingsInternal.SettingsService
 		queueSync             func(context.Context)
@@ -67,6 +68,7 @@ func NewGitRepositoryService(p GitRepositoryServiceParams) *GitRepositoryService
 	return &GitRepositoryService{
 		Client:                git.NewClient(p.WorkDir),
 		db:                    p.DB,
+		publicKeys:            &cache.Cache[string, string]{Capacity: 1024},
 		eventService:          p.EventService,
 		settingsService:       p.SettingsService,
 		checkRemoteReferences: p.CheckRemoteReferences,
@@ -174,7 +176,7 @@ func (s *GitRepositoryService) CreateRepository(ctx context.Context, req types.G
 		return nil, err
 	}
 	authType := req.AuthType
-	credentialID := mo.EmptyableToOption(kit.FromPtr(req.CredentialID)).ToPointer()
+	credentialID := kit.NonZeroPtr(kit.FromPtr(req.CredentialID))
 	if credentialID != nil {
 		credential, err := s.repositoryCredential(ctx, *credentialID, req.URL)
 		if err != nil {
@@ -245,7 +247,7 @@ func (s *GitRepositoryService) UpdateRepository(ctx context.Context, id string, 
 
 	credentialID := repository.CredentialID
 	if change.Submitted["credentialId"] {
-		credentialID = mo.EmptyableToOption(kit.FromPtr(change.Request.CredentialID)).ToPointer()
+		credentialID = kit.NonZeroPtr(kit.FromPtr(change.Request.CredentialID))
 	}
 	updates := make(map[string]any)
 	if credentialID != nil {
@@ -614,17 +616,17 @@ func syncRepository(db *gorm.DB, item types.GitRepositorySync, existing *GitRepo
 	if create {
 		existing = &GitRepository{ID: item.ID}
 	}
-	needsUpdate := update.ApplyChanged(&existing.Name, mo.Some(item.Name))
-	needsUpdate = update.ApplyNullable(&existing.CredentialID, mo.PointerToOption(item.CredentialID)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.URL, mo.Some(item.URL)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.Provider, mo.Some(item.Provider)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.AuthType, mo.Some(item.AuthType)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.Username, mo.Some(item.Username)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.SSHHostKeyVerification, mo.Some(cmp.Or(item.SSHHostKeyVerification, "accept_new"))) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.CommitAuthorName, mo.Some(item.CommitAuthorName)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.CommitAuthorEmail, mo.Some(item.CommitAuthorEmail)) || needsUpdate
-	needsUpdate = update.ApplyNullable(&existing.Description, mo.PointerToOption(item.Description)) || needsUpdate
-	needsUpdate = update.ApplyChanged(&existing.Enabled, mo.Some(item.Enabled)) || needsUpdate
+	needsUpdate := update.ApplyChanged(&existing.Name, kit.Some(item.Name))
+	needsUpdate = update.ApplyNullable(&existing.CredentialID, kit.PointerToOption(item.CredentialID)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.URL, kit.Some(item.URL)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.Provider, kit.Some(item.Provider)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.AuthType, kit.Some(item.AuthType)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.Username, kit.Some(item.Username)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.SSHHostKeyVerification, kit.Some(cmp.Or(item.SSHHostKeyVerification, "accept_new"))) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.CommitAuthorName, kit.Some(item.CommitAuthorName)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.CommitAuthorEmail, kit.Some(item.CommitAuthorEmail)) || needsUpdate
+	needsUpdate = update.ApplyNullable(&existing.Description, kit.PointerToOption(item.Description)) || needsUpdate
+	needsUpdate = update.ApplyChanged(&existing.Enabled, kit.Some(item.Enabled)) || needsUpdate
 
 	signingKey, passphrase := item.SigningKey, item.SigningKeyPassphrase
 	if signingKey == "" {

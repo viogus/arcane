@@ -9,17 +9,20 @@
 	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
+	import { EmptyState } from '#lib/components/states/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { ApiKeyIcon, ClockIcon, ContainersIcon, EditIcon, GlobeIcon, RefreshIcon, VariableIcon } from '#lib/icons/index.js';
+	import { ApiKeyIcon, ClockIcon, EditIcon, GlobeIcon, RefreshIcon, VariableIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Paginated } from '#lib/types/base.js';
 	import type { Environment } from '#lib/types/environment.js';
 	import type { Provider } from '#lib/types/provider.js';
 	import { GLOBAL_SCOPE } from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { hasAnyPermission } from '#lib/utils/auth.js';
-	import { formatDateTime, instantEpochMilliseconds } from '#lib/utils/formatting.js';
+	import { formatDateTime } from '#lib/utils/formatting.js';
+
+	import InjectedBadge from './injected-badge.svelte';
+	import ProviderIcon from './provider-icon.svelte';
+	import { byTimestamp, environmentNameMap, providerIconUrl, singlePageTableData, sortRows } from './table-helpers.js';
 
 	let {
 		providers,
@@ -37,14 +40,17 @@
 		onDelete: (provider: Provider) => void;
 	} = $props();
 
-	let requestOptions = $state<SearchPaginationSortRequest>({ pagination: { page: 1, limit: 20 } });
-	let mobileFieldVisibility = $state<MobileFieldVisibility>({});
+	let requestOptions = $state.raw<SearchPaginationSortRequest>({ pagination: { page: 1, limit: 20 } });
+	let mobileFieldVisibility = $state.raw<MobileFieldVisibility>({});
 
 	const canMutateProviders = $derived(
-		hasAnyPermission(['variables:providers:update', 'variables:providers:refresh', 'variables:providers:delete'], GLOBAL_SCOPE)
+		hasAnyPermission(
+			['variables:providers:update', 'variables:providers:refresh', 'variables:providers:delete'],
+			GLOBAL_SCOPE
+		)
 	);
 
-	const envNameById = $derived(new Map(environments.map((environment) => [environment.id, environment.name])));
+	const envNameById = $derived(environmentNameMap(environments));
 
 	function enabledBadge(provider: Provider) {
 		if (provider.enabled) return { variant: 'green' as const, text: m.common_enabled() };
@@ -64,30 +70,14 @@
 			);
 		}
 
-		const sort = requestOptions.sort;
-		if (sort?.column === 'name') {
-			list.sort((a, b) => a.name.localeCompare(b.name));
-			if (sort.direction === 'desc') list.reverse();
-		} else if (sort?.column === 'lastKeyCount') {
-			list.sort((a, b) => a.lastKeyCount - b.lastKeyCount);
-			if (sort.direction === 'desc') list.reverse();
-		} else if (sort?.column === 'lastFetchedAt') {
-			const fetchedMs = new Map(list.map((p) => [p, p.lastFetchedAt ? (instantEpochMilliseconds(p.lastFetchedAt) ?? 0) : 0]));
-			list.sort((a, b) => (fetchedMs.get(a) ?? 0) - (fetchedMs.get(b) ?? 0));
-			if (sort.direction === 'desc') list.reverse();
-		}
-		return list;
+		return sortRows(list, requestOptions.sort, {
+			name: (a, b) => a.name.localeCompare(b.name),
+			lastKeyCount: (a, b) => a.lastKeyCount - b.lastKeyCount,
+			lastFetchedAt: byTimestamp((provider) => provider.lastFetchedAt)
+		});
 	});
 
-	const tableData = $derived<Paginated<Provider>>({
-		data: filteredProviders,
-		pagination: {
-			totalPages: 1,
-			totalItems: filteredProviders.length,
-			currentPage: 1,
-			itemsPerPage: Math.max(filteredProviders.length, 1)
-		}
-	});
+	const tableData = $derived(singlePageTableData(filteredProviders));
 
 	const columns = [
 		{ accessorKey: 'name', title: m.common_name(), sortable: true, cell: NameCell },
@@ -107,11 +97,7 @@
 </script>
 
 {#if providers.length === 0}
-	<div class="flex flex-col items-center justify-center py-12 text-sm text-muted-foreground">
-		<ApiKeyIcon class="mb-3 size-10 opacity-40" />
-		<p class="font-medium">{m.no_providers()}</p>
-		<p class="mt-1">{m.no_providers_description()}</p>
-	</div>
+	<EmptyState icon={ApiKeyIcon} title={m.no_providers()} description={m.no_providers_description()} />
 {:else}
 	<ArcaneTable
 		persistKey="arcane-providers-table"
@@ -131,12 +117,7 @@
 	<div class="flex min-w-0 flex-col gap-1">
 		<div class="flex items-center gap-2">
 			<span class="text-sm font-medium">{item.name}</span>
-			{#if item.injectIntoContainers}
-				<Badge variant="blue" size="sm" title={m.inject_into_all_containers()}>
-					<ContainersIcon class="size-3" />
-					{m.injected()}
-				</Badge>
-			{/if}
+			<InjectedBadge injected={item.injectIntoContainers} />
 		</div>
 		{#if item.lastError}
 			<p class="line-clamp-2 max-w-100 text-xs text-destructive" title={item.lastError}>{item.lastError}</p>
@@ -146,7 +127,11 @@
 
 {#snippet PresetCell({ item }: { item: Provider })}
 	<div class="flex items-center gap-2">
-		<span class="text-sm">{presetLabel(item)}</span>
+		<ProviderIcon definition={item.definition} label={presetLabel(item)}>
+			{#snippet fallback()}
+				<span class="text-sm">{presetLabel(item)}</span>
+			{/snippet}
+		</ProviderIcon>
 		<Badge variant="gray" size="sm">{item.kind}</Badge>
 	</div>
 {/snippet}
@@ -181,7 +166,12 @@
 })}
 	<UniversalMobileCard
 		{item}
-		icon={{ component: ApiKeyIcon, variant: 'blue' }}
+		icon={(item: Provider) => ({
+			component: ApiKeyIcon,
+			variant: 'blue',
+			imageUrl: providerIconUrl(item.definition) ?? undefined,
+			alt: presetLabel(item)
+		})}
 		title={(item: Provider) => item.name}
 		subtitle={(item: Provider) => item.lastError ?? null}
 		badges={[
@@ -226,10 +216,7 @@
 {#snippet RowActions({ item }: { item: Provider })}
 	<RowActionsMenu name={item.name}>
 		<IfPermitted perm="variables:providers:update" envId={GLOBAL_SCOPE}>
-			<DropdownMenu.Item onclick={() => onEdit(item)}>
-				<EditIcon class="size-4" />
-				{m.common_edit()}
-			</DropdownMenu.Item>
+			<ActionMenuItem icon={EditIcon} label={m.common_edit()} onclick={() => onEdit(item)} />
 		</IfPermitted>
 		<IfPermitted perm="variables:providers:refresh" envId={GLOBAL_SCOPE}>
 			<ActionMenuItem

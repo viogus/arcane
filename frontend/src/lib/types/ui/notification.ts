@@ -1,4 +1,4 @@
-import type { NotificationSettings } from '../notification';
+import type { EmailTemplate, NotificationSettings } from '../notification';
 import type { CreateRequest } from './pagination';
 
 export type EmailTLSMode = 'none' | 'starttls' | 'ssl';
@@ -49,7 +49,7 @@ export interface DiscordFormValues extends BaseProviderFormValues {
 	avatarUrl: string;
 }
 
-export interface EmailFormValues extends BaseProviderFormValues {
+export interface EmailFormValues extends BaseProviderFormValues, EmailTemplate {
 	smtpHost: string;
 	smtpPort: number;
 	smtpUsername: string;
@@ -101,8 +101,10 @@ export interface NtfyFormValues extends BaseProviderFormValues {
 	topic: string;
 	username: string;
 	password: string;
+	clearPassword: boolean;
 	title: string;
 	priority: string;
+	autoPriority: boolean;
 	tags: string;
 	icon: string;
 	cache: boolean;
@@ -116,6 +118,7 @@ export interface PushoverFormValues extends BaseProviderFormValues {
 	user: string;
 	devices: string;
 	priority: number;
+	autoPriority: boolean;
 	title: string;
 }
 
@@ -125,6 +128,7 @@ export interface GotifyFormValues extends BaseProviderFormValues {
 	token: string;
 	path: string;
 	priority: number;
+	autoPriority: boolean;
 	title: string;
 	disableTls: boolean;
 	insecureSkipVerify: boolean;
@@ -142,6 +146,7 @@ export interface MatrixFormValues extends BaseProviderFormValues {
 	username: string;
 	password: string;
 	disableTlsVerification: boolean;
+	insecureSkipVerify: boolean;
 }
 
 export interface GenericFormValues extends BaseProviderFormValues {
@@ -217,9 +222,9 @@ function getStringRecord(config: ProviderConfig, key: string): Record<string, st
 	const value = config[key];
 	if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
 	return Object.fromEntries(
-		Object.entries(value as Record<string, unknown>).filter(([, entryValue]) => typeof entryValue === 'string') as Array<
-			[string, string]
-		>
+		Object.entries(value as Record<string, unknown>).filter(
+			([, entryValue]) => typeof entryValue === 'string'
+		) as Array<[string, string]>
 	);
 }
 
@@ -296,6 +301,8 @@ export function emailSettingsToFormValues(settings?: NotificationSettings): Emai
 		toAddresses: getStringArray(cfg, 'toAddresses').join(', '),
 		tlsMode: getString(cfg, 'tlsMode', 'starttls') as EmailTLSMode,
 		authMode: getString(cfg, 'authMode', 'auto') as EmailAuthMode,
+		subjectTemplate: getString(cfg, 'subjectTemplate'),
+		bodyTemplate: getString(cfg, 'bodyTemplate'),
 		...eventFlagsToFormValues(events)
 	};
 }
@@ -394,6 +401,8 @@ export function emailFormValuesToSettings(values: EmailFormValues): Notification
 				.filter((addr) => addr.length > 0),
 			tlsMode: values.tlsMode,
 			authMode: values.authMode,
+			subjectTemplate: values.subjectTemplate.trim(),
+			bodyTemplate: values.bodyTemplate.trim(),
 			events: formValuesToEventFlags(values)
 		}
 	};
@@ -463,8 +472,10 @@ export function ntfySettingsToFormValues(settings?: NotificationSettings): NtfyF
 		topic: getString(cfg, 'topic'),
 		username: getString(cfg, 'username'),
 		password: getString(cfg, 'password'),
+		clearPassword: false,
 		title: getString(cfg, 'title'),
 		priority: getString(cfg, 'priority', 'default'),
+		autoPriority: getBoolean(cfg, 'autoPriority'),
 		tags: getStringArray(cfg, 'tags').join(', '),
 		icon: getString(cfg, 'icon'),
 		cache: getBoolean(cfg, 'cache', true),
@@ -484,6 +495,7 @@ export function pushoverSettingsToFormValues(settings?: NotificationSettings): P
 		user: getString(cfg, 'user'),
 		devices: getStringArray(cfg, 'devices').join(', '),
 		priority: Number(cfg['priority'] ?? 0),
+		autoPriority: getBoolean(cfg, 'autoPriority'),
 		title: getString(cfg, 'title'),
 		...eventFlagsToFormValues(events)
 	};
@@ -499,6 +511,7 @@ export function gotifySettingsToFormValues(settings?: NotificationSettings): Got
 		token: getString(cfg, 'token'),
 		path: getString(cfg, 'path'),
 		priority: Number(cfg['priority'] ?? 0),
+		autoPriority: getBoolean(cfg, 'autoPriority'),
 		title: getString(cfg, 'title'),
 		disableTls: getBoolean(cfg, 'disableTls', false),
 		insecureSkipVerify: getBoolean(cfg, 'insecureSkipVerify', false),
@@ -518,6 +531,7 @@ export function matrixSettingsToFormValues(settings?: NotificationSettings): Mat
 		username: getString(cfg, 'username'),
 		password: getString(cfg, 'password'),
 		disableTlsVerification: getBoolean(cfg, 'disableTlsVerification', false),
+		insecureSkipVerify: getBoolean(cfg, 'insecureSkipVerify', false),
 		...eventFlagsToFormValues(events)
 	};
 }
@@ -564,9 +578,10 @@ export function ntfyFormValuesToSettings(values: NtfyFormValues): NotificationSe
 			port: values.port,
 			topic: values.topic,
 			username: values.username,
-			password: values.password,
+			password: values.clearPassword ? null : values.password,
 			title: values.title,
 			priority: values.priority,
+			autoPriority: values.autoPriority,
 			tags: values.tags
 				.split(',')
 				.map((tag) => tag.trim())
@@ -593,6 +608,7 @@ export function pushoverFormValuesToSettings(values: PushoverFormValues): Notifi
 				.map((device) => device.trim())
 				.filter((device) => device.length > 0),
 			priority: values.priority,
+			autoPriority: values.autoPriority,
 			title: values.title,
 			events: formValuesToEventFlags(values)
 		}
@@ -609,6 +625,7 @@ export function gotifyFormValuesToSettings(values: GotifyFormValues): Notificati
 			token: values.token,
 			path: values.path,
 			priority: values.priority,
+			autoPriority: values.autoPriority,
 			title: values.title,
 			disableTls: values.disableTls,
 			insecureSkipVerify: values.insecureSkipVerify,
@@ -629,6 +646,7 @@ export function matrixFormValuesToSettings(values: MatrixFormValues): Notificati
 			username: values.username,
 			password: values.password,
 			disableTlsVerification: values.disableTlsVerification,
+			insecureSkipVerify: values.insecureSkipVerify,
 			events: formValuesToEventFlags(values)
 		}
 	};

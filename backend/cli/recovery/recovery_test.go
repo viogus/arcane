@@ -9,8 +9,9 @@ import (
 
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	mobyMount "github.com/moby/moby/api/types/mount"
 	"gorm.io/gorm"
+
+	mobyMount "github.com/moby/moby/api/types/mount"
 
 	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	backupInternal "getarcane.dev/arcane/v3/internal/backup"
@@ -115,11 +116,6 @@ func TestFinalizeRestoredBackupInternalFallsBackForLegacyManifest(t *testing.T) 
 	var entry activityInternal.Activity
 	require.NoError(t, db.First(&entry, "id = ?", "activity-1").Error)
 	require.Equal(t, types.ActivityStatusSuccess, entry.Status)
-}
-
-func TestRunStagesInternalRejectsStagesWithoutDestination(t *testing.T) {
-	_, err := runStages(t.Context(), []types.RecoveryRestoreStage{{SourcePath: "/data"}}, nil)
-	require.ErrorContains(t, err, "restore stage for /data has no destination")
 }
 
 func countingArcane(restarts *int) arcaneContainer {

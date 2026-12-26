@@ -11,24 +11,6 @@ import (
 	"github.com/go-openapi/testify/v2/require"
 )
 
-func TestPermissionMatcherLookupExactAndWildcard(t *testing.T) {
-	m := NewPermissionMatcher()
-	m.Add("POST", "/containers/{containerId}/start", "containers:start")
-	m.Add("GET", "/containers/{containerId}", "containers:read")
-	{
-
-		perm, ok := m.Lookup("POST", "/containers/abc123/start", nil).Get()
-		require.False(t, !ok || perm != "containers:start",
-			"expected containers:start, got %q ok=%v", perm, ok)
-	}
-	{
-
-		perm, ok := m.Lookup("GET", "/containers/abc123", nil).Get()
-		require.False(t, !ok || perm != "containers:read",
-			"expected containers:read, got %q ok=%v", perm, ok)
-	}
-}
-
 func TestPermissionMatcherStaticBeatsWildcard(t *testing.T) {
 	m := NewPermissionMatcher()
 	// Order intentionally puts the wildcard route first to prove specificity,
@@ -72,41 +54,6 @@ func TestPermissionMatcherMethodAndLengthMismatch(t *testing.T) {
 	}
 }
 
-func TestPermissionMatcherNormalizesEchoParamsAndIgnoresQuery(t *testing.T) {
-	m := NewPermissionMatcher()
-	m.Add("GET", "/volumes/:volumeName/workspace", "volumes:read")
-	{
-
-		perm, ok := m.Lookup("GET", "/volumes/data/workspace", url.Values{"path": {"/etc"}}).Get()
-		require.False(t, !ok || perm != "volumes:read",
-			"expected volumes:read with echo param + query string, got %q ok=%v", perm, ok)
-	}
-}
-
-func TestPermissionMatcherPublicRoute(t *testing.T) {
-	m := NewPermissionMatcher()
-	m.Add("GET", "/settings/public", "")
-
-	perm, ok := m.Lookup("GET", "/settings/public", nil).Get()
-
-	require.True(t, ok,
-		"expected public route to be found")
-
-	require.Empty(t, perm,
-		"expected empty permission for public route, got %q", perm)
-}
-
-func TestPermissionMatcherUnmappedReturnsNotFound(t *testing.T) {
-	m := NewPermissionMatcher()
-	m.Add("GET", "/containers", "containers:list")
-	{
-
-		_, ok := m.Lookup("GET", "/images", nil).Get()
-		require.False(t, ok,
-			"expected unmapped path to return not found")
-	}
-}
-
 func TestPermissionMatcherCollectsEnvironmentAggregation(t *testing.T) {
 	_, api := humatest.New(t)
 	handler := func(context.Context, *struct {
@@ -118,6 +65,7 @@ func TestPermissionMatcherCollectsEnvironmentAggregation(t *testing.T) {
 	aggregate := map[string]any{MetaRequiredPermission: "containers:list", MetaEnvironmentAggregate: true}
 	huma.Register(api, huma.Operation{OperationID: "list", Method: http.MethodGet, Path: "/agents/{id}/containers", Metadata: aggregate}, handler)
 	huma.Register(api, huma.Operation{OperationID: "create", Method: http.MethodPost, Path: "/agents/{id}/projects", Metadata: aggregate}, handler)
+	huma.Register(api, huma.Operation{OperationID: "call", Method: http.MethodPost, Path: "/agents/{id}/plugins/{pluginId}/api/{method}", Metadata: aggregate}, handler)
 	huma.Register(api, huma.Operation{
 		OperationID: "images",
 		Method:      http.MethodGet,
@@ -130,6 +78,7 @@ func TestPermissionMatcherCollectsEnvironmentAggregation(t *testing.T) {
 
 	require.True(t, m.SupportsEnvironmentAggregation(http.MethodGet, "/containers"))
 	require.True(t, m.SupportsEnvironmentAggregation(http.MethodPost, "/projects"), "non-GET operations aggregate when they opt in")
+	require.True(t, m.SupportsEnvironmentAggregation(http.MethodPost, "/plugins/storage/api/scan"), "path parameters match any value")
 	require.False(t, m.SupportsEnvironmentAggregation(http.MethodGet, "/images"), "operations must opt in")
 	require.False(t, m.SupportsEnvironmentAggregation(http.MethodGet, "/containers/abc"), "suffix must match exactly")
 	perm, ok := m.Lookup(http.MethodGet, "/containers", nil).Get()

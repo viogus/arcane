@@ -1,6 +1,8 @@
 package activity
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -10,7 +12,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/samber/mo"
+	kit "kit.getarcane.app"
 
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
@@ -67,9 +69,9 @@ func StartHandlerActivity(ctx context.Context, activityService Service, opts Han
 		EnvironmentID: opts.EnvironmentID,
 		Type:          opts.Type,
 		Queue:         opts.Queue,
-		ResourceType:  mo.EmptyableToOption(strings.TrimSpace(opts.ResourceType)).ToPointer(),
-		ResourceID:    mo.EmptyableToOption(strings.TrimSpace(opts.ResourceID)).ToPointer(),
-		ResourceName:  mo.EmptyableToOption(strings.TrimSpace(opts.ResourceName)).ToPointer(),
+		ResourceType:  kit.NonZeroPtr(strings.TrimSpace(opts.ResourceType)),
+		ResourceID:    kit.NonZeroPtr(strings.TrimSpace(opts.ResourceID)),
+		ResourceName:  kit.NonZeroPtr(strings.TrimSpace(opts.ResourceName)),
 		StartedBy:     opts.User,
 		Step:          opts.Step,
 		LatestMessage: opts.Message,
@@ -160,6 +162,27 @@ func WriteErrorLine(writer io.Writer, err error) {
 	if flusher, ok := writer.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+func ReadStreamResult(body []byte) error {
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		var line struct {
+			Error string `json:"error"`
+			Done  bool   `json:"done"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &line) != nil {
+			continue
+		}
+		if line.Error != "" {
+			return errors.New(line.Error)
+		}
+		if line.Done {
+			return nil
+		}
+	}
+	return errors.Join(errors.New("deployment stream ended without completing"), scanner.Err())
 }
 
 func WriteStartedLine(writer io.Writer, activityID string) {

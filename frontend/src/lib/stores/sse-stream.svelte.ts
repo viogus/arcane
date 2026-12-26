@@ -1,5 +1,3 @@
-import { browser } from '$app/env';
-
 import { currentSessionSignal } from '#lib/services/api-service.js';
 import type { SSEEventBase, SSEStreamConfig } from '#lib/types/ui/stream.js';
 import { createAbortLifecycle } from '#lib/utils/abort-lifecycle.js';
@@ -31,37 +29,35 @@ export function createSSEStream<TEvent extends SSEEventBase>(config: SSEStreamCo
 	}
 
 	function runSession(sessionSignal: AbortSignal) {
-		if (browser) {
-			window.addEventListener('pagehide', () => abortStream(), { signal: sessionSignal });
-			window.addEventListener(
-				'pageshow',
-				(event: PageTransitionEvent) => {
-					if (event.persisted && !streamAbortController) {
-						void connectStream(sessionSignal);
-					}
-				},
-				{ signal: sessionSignal }
-			);
-			document.addEventListener(
-				'visibilitychange',
-				() => {
-					if (document.hidden) {
-						abortStream();
-						return;
-					}
-					if (!streamAbortController && !_streamFailed) {
-						void connectStream(sessionSignal);
-					}
-				},
-				{ signal: sessionSignal }
-			);
-		}
+		window.addEventListener('pagehide', () => abortStream(), { signal: sessionSignal });
+		window.addEventListener(
+			'pageshow',
+			(event: PageTransitionEvent) => {
+				if (event.persisted && !streamAbortController) {
+					void connectStream(sessionSignal);
+				}
+			},
+			{ signal: sessionSignal }
+		);
+		document.addEventListener(
+			'visibilitychange',
+			() => {
+				if (document.hidden) {
+					abortStream();
+					return;
+				}
+				if (!streamAbortController && !_streamFailed) {
+					void connectStream(sessionSignal);
+				}
+			},
+			{ signal: sessionSignal }
+		);
 		void connectStream(sessionSignal);
 		return abortStream;
 	}
 
 	async function connectStream(sessionSignal: AbortSignal) {
-		if (!browser || sessionSignal.aborted) {
+		if (sessionSignal.aborted) {
 			return;
 		}
 		if (document.hidden) {
@@ -131,19 +127,18 @@ export function createSSEStream<TEvent extends SSEEventBase>(config: SSEStreamCo
 		}
 
 		function consumeText(text: string) {
-			for (const character of text) {
+			if (!text) return;
+			if (skipLF && text.startsWith('\n')) text = text.slice(1);
+			skipLF = text.endsWith('\r');
+
+			let start = 0;
+			for (const match of text.matchAll(/\r\n?|\n/g)) {
+				line += text.slice(start, match.index);
+				consumeLine();
 				if (signal.aborted) return;
-				if (skipLF && character === '\n') {
-					skipLF = false;
-					continue;
-				}
-				skipLF = character === '\r';
-				if (character === '\r' || character === '\n') {
-					consumeLine();
-				} else {
-					line += character;
-				}
+				start = match.index + match[0].length;
 			}
+			line += text.slice(start);
 		}
 
 		try {
@@ -182,7 +177,7 @@ export function createSSEStream<TEvent extends SSEEventBase>(config: SSEStreamCo
 	}
 
 	function scheduleReconnect(sessionSignal: AbortSignal) {
-		if (!browser || sessionSignal.aborted) {
+		if (sessionSignal.aborted) {
 			return;
 		}
 

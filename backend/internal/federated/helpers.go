@@ -8,13 +8,12 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/samber/mo"
-
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/normalization"
 
 	authInternal "getarcane.dev/arcane/v3/internal/auth"
 	"getarcane.dev/arcane/v3/internal/common"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/types/v3"
 )
@@ -37,7 +36,7 @@ func normalizeFederatedCredential(req types.FederatedCredential) (types.Federate
 			types.FederatedMatchTypeExact,
 		),
 		RoleID:          strings.TrimSpace(req.RoleID),
-		EnvironmentID:   mo.EmptyableToOption(strings.TrimSpace(kit.FromPtr(req.EnvironmentID))).ToPointer(),
+		EnvironmentID:   kit.NonZeroPtr(strings.TrimSpace(kit.FromPtr(req.EnvironmentID))),
 		TokenTTLSeconds: authInternal.ClampFederatedTokenTTLSeconds(req.TokenTTLSeconds),
 		ExpiresAt:       req.ExpiresAt,
 	}
@@ -75,7 +74,10 @@ func (s *FederatedCredentialService) validateRoleGrant(ctx context.Context, call
 		}
 		return common.Classify(common.ErrFederatedCredentialInvalid, fmt.Errorf("invalid federated credential: %w", err))
 	}
-	return nil
+	if environmentID == nil {
+		return nil
+	}
+	return roleInternal.VerifyIDsExist(s.db.WithContext(ctx).Table("environments"), map[string]struct{}{*environmentID: {}}, "environment")
 }
 
 func toFederatedCredentialDTO(credential *FederatedCredential) types.FederatedCredential {

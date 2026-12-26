@@ -67,6 +67,11 @@ func NormalizeDockerHost(value string) (string, error) {
 	return host, nil
 }
 
+// isLocalSocketDockerHost reports whether a normalized Docker host points at a local socket or named pipe.
+func isLocalSocketDockerHost(host string) bool {
+	return strings.HasPrefix(host, "unix://") || strings.HasPrefix(host, "npipe://")
+}
+
 // validateEnvironmentTargetInternal rejects ambiguous or malformed connection settings on create.
 // An environment points at either an agent API URL or a Docker API endpoint, never both; an agent
 // environment needs no API URL here because create generates one when the caller omits it.

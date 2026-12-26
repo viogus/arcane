@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import type { ColumnVisibilityState } from '@tanstack/table-core';
@@ -66,16 +65,16 @@
 		removing: false,
 		renaming: false
 	});
-	let volumeToRename = $state<VolumeRow | null>(null);
+	let volumeToRename = $state.raw<VolumeRow | null>(null);
 	let renameDialogOpen = $state(false);
 	let renameSession = $state(0);
-	let renameEnvironmentId = $state('0');
+	let renameEnvironmentId = '0';
 
 	const scope = $derived(environmentStore.shownKey);
 	const canDeleteVolume = $derived(hasShownPermission('volumes:delete'));
 	const canRenameVolume = $derived(hasShownPermission('volumes:rename'));
 	let tablePreferences = $state<{ persistCustomSettings(settings: Record<string, unknown>): void }>();
-	let customSettings = $state<Record<string, unknown>>({});
+	let customSettings = $state.raw<Record<string, unknown>>({});
 	let showInternal = $derived((customSettings['showInternalVolumes'] as boolean) ?? false);
 
 	async function invalidateVolumes() {
@@ -89,7 +88,8 @@
 		await Promise.all([
 			onRetry(),
 			sizesEnabled && sizesQuery.refetch({ cancelRefetch: false }),
-			(backupVolumeNamesQuery.isError || backupVolumeNamesQuery.data?.failures.length) && backupVolumeNamesQuery.refetch()
+			(backupVolumeNamesQuery.isError || backupVolumeNamesQuery.data?.failures.length) &&
+				backupVolumeNamesQuery.refetch()
 		]);
 	}
 
@@ -111,7 +111,7 @@
 		};
 	}
 
-	let columnVisibility = $state<ColumnVisibilityState>({});
+	let columnVisibility = $state.raw<ColumnVisibilityState>({});
 	let tablePreferencesReady = $state(false);
 	const queryClient = useQueryClient();
 
@@ -157,7 +157,10 @@
 				void tryCatch(
 					queryClient.invalidateQueries({ queryKey: queryKeys.volumes.listPrefix(scope) }, { throwOnError: true })
 				).then((result) =>
-					handleApiResultWithCallbacks({ result, message: m.common_refresh_failed({ resource: m.resource_volumes_cap() }) })
+					handleApiResultWithCallbacks({
+						result,
+						message: m.common_refresh_failed({ resource: m.resource_volumes_cap() })
+					})
 				);
 			}
 		});
@@ -280,7 +283,7 @@
 		}
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet NameCell({ item }: { item: VolumeRow })}
@@ -296,7 +299,7 @@
 {/snippet}
 
 {#snippet SizeCell({ item }: { item: VolumeRow })}
-	{@const sizeInfo = sizesMap.get(rowKey(item))}
+	{const sizeInfo = $derived(sizesMap.get(rowKey(item)))}
 	{#if sizeInfo && sizeInfo.size >= 0}
 		<span class="text-sm tabular-nums">{bytes.format(sizeInfo.size)}</span>
 	{:else if sizesLoading && sizesMap.size === 0}
@@ -313,10 +316,13 @@
 		<span
 			class="text-sm text-muted-foreground"
 			title={m.volumes_size_calculation_failed({ error: extractApiErrorMessage(sizesQuery.error) })}
-			>{m.common_unavailable()}</span
 		>
+			{m.common_unavailable()}
+		</span>
 	{:else}
-		<span class="text-sm text-muted-foreground" title={sizesEnabled ? m.volumes_size_not_reported() : undefined}>-</span>
+		<span class="text-sm text-muted-foreground" title={sizesEnabled ? m.volumes_size_not_reported() : undefined}>
+			-
+		</span>
 	{/if}
 {/snippet}
 
@@ -349,23 +355,28 @@
 				show: mobileFieldVisibility['driver'] ?? true
 			}
 		]}
-		footer={(mobileFieldVisibility['createdAt'] ?? true)
-			? {
-					label: m.common_created(),
-					getValue: (item) => formatDateTimeShort(String(item.createdAt)),
-					icon: CalendarIcon
-				}
-			: undefined}
+		footer={
+			(mobileFieldVisibility['createdAt'] ?? true)
+				? {
+						label: m.common_created(),
+						getValue: (item) => formatDateTimeShort(String(item.createdAt)),
+						icon: CalendarIcon
+					}
+				: undefined
+		}
 		rowActions={RowActions}
-		href={() => resolve(`/(app)/volumes/[volumeName]?env=${encodeURIComponent(item.environmentId)}`, { volumeName: item.id })}
+		href={() =>
+			resolve(`/(app)/volumes/[volumeName]?env=${encodeURIComponent(item.environmentId)}`, { volumeName: item.id })
+		}
 	/>
 {/snippet}
 
 {#snippet RowActions({ item }: { item: VolumeRow })}
-	<RowActionsMenu name={item.name}>
+	<RowActionsMenu resource={{ type: 'volume', id: item.id, envId: item.environmentId }} name={item.name}>
 		<DropdownMenu.Item
-			onclick={() =>
-				goto(resolve(`/(app)/volumes/[volumeName]?env=${encodeURIComponent(item.environmentId)}`, { volumeName: item.id }))}
+			href={resolve(`/(app)/volumes/[volumeName]?env=${encodeURIComponent(item.environmentId)}`, {
+				volumeName: item.id
+			})}
 		>
 			<InspectIcon class="size-4" />
 			{m.common_inspect()}

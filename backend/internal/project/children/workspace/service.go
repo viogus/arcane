@@ -13,7 +13,6 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
@@ -102,30 +101,14 @@ func (s *Service) Download(ctx context.Context, projectPath, composeFileName, re
 
 func (s *Service) Apply(
 	ctx context.Context,
-	projectsDirectory, projectPath, composeFileName string,
+	projectPath, composeFileName string,
 	manifest types.ProjectWorkspaceUpdateManifest,
 	uploads map[int][]byte,
 ) error {
-	var paths []string
-	for _, change := range manifest.FileChanges {
-		paths = append(paths, ChangeTargetPaths(change)...)
-	}
-	backup, cleanup, err := projects.BackupProjectDirectory(ctx, projectsDirectory, projectPath, ".project-update-backup-*", projects.ProjectUpdateBackupScope{Paths: paths})
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	if applyErr := workspace.Apply(ctx, projectPath, manifest.FileChanges, uploads, workspace.Options{
+	return WrapProjectWorkspaceError(workspace.Apply(ctx, projectPath, manifest.FileChanges, uploads, workspace.Options{
 		ProtectedFiles:   projects.ProtectedProjectFilePaths(composeFileName),
 		MaxFileSizeBytes: workspace.MaxFileSizeBytes(s.settingsService.GetIntSetting(ctx, "projectWorkspaceMaxFileSizeMb")),
-	}); applyErr != nil {
-		if restoreErr := projects.RestoreProjectUpdateBackup(context.WithoutCancel(ctx), projectPath, backup); restoreErr != nil {
-			return errors.Join(WrapProjectWorkspaceError(applyErr), fmt.Errorf("rollback project workspace: %w", restoreErr))
-		}
-		return WrapProjectWorkspaceError(applyErr)
-	}
-	return nil
+	}))
 }
 
 func OwnedPaths(syncedFiles *string, composePath string) (map[string]struct{}, error) {
@@ -168,22 +151,22 @@ func resolveFolder(ctx context.Context, projectPath, composeFileName, folderPath
 	return rel, nil
 }
 
-func resolvePath(ctx context.Context, projectPath, composeFileName, relativePath string) (string, acfstypes.Entry, error) {
+func resolvePath(ctx context.Context, projectPath, composeFileName, relativePath string) (string, acfs.Entry, error) {
 	rel, err := kit.NormalizeRelativePath(relativePath)
 	if err != nil {
-		return "", acfstypes.Entry{}, common.Classify(common.ErrProjectWorkspaceForbidden, fmt.Errorf("invalid project workspace path: %w", err))
+		return "", acfs.Entry{}, common.Classify(common.ErrProjectWorkspaceForbidden, fmt.Errorf("invalid project workspace path: %w", err))
 	}
 	rootName, _, _ := strings.Cut(rel, "/")
 	protected := workspace.ProtectedPaths(ctx, projectPath, projects.ProtectedProjectFilePaths(composeFileName))
 	if protected[rel] || protected[rootName] {
-		return "", acfstypes.Entry{}, common.Classify(common.ErrProjectWorkspaceForbidden, errors.New("project configuration is not part of the workspace"))
+		return "", acfs.Entry{}, common.Classify(common.ErrProjectWorkspaceForbidden, errors.New("project configuration is not part of the workspace"))
 	}
-	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+rel, acfstypes.StatOptions{})
+	entry, err := acfs.Root{Path: projectPath}.Stat(ctx, "/"+rel, acfs.StatOptions{})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", acfstypes.Entry{}, common.Classify(common.ErrProjectWorkspaceNotFound, errors.New("project workspace file not found"))
+			return "", acfs.Entry{}, common.Classify(common.ErrProjectWorkspaceNotFound, errors.New("project workspace file not found"))
 		}
-		return "", acfstypes.Entry{}, classifyACFSError(err, "inspect project workspace file")
+		return "", acfs.Entry{}, classifyACFSError(err, "inspect project workspace file")
 	}
 	return rel, entry, nil
 }

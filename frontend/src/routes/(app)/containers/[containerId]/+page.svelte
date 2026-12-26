@@ -4,7 +4,6 @@
 	import { page } from '$app/state';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { mode } from 'mode-watcher';
-	import { watch } from 'runed';
 	import { onMount, tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { parse as parseYaml } from 'yaml';
@@ -16,11 +15,16 @@
 	import IconImage from '#lib/components/icon-image.svelte';
 	import { LabelsList } from '#lib/components/labels/index.js';
 	import MetricsHistoryPanel from '#lib/components/metrics/metrics-history-panel.svelte';
+	import { runPluginAction } from '#lib/components/plugins/actions.js';
+	import PluginFrame from '#lib/components/plugins/plugin-frame.svelte';
 	import ResourceNotFound from '#lib/components/resource-not-found.svelte';
+	import { EmptyState } from '#lib/components/states/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
+	import { usePluginHooks } from '#lib/hooks/use-plugins.svelte.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import {
+		AlertIcon,
 		VolumesIcon,
 		FileTextIcon,
 		SettingsIcon,
@@ -47,11 +51,15 @@
 	import { projectWorkspaceService } from '#lib/services/project-workspace-service.js';
 	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
-	import type { ContainerDetails, ContainerNetworkSettings, ContainerStats as ContainerStatsType } from '#lib/types/container.js';
+	import type {
+		ContainerDetails,
+		ContainerNetworkSettings,
+		ContainerStats as ContainerStatsType
+	} from '#lib/types/container.js';
 	import type { ProjectIncludeFile } from '#lib/types/project.js';
 	import type { DashboardWidgetConfig } from '#lib/types/user.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
-	import { hasPermission } from '#lib/utils/auth.js';
+	import { hasPermission, scopedStreamNeedsAgentUpgrade } from '#lib/utils/auth.js';
 	import { runContainerLifecycleAction, confirmAndUpdateContainer } from '#lib/utils/container-actions.js';
 	import { autoUpdateLabelControl } from '#lib/utils/container-auto-update.js';
 	import { createContainerUpdateActivityTracker } from '#lib/utils/container-update-activities.js';
@@ -87,7 +95,7 @@
 	const container = $derived(
 		containerQuery.error instanceof APIError && containerQuery.error.status === 404 ? undefined : containerQuery.data
 	);
-	let stats = $state(null as ContainerStatsType | null);
+	let stats = $state.raw<ContainerStatsType | null>(null);
 
 	let autoScrollLogs = $state(true);
 	let hasInitialStatsLoaded = $state(false);
@@ -199,7 +207,9 @@
 
 	// The details response carries the stored check for this container's current
 	// policy; an older agent that omits it reports no status rather than "up to date".
-	const updateInfo = $derived(hasPermission('image-updates:read', currentEnvId) ? (container?.updateInfo ?? null) : null);
+	const updateInfo = $derived(
+		hasPermission('image-updates:read', currentEnvId) ? (container?.updateInfo ?? null) : null
+	);
 	const blockedTitle = $derived(blockedUpdateTitle(updateInfo));
 	const canReadReleaseNotes = $derived(
 		hasPermission('image-updates:read', currentEnvId) && !!container?.image && !container.image.startsWith('sha256:')
@@ -296,9 +306,11 @@
 		});
 	}
 	const showStats = $derived(!!container?.state?.running);
+	const statsUpgradeRequired = $derived(scopedStreamNeedsAgentUpgrade(currentEnvId, 'containers:read'));
 	const showShell = $derived(containerStatus === 'running' && canExecShell);
 	const hasHealthcheck = $derived(
-		!!(container?.config?.healthcheck?.test && container.config.healthcheck.test.length > 0) || !!container?.state?.health
+		!!(container?.config?.healthcheck?.test && container.config.healthcheck.test.length > 0) ||
+			!!container?.state?.health
 	);
 
 	const composeInfo = $derived(container?.composeInfo ?? null);
@@ -314,8 +326,9 @@
 		enabled: projectNameQuery.isSuccess && !projectNameQuery.data.data.some((p) => p.name === composeProjectName)
 	}));
 	const matchedProjectId = $derived(
-		[...(projectNameQuery.data?.data ?? []), ...(projectSearchQuery.data?.data ?? [])].find((p) => p.name === composeProjectName)
-			?.id ?? ''
+		[...(projectNameQuery.data?.data ?? []), ...(projectSearchQuery.data?.data ?? [])].find(
+			(p) => p.name === composeProjectName
+		)?.id ?? ''
 	);
 	const projectQuery = createQuery(() => ({
 		...projectDetailQuery(currentEnvId, matchedProjectId),
@@ -328,15 +341,8 @@
 				(projectSearchQuery.isEnabled && projectSearchQuery.isPending) ||
 				(!!matchedProjectId && projectQuery.isPending))
 	);
-	watch(
-		() => projectNameQuery.error ?? projectSearchQuery.error ?? projectQuery.error,
-		(error) => {
-			if (error) {
-				toast.error(m.common_load_failed({ resource: m.resource_project() }), {
-					description: extractApiErrorMessage(error)
-				});
-			}
-		}
+	const projectError = $derived(
+		project ? null : (projectNameQuery.error ?? projectSearchQuery.error ?? projectQuery.error)
 	);
 	const quadletHref = $derived(quadletUnitHref(container?.labels, currentEnvId));
 	const composeServiceName = $derived(composeInfo?.serviceName ?? '');
@@ -395,10 +401,12 @@
 		resolveServiceComposeSource(projectId, projectComposeContent, projectIncludeFiles, composeServiceName, composeInfo)
 	);
 
-	const showComposeTab = $derived(!!composeInfo && !!project);
+	const showComposeTab = $derived(!!composeInfo && (!!project || !!projectError));
 
+	const hooks = usePluginHooks(() => currentEnvId);
+	const pluginTabs = $derived(hooks.at('container.tab'));
 	const urlTab = useUrlTab({
-		ready: () => !projectPending,
+		ready: () => !projectPending && !hooks.pending,
 		tabs: () => [
 			{ value: 'overview', label: m.common_overview(), icon: ContainersIcon },
 			{ value: 'stats', label: m.containers_nav_metrics(), icon: StatsIcon },
@@ -411,7 +419,8 @@
 			{ value: 'network', label: m.resource_networks_cap(), icon: NetworksIcon, visible: showNetworkTab },
 			{ value: 'storage', label: m.storage(), icon: VolumesIcon, visible: hasMounts },
 			{ value: 'compose', label: m.compose(), icon: CodeIcon, visible: showComposeTab },
-			{ value: 'inspect', label: m.common_inspect(), icon: InspectIcon }
+			{ value: 'inspect', label: m.common_inspect(), icon: InspectIcon },
+			...pluginTabs.map(({ plugin, title }) => ({ value: `plugin-${plugin.id}`, label: title, icon: CodeIcon }))
 		],
 		defaultTab: () => 'overview'
 	});
@@ -457,12 +466,43 @@
 			return environmentHref(`/projects/${projectId}`, currentEnvId);
 		}
 
-		return '/containers';
+		return resolve('/(app)/containers');
 	});
 
 	const containerExtraActions = $derived.by((): ActionButton[] => {
 		if (!container) return [];
 		const list: ActionButton[] = [];
+		const containerId = container.id;
+		for (const { title, action, plugin } of hooks.at('container.actions')) {
+			const id = `plugin-${plugin.id}-${action ?? 'page'}`;
+			if (!action) {
+				list.push({
+					id,
+					action: 'base',
+					group: 'manage',
+					label: title,
+					icon: CodeIcon,
+					href: resolve(
+						`/(app)/plugins/[id]?env=${encodeURIComponent(currentEnvId)}&container=${encodeURIComponent(containerId)}`,
+						{ id: plugin.id }
+					)
+				});
+				continue;
+			}
+
+			list.push({
+				id,
+				action: 'base',
+				group: 'manage',
+				label: title,
+				icon: CodeIcon,
+				onclick: () =>
+					runPluginAction(
+						{ title, envId: currentEnvId, pluginId: plugin.id, action, resource: 'container', id: containerId },
+						refreshContainerDetails
+					)
+			});
+		}
 		if (canEditContainer) {
 			list.push({
 				id: 'edit',
@@ -482,7 +522,7 @@
 				label: m.compose_convert_action(),
 				icon: ProjectsIcon,
 				group: 'manage',
-				href: `/projects/new?fromContainers=${container.id}&fromEnv=${encodeURIComponent(currentEnvId)}`
+				href: resolve(`/(app)/projects/new?fromContainers=${container.id}&fromEnv=${encodeURIComponent(currentEnvId)}`)
 			});
 		}
 		if (canUpdateContainer && updateInfo?.hasUpdate) {
@@ -530,14 +570,20 @@
 			environmentIds: [currentEnvId],
 			resourceId: container.id
 		};
-		list.push(pinDashboardAction('pin-dashboard', m.pin_to_dashboard(), () => createDashboardWidget('resource', target)));
+		list.push(
+			pinDashboardAction('pin-dashboard', m.pin_to_dashboard(), () => createDashboardWidget('resource', target))
+		);
 		if (showStats) {
 			list.push(
-				pinDashboardAction('pin-stats', m.pin_stats_to_dashboard(), () => createDashboardWidget('containerStats', target))
+				pinDashboardAction('pin-stats', m.pin_stats_to_dashboard(), () =>
+					createDashboardWidget('containerStats', target)
+				)
 			);
 		}
 		if (canViewLogs) {
-			list.push(pinDashboardAction('pin-logs', m.pin_logs_to_dashboard(), () => createDashboardWidget('containerLogs', target)));
+			list.push(
+				pinDashboardAction('pin-logs', m.pin_logs_to_dashboard(), () => createDashboardWidget('containerLogs', target))
+			);
 		}
 		if (canKillContainer && (isContainerRunning || isContainerPaused)) {
 			list.push({
@@ -573,9 +619,9 @@
 			</h1>
 		</div>
 		{#if container?.state}
-			<Badge variant={getStateBadgeVariant(container.state.status)} minWidth="20"
-				>{getContainerStatusLabel(container.state.status)}</Badge
-			>
+			<Badge variant={getStateBadgeVariant(container.state.status)} minWidth="20">
+				{getContainerStatusLabel(container.state.status)}
+			</Badge>
 		{/if}
 		{#if blockedTitle}
 			<Badge variant="amber" minWidth="20" title={blockedTitle}>{m.blocked()}</Badge>
@@ -604,6 +650,15 @@
 {/snippet}
 
 {#snippet containerComposeTab()}
+	{#if projectError}
+		<Tabs.Content value="compose" class="h-full">
+			<EmptyState
+				icon={AlertIcon}
+				title={m.common_load_failed({ resource: m.resource_project() })}
+				description={extractApiErrorMessage(projectError)}
+			/>
+		</Tabs.Content>
+	{/if}
 	{#await serviceComposeSourcePromise then serviceComposeSource}
 		{#if project && serviceComposeSource}
 			<Tabs.Content value="compose" class="h-full min-h-0">
@@ -651,7 +706,8 @@
 						{memoryLimitFormatted}
 						{memoryUsagePercent}
 						loading={!hasInitialStatsLoaded}
-						streamError={statsError}
+						streamError={statsError || statsUpgradeRequired}
+						upgradeRequired={statsUpgradeRequired}
 					/>
 				{/if}
 				<MetricsHistoryPanel environmentId={currentEnvId} target={{ kind: 'container', containerId: container.id }} />
@@ -731,6 +787,13 @@
 
 	{@render containerComposeTab()}
 
+	{#each pluginTabs as { plugin, target, environments } (plugin.id)}
+		<Tabs.Content value={`plugin-${plugin.id}`} class="h-full">
+			{#if activeTab === `plugin-${plugin.id}`}
+				<PluginFrame {plugin} {target} {environments} containerId={container.id} />
+			{/if}
+		</Tabs.Content>
+	{/each}
 	<Tabs.Content value="inspect" class="h-full">
 		<ContainerInspect {container} />
 	</Tabs.Content>

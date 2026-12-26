@@ -6,7 +6,7 @@ import { settingsService, emptySettings } from '#lib/services/settings-service.j
 import { volumeBackupService } from '#lib/services/volume-backup-service.js';
 import { volumeService } from '#lib/services/volume-service.js';
 import { volumeWorkspaceService } from '#lib/services/volume-workspace-service.js';
-import { environmentStore, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
+import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 import type { ResolvedSettings } from '#lib/types/ui/settings.js';
 import { extractApiErrorMessage } from '#lib/utils/api.js';
@@ -16,11 +16,16 @@ import {
 	fetchAcrossEnvironments,
 	readAcrossEnvironments,
 	readEachEnvironment,
+	throwIfAllFailed,
 	type EnvironmentFailure
 } from '#lib/utils/environments.js';
 import { tryCatch } from '#lib/utils/try-catch.js';
 
-export function volumeListQuery(scope: string, environments: EnvironmentRef[], requestOptions: SearchPaginationSortRequest) {
+export function volumeListQuery(
+	scope: string,
+	environments: EnvironmentRef[],
+	requestOptions: SearchPaginationSortRequest
+) {
 	return queryOptions({
 		queryKey: queryKeys.volumes.table(scope, requestOptions),
 		queryFn: () =>
@@ -30,13 +35,14 @@ export function volumeListQuery(scope: string, environments: EnvironmentRef[], r
 	});
 }
 
-export function volumeBackupListQuery(environmentId: string, volumeName: string, requestOptions: SearchPaginationSortRequest) {
+export function volumeBackupListQuery(
+	environmentId: string,
+	volumeName: string,
+	requestOptions: SearchPaginationSortRequest
+) {
 	return queryOptions({
 		queryKey: queryKeys.volumes.backupList(environmentId, volumeName, requestOptions),
-		queryFn: async () => {
-			await environmentStore.ready;
-			return volumeBackupService.listBackups(volumeName, requestOptions, environmentId);
-		}
+		queryFn: () => volumeBackupService.listBackups(volumeName, requestOptions, environmentId)
 	});
 }
 
@@ -50,10 +56,7 @@ export function volumeWorkspaceFolderQuery(environmentId: string, volumeName: st
 export function volumeBackupPoliciesQuery(environmentId: string, volumeName: string) {
 	return queryOptions({
 		queryKey: queryKeys.volumeBackupPolicies.list(environmentId, volumeName),
-		queryFn: async () => {
-			await environmentStore.ready;
-			return volumeBackupService.getPolicies(volumeName, environmentId);
-		}
+		queryFn: () => volumeBackupService.getPolicies(volumeName, environmentId)
 	});
 }
 
@@ -112,9 +115,7 @@ export function volumeBackupVolumeNamesQuery(scope: string, environments: Enviro
 				)
 			]);
 			const failures = reads.flatMap((read) => read.failures);
-			if (failures.length > 0 && failures.length === environments.length) {
-				throw new Error(failures.map(({ environment, message }) => `${environment.name}: ${message}`).join('\n'));
-			}
+			throwIfAllFailed(failures, environments.length);
 			return { names: new Map(reads.flatMap((read) => read.names)), failures };
 		}
 	});

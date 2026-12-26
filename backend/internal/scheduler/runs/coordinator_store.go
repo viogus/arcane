@@ -35,7 +35,7 @@ var (
 	ErrRunConflict = errors.New("job run state changed")
 )
 
-func (q *Coordinator) mutate(ctx context.Context, environmentID, jobID string, change func(*types.SchedulerQueueRecord) error) error {
+func (q *Coordinator) mutate(ctx context.Context, environmentID, jobID string, change func(*types.SchedulerQueueRecord) error, runIDs ...string) error {
 	id := kit.SHA256Hex(environmentID + "\x00" + jobID)
 	q.runtime.NameActor(id, jobID+"@"+environmentID)
 	for attempt := range 20 {
@@ -58,7 +58,7 @@ func (q *Coordinator) mutate(ctx context.Context, environmentID, jobID string, c
 			if _, err := q.compactActivity(ctx, id, state.PendingActivitySync); err != nil {
 				return false, err
 			}
-			if prepareMutationErr := q.prepareMutation(&state, environmentID, jobID, change); prepareMutationErr != nil {
+			if prepareMutationErr := q.prepareMutation(&state, environmentID, jobID, change, runIDs...); prepareMutationErr != nil {
 				return false, prepareMutationErr
 			}
 			result, err := q.service.Invoke(ctx, coordinatorType, id, "replace", state)
@@ -76,11 +76,11 @@ func (q *Coordinator) mutate(ctx context.Context, environmentID, jobID string, c
 	return common.Classify(common.ErrUnavailable, errors.New("job coordinator state is busy; retry mutation"))
 }
 
-func (q *Coordinator) prepareMutation(state *types.SchedulerCoordinatorState, environmentID, jobID string, change func(*types.SchedulerQueueRecord) error) error {
+func (q *Coordinator) prepareMutation(state *types.SchedulerCoordinatorState, environmentID, jobID string, change func(*types.SchedulerQueueRecord) error, runIDs ...string) error {
 	normalizeRecordTimes(&state.Record)
 	previousRuns := slices.Clone(state.Record.Runs[:kit.Ternary(len(state.PendingActivitySync) > 0, len(state.Record.Runs), 0)])
 	var digest maphash.Hash
-	previous, versions, err := snapshotRuns(state.Record, &digest)
+	previous, versions, err := snapshotRuns(state.Record, &digest, runIDs...)
 	if err != nil {
 		return err
 	}
@@ -92,13 +92,17 @@ func (q *Coordinator) prepareMutation(state *types.SchedulerCoordinatorState, en
 	}
 	preserveUnsyncedRuns(state, previousRuns)
 	for i := range state.Record.Runs {
-		q.associateActivity(&state.Record.Runs[i])
+		if !q.associateActivity(&state.Record.Runs[i]) && len(runIDs) > 0 && !slices.Contains(runIDs, state.Record.Runs[i].ID) {
+			continue
+		}
 		if markChangedActivityErr := markChangedActivity(state, &state.Record.Runs[i], previous, versions, &digest); markChangedActivityErr != nil {
 			return markChangedActivityErr
 		}
 	}
 	for id, run := range state.Record.Receipts {
-		q.associateActivity(&run)
+		if !q.associateActivity(&run) && len(runIDs) > 0 && !slices.Contains(runIDs, id) {
+			continue
+		}
 		if markChangedActivityErr2 := markChangedActivity(state, &run, previous, versions, &digest); markChangedActivityErr2 != nil {
 			return markChangedActivityErr2
 		}
@@ -108,17 +112,20 @@ func (q *Coordinator) prepareMutation(state *types.SchedulerCoordinatorState, en
 	return nil
 }
 
-func snapshotRuns(record types.SchedulerQueueRecord, digest *maphash.Hash) (map[string]uint64, map[string]time.Time, error) {
+func snapshotRuns(record types.SchedulerQueueRecord, digest *maphash.Hash, runIDs ...string) (map[string]uint64, map[string]time.Time, error) {
 	digests := make(map[string]uint64, len(record.Runs)+len(record.Receipts))
 	versions := make(map[string]time.Time, len(record.Runs)+len(record.Receipts))
 	for _, runs := range [][]types.SchedulerRun{record.Runs, slices.Collect(maps.Values(record.Receipts))} {
 		for _, run := range runs {
+			versions[run.ID] = run.UpdatedAt
+			if len(runIDs) > 0 && !slices.Contains(runIDs, run.ID) {
+				continue
+			}
 			sum, err := activityDigest(digest, run)
 			if err != nil {
 				return nil, nil, err
 			}
 			digests[run.ID] = sum
-			versions[run.ID] = run.UpdatedAt
 		}
 	}
 	return digests, versions, nil
@@ -178,15 +185,43 @@ func pruneDispatches(state *types.SchedulerCoordinatorState) {
 }
 
 func (q *Coordinator) Records(ctx context.Context) ([]types.SchedulerQueueRecord, error) {
-	states, err := q.states(ctx)
+	entries, err := listStates[struct{ Record types.SchedulerQueueRecord }](ctx, q.service, coordinatorType)
 	if err != nil {
 		return nil, err
 	}
-	records := make([]types.SchedulerQueueRecord, 0, len(states))
-	for _, state := range states {
-		records = append(records, state.Record)
+	records := make([]types.SchedulerQueueRecord, 0, len(entries))
+	for _, entry := range entries {
+		normalizeRecordTimes(&entry.State.Record)
+		q.runtime.NameActor(entry.ActorID, entry.State.Record.JobID+"@"+entry.State.Record.EnvironmentID)
+		records = append(records, entry.State.Record)
 	}
 	return records, nil
+}
+
+func (q *Coordinator) StoredRecords(ctx context.Context, environmentID string, jobIDs []string) ([]types.SchedulerQueueRecord, error) {
+	records := []types.SchedulerQueueRecord{}
+	cursor := ""
+	for {
+		page, err := q.service.ListStates(ctx, coordinatorType, &actor.ListStatesOpts{After: cursor, Limit: 100})
+		if err != nil {
+			return nil, fmt.Errorf("list job coordinator IDs: %w", err)
+		}
+		for _, jobID := range jobIDs {
+			id := kit.SHA256Hex(environmentID + "\x00" + jobID)
+			if !slices.ContainsFunc(page.States, func(state actor.StateInfo) bool { return state.ActorID == id }) {
+				continue
+			}
+			record, recordErr := q.Record(ctx, environmentID, jobID)
+			if recordErr != nil {
+				return nil, recordErr
+			}
+			records = append(records, record)
+		}
+		cursor = page.AfterID()
+		if cursor == "" {
+			return records, nil
+		}
+	}
 }
 
 func (q *Coordinator) states(ctx context.Context) ([]types.SchedulerCoordinatorState, error) {
@@ -213,9 +248,11 @@ func (q *Coordinator) summaries(ctx context.Context) ([]coordinatorSummary, erro
 	if err != nil {
 		return nil, err
 	}
-	acknowledged, err := q.acknowledgements(ctx)
-	if err != nil {
-		return nil, err
+	var acknowledged map[string]map[string]time.Time
+	if slices.ContainsFunc(entries, func(entry stateEntry[coordinatorSummary]) bool { return len(entry.State.PendingActivitySync) > 0 }) {
+		if acknowledged, err = q.acknowledgements(ctx); err != nil {
+			return nil, err
+		}
 	}
 	summaries := make([]coordinatorSummary, 0, len(entries))
 	for _, entry := range entries {
@@ -329,11 +366,11 @@ func (q *Coordinator) UpdateRun(ctx context.Context, run types.SchedulerRun, cha
 			return nil
 		}
 		return ErrRunNotFound
-	})
+	}, run.ID)
 	if err == nil && wake {
 		q.signal()
 	}
-	if err == nil {
+	if err == nil && run.ActivityID != "" {
 		q.observeRun(ctx, run)
 	}
 	return err

@@ -2,7 +2,7 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import type { Snippet } from 'svelte';
 
-	import { Button } from '#lib/components/ui/button/index.js';
+	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
 	import { ScrollArea } from '#lib/components/ui/scroll-area/index.js';
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
@@ -10,6 +10,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { gitRepositoryFilesQuery } from '#lib/query/git-repositories.js';
 	import type { FileTreeNode } from '#lib/types/gitops.js';
+	import { extractApiErrorMessage } from '#lib/utils/api.js';
 
 	type FileBrowserDialogProps = {
 		open: boolean;
@@ -37,7 +38,10 @@
 		footerHint
 	}: FileBrowserDialogProps = $props();
 
-	let userPath = $state('');
+	let userPath = $derived.by(() => {
+		void [repositoryId, branch, rootPath];
+		return '';
+	});
 	const currentPath = $derived(joinPath(rootPath, userPath));
 	const pathSegments = $derived(userPath.split('/').filter(Boolean));
 	const fileTreeQuery = createQuery(() => ({
@@ -96,15 +100,17 @@
 >
 	<div class="space-y-4">
 		<div class="flex items-center gap-2 text-sm">
-			<Button variant="ghost" size="sm" onclick={() => (userPath = '')} disabled={atRoot} class="h-8">
-				<FolderOpenIcon class="size-4" />
-				<span class="ml-1">{rootPath || m.git_sync_browse_root()}</span>
-			</Button>
+			<ArcaneButton
+				action="base"
+				tone="ghost"
+				icon={FolderOpenIcon}
+				customLabel={rootPath || m.git_sync_browse_root()}
+				onclick={() => (userPath = '')}
+				disabled={atRoot}
+			/>
 			{#each pathSegments as segment, index (`${index}-${segment}`)}
 				<ArrowRightIcon class="size-4 text-muted-foreground" />
-				<Button variant="ghost" size="sm" onclick={() => goToPath(index)} class="h-8">
-					{segment}
-				</Button>
+				<ArcaneButton action="base" tone="ghost" customLabel={segment} onclick={() => goToPath(index)} />
 			{/each}
 		</div>
 
@@ -114,8 +120,14 @@
 					<div class="flex items-center justify-center py-8">
 						<Spinner class="size-6" />
 					</div>
+				{:else if fileTreeQuery.isError && files.length === 0}
+					<div class="p-6 text-center text-sm wrap-anywhere text-destructive">
+						{extractApiErrorMessage(fileTreeQuery.error)}
+					</div>
 				{:else if files.length === 0}
-					<div class="flex items-center justify-center py-8 text-sm text-muted-foreground">{m.git_sync_browse_no_files()}</div>
+					<div class="flex items-center justify-center py-8 text-sm text-muted-foreground">
+						{m.git_sync_browse_no_files()}
+					</div>
 				{:else}
 					<div class="space-y-1 p-2">
 						{#if !atRoot}
@@ -129,7 +141,7 @@
 							</button>
 						{/if}
 						{#each files as file (file.path)}
-							{@const canSelect = file.type === 'directory' || fileFilter(file)}
+							{const canSelect = $derived(file.type === 'directory' || fileFilter(file))}
 							<button
 								type="button"
 								onclick={() => handleFileClick(file)}
@@ -154,8 +166,6 @@
 	</div>
 
 	{#snippet footer()}
-		<Button variant="outline" onclick={() => (open = false)}>
-			{m.common_cancel()}
-		</Button>
+		<ArcaneButton action="cancel" tone="outline" onclick={() => (open = false)} />
 	{/snippet}
 </ResponsiveDialog>

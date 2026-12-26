@@ -1,11 +1,10 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
-	import type { ColumnSpec, MobileFieldVisibility, BulkAction } from '#lib/components/arcane-table/index.js';
+	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
@@ -19,9 +18,16 @@
 	import userStore from '#lib/stores/user-store.svelte.js';
 	import type { Paginated } from '#lib/types/base.js';
 	import type { Role } from '#lib/types/role.js';
-	import { BUILT_IN_ROLE_ADMIN, BUILT_IN_ROLE_EDITOR, BUILT_IN_ROLE_DEPLOYER, BUILT_IN_ROLE_VIEWER } from '#lib/types/role.js';
+	import {
+		BUILT_IN_ROLE_ADMIN,
+		BUILT_IN_ROLE_EDITOR,
+		BUILT_IN_ROLE_DEPLOYER,
+		BUILT_IN_ROLE_VIEWER
+	} from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
+
+	import { removeSelectedAction } from '../../remove-selected-action.js';
 
 	let {
 		roles,
@@ -67,8 +73,10 @@
 		return v === 'green' ? 'emerald' : v;
 	}
 
+	const rolesById = $derived(new Map(roles.data.map((role) => [role.id, role])));
+
 	const selectedRoles = $derived.by(() =>
-		(selectedIds ?? []).map((id) => roles.data.find((role) => role.id === id)).filter((role): role is Role => Boolean(role))
+		(selectedIds ?? []).map((id) => rolesById.get(id)).filter((role): role is Role => Boolean(role))
 	);
 
 	const deletableSelectedIds = $derived.by(() => selectedRoles.filter((role) => !role.builtIn).map((role) => role.id));
@@ -87,7 +95,8 @@
 			run: (roleId) => roleService.delete(roleId),
 			messages: {
 				success: (count) => m.common_bulk_delete_success({ count, resource: m.roles_title() }),
-				partial: (success, total, failed) => m.common_bulk_delete_partial({ success, total, failed, resource: m.roles_title() }),
+				partial: (success, total, failed) =>
+					m.common_bulk_delete_partial({ success, total, failed, resource: m.roles_title() }),
 				failure: () => m.common_bulk_delete_failed({ count: ids.length, resource: m.roles_title() })
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
@@ -144,25 +153,24 @@
 		{ id: 'assignedUsers', label: m.roles_col_assigned_users(), defaultVisible: true }
 	];
 
-	const bulkActions = $derived.by<BulkAction[]>(() => [
-		{
-			id: 'remove',
-			label: m.common_remove_selected_count({ count: selectedIds?.length ?? 0 }),
-			action: 'remove',
+	const bulkActions = $derived([
+		removeSelectedAction({
+			count: selectedIds?.length ?? 0,
 			onclick: handleDeleteSelected,
 			loading: isLoading.removing,
-			disabled: isLoading.removing || deletableSelectedIds.length === 0 || hasBuiltInSelection || !isAdmin,
-			icon: TrashIcon
-		}
+			disabled: isLoading.removing || deletableSelectedIds.length === 0 || hasBuiltInSelection || !isAdmin
+		})
 	]);
 
-	let mobileFieldVisibility = $state<Record<string, boolean>>({});
+	let mobileFieldVisibility = $state.raw<Record<string, boolean>>({});
 </script>
 
 {#snippet NameCell({ item }: { item: Role })}
-	<div class="flex items-center gap-2">
+	{#if isAdmin}
+		<a class="font-medium hover:underline" href={resolve('/(app)/system/roles/[id]', { id: item.id })}>{item.name}</a>
+	{:else}
 		<span class="font-medium">{item.name}</span>
-	</div>
+	{/if}
 {/snippet}
 
 {#snippet DescriptionCell({ item }: { item: Role })}
@@ -174,7 +182,9 @@
 {/snippet}
 
 {#snippet TypeCell({ item }: { item: Role })}
-	<Badge variant={item.builtIn ? 'amber' : 'blue'} minWidth="20">{item.builtIn ? m.roles_built_in() : m.custom()}</Badge>
+	<Badge variant={item.builtIn ? 'amber' : 'blue'} minWidth="20">
+		{item.builtIn ? m.roles_built_in() : m.custom()}
+	</Badge>
 {/snippet}
 
 {#snippet AssignedUsersCell({ item }: { item: Role })}
@@ -192,12 +202,20 @@
 	</ArcaneTooltip.Root>
 {/snippet}
 
-{#snippet RoleMobileCardSnippet({ item, mobileFieldVisibility }: { item: Role; mobileFieldVisibility: MobileFieldVisibility })}
+{#snippet RoleMobileCardSnippet({
+	item,
+	mobileFieldVisibility
+}: {
+	item: Role;
+	mobileFieldVisibility: MobileFieldVisibility;
+})}
 	<UniversalMobileCard
 		{item}
 		icon={{ component: ShieldAlertIcon, variant: getRoleIconVariant(item) }}
 		title={(item: Role) => item.name}
-		subtitle={(item: Role) => ((mobileFieldVisibility['description'] ?? true) && item.description ? item.description : null)}
+		subtitle={(item: Role) =>
+			(mobileFieldVisibility['description'] ?? true) && item.description ? item.description : null
+		}
 		badges={[
 			(item: Role) => ({
 				variant: item.builtIn ? 'amber' : 'blue',
@@ -221,6 +239,7 @@
 			}
 		]}
 		rowActions={RowActions}
+		href={isAdmin ? (item: Role) => resolve('/(app)/system/roles/[id]', { id: item.id }) : undefined}
 	/>
 {/snippet}
 
@@ -228,7 +247,7 @@
 	{#if isAdmin}
 		<RowActionsMenu name={item.name}>
 			<IfPermitted adminOnly>
-				<DropdownMenu.Item onclick={() => goto(resolve('/(app)/system/roles/[id]', { id: item.id }))}>
+				<DropdownMenu.Item href={resolve('/(app)/system/roles/[id]', { id: item.id })}>
 					<EditIcon class="size-4" />
 					{m.common_edit()}
 				</DropdownMenu.Item>

@@ -16,20 +16,26 @@ export const load: PageLoad = async ({ params, parent }) => {
 		throw environment.error;
 	}
 	if (!environment.data.enabled || !isEnvironmentOnline(environment.data)) {
-		await featureStore.markUnavailable(params.id);
+		await featureStore.markUnavailable([params.id]);
 		return { environment: environment.data, settings: null, swarmActive: false };
 	}
 	// An unknown status only leaves the Swarm toggle unlocked; nothing else depends on it.
 	let swarmActiveRequest = Promise.resolve(false);
 	if (userHasPermission(user, 'swarm:read', params.id)) {
-		swarmActiveRequest = tryCatch(queryClient.query(swarmStatusQuery([{ id: params.id, name: environment.data.name }]))).then(
-			(result) => result.data?.enabled === true
-		);
+		swarmActiveRequest = tryCatch(
+			queryClient.query(swarmStatusQuery([{ id: params.id, name: environment.data.name }]))
+		).then((result) => result.data?.enabled === true);
 	}
 	const settingsRequest = tryCatch(
-		queryClient.query(environmentSettingsQuery(params.id, userHasPermission(user, 'environment-settings:read', params.id)))
+		queryClient.query(
+			environmentSettingsQuery(params.id, userHasPermission(user, 'environment-settings:read', params.id))
+		)
 	);
-	const [settings, swarmActive] = await Promise.all([settingsRequest, swarmActiveRequest, featureStore.load([params.id])]);
+	const [settings, swarmActive] = await Promise.all([
+		settingsRequest,
+		swarmActiveRequest,
+		featureStore.load([params.id])
+	]);
 
 	return {
 		environment: environment.data,
