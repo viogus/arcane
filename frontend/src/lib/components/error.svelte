@@ -58,7 +58,7 @@
 		}
 		return m.error_connection_remote_environment_desc({
 			name: environment?.name || 'Unknown',
-			url: environment?.apiUrl || 'Unknown URL'
+			url: environment?.dockerHost?.trim() || environment?.apiUrl || 'Unknown URL'
 		});
 	});
 

@@ -19,13 +19,13 @@ export const load: PageLoad = async ({ params, parent, url }) => {
 
 	const ids = volume.data.containers ?? [];
 	const { containerNames } = volume.data;
-	// Updated agents omit the map when none of the attached containers are readable.
+	const targetEnvironment = environmentStore.available.find((env) => env.id === envId);
+	// Updated agents and in-process docker-host environments omit the map when none of the attached containers are readable.
 	const needsLookup =
 		containerNames === undefined &&
 		envId !== LOCAL_DOCKER_ENVIRONMENT_ID &&
-		!environmentStore.available
-			.find((env) => env.id === envId)
-			?.agentCapabilities?.includes('volume-container-names-v1');
+		!targetEnvironment?.dockerHost?.trim() &&
+		!targetEnvironment?.agentCapabilities?.includes('volume-container-names-v1');
 	const containersDetailed = needsLookup
 		? await Promise.all(
 				ids.map(async (id) => {

@@ -135,7 +135,7 @@ func (s *UploadService) validateSize(ctx context.Context, kind string, size int6
 }
 
 func (s *UploadService) budget(ctx context.Context, kind string) (budget, reserve int64, limited bool, err error) {
-	if kind != types.UploadKindProjectArchive && kind != types.UploadKindVolumeBackup {
+	if kind != types.UploadKindProjectArchive && kind != types.UploadKindVolumeBackup && kind != types.UploadKindBuildWorkspace {
 		return 0, 0, false, nil
 	}
 	if err = (acfs.Host{}).MkdirAll(ctx, s.root, 0o700); err != nil {

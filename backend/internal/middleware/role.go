@@ -63,7 +63,9 @@ func RegisterWithActionPermissions[I, O any](api huma.API, op huma.Operation, pa
 }
 
 func isManagerSharedResourcePermission(perm string) bool {
-	return strings.HasPrefix(perm, "projects:") || strings.HasPrefix(perm, "build-workspaces:")
+	return strings.HasPrefix(perm, "projects:") ||
+		strings.HasPrefix(perm, "build-workspaces:") ||
+		strings.HasPrefix(perm, "gitops:")
 }
 
 func dockerHostSharedResourceAllowed(ctx context.Context, ps *authz.PermissionSet, perm, projectID string) bool {
@@ -148,6 +150,10 @@ func RequirePermissions(ctx context.Context, environmentID string, perms []strin
 		if !ps.Allows(perm, environmentID) {
 			return huma.Error403Forbidden("permission denied: " + perm)
 		}
+		if envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() && isManagerSharedResourcePermission(perm) &&
+			!ps.Allows(perm, types.LocalDockerEnvironmentID) {
+			return huma.Error403Forbidden("permission denied: " + perm)
+		}
 	}
 	return nil
 }
@@ -157,6 +163,15 @@ func RequireResourcePermissions(ctx context.Context, environmentID, resourceType
 	for _, perm := range perms {
 		if !ps.AllowsResource(perm, environmentID, resourceType, resourceID) {
 			return huma.Error403Forbidden("permission denied: " + perm)
+		}
+		if envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() && isManagerSharedResourcePermission(perm) {
+			if resourceType == authz.ResourceTypeProject && resourceID != "" && strings.HasPrefix(perm, "projects:") {
+				if !ps.AllowsResource(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, resourceID) {
+					return huma.Error403Forbidden("permission denied: " + perm)
+				}
+			} else if !ps.Allows(perm, types.LocalDockerEnvironmentID) {
+				return huma.Error403Forbidden("permission denied: " + perm)
+			}
 		}
 	}
 	return nil

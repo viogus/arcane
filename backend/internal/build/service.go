@@ -48,6 +48,7 @@ import (
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	vulnerabilityInternal "getarcane.dev/arcane/v3/internal/vulnerability"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/gitutil"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/imageref"
@@ -329,6 +330,18 @@ func (s *BuildService) resolveBuildRequest(
 	if !ok || source == nil {
 		if gitkit.IsSupportedRepositoryURL(req.ContextDir) {
 			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
+		}
+		if envcontext.IsDockerHostTarget(ctx) {
+			ps, hasPerms := middleware.PermissionsFromContext(ctx)
+			allowed := hasPerms && (ps.IsGlobalAdmin() ||
+				(ps.Allows(authz.PermImagesBuild, types.LocalDockerEnvironmentID) &&
+					ps.Allows(authz.PermBuildWorkspacesRead, types.LocalDockerEnvironmentID)))
+			if !allowed {
+				return types.BuildRequest{}, func() error { return nil }, common.Classify(
+					common.ErrForbidden,
+					errors.New("local filesystem build contexts are not allowed for Docker host environments without manager build permissions; use a Git repository URL instead"),
+				)
+			}
 		}
 		return req, func() error { return nil }, nil
 	}

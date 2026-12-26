@@ -225,7 +225,9 @@
 
 	let selectedProfileEnvId = $state(LOCAL_DOCKER_ENVIRONMENT_ID);
 	const profileAgents = $derived(
-		environmentStore.available.filter((env) => env.id !== LOCAL_DOCKER_ENVIRONMENT_ID && isEnvironmentOnline(env))
+		environmentStore.available.filter(
+			(env) => env.id !== LOCAL_DOCKER_ENVIRONMENT_ID && !env.dockerHost?.trim() && isEnvironmentOnline(env)
+		)
 	);
 	const profileEnvironments = $derived([{ id: LOCAL_DOCKER_ENVIRONMENT_ID, name: m.manager() }, ...profileAgents]);
 	const profileEnvId = $derived(

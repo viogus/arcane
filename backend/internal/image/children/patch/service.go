@@ -185,6 +185,9 @@ func (s *Service) startPatch(
 	user types.Actor,
 	recordID string,
 ) (*ImagePatchRecord, func() error, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return nil, nil, common.Classify(common.ErrBadRequest, errors.New("image patching is not supported for Docker host environments"))
+	}
 	var existing ImagePatchRecord
 	if recordID != "" {
 		if err := s.db.WithContext(ctx).Where("id = ?", recordID).Limit(1).Find(&existing).Error; err != nil {
@@ -859,6 +862,9 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 	if err := s.settingsService.RequireFeature(ctx, types.FeatureVulnerabilityManagement); err != nil {
 		return nil, pagination.Response{}, err
 	}
+	if envcontext.IsDockerHostTarget(ctx) || !s.dockerService.LocalDockerEnabled() {
+		return []types.PatchTarget{}, pagination.Response{}, nil
+	}
 	patchedRefs, err := s.PatchedRefs(ctx, envID)
 	if err != nil {
 		return nil, pagination.Response{}, err
@@ -866,13 +872,23 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 	excludedNames := slices.Collect(maps.Keys(patchedRefs))
 
 	// Only list images that are actionable (fixable vulnerabilities) or carry
-	// patch history.
+	// patch history, scoped to images present on the target daemon.
 	patchedImageIDs := s.db.Model(&ImagePatchRecord{}).
 		Distinct().
 		Select("original_image_id").
 		Where("environment_id = ?", envID)
 	q := s.currentSourceScans(ctx).Select("id", "image_name", "fixable_count", "total_count", "scan_time").
 		Where("(fixable_count > 0 OR id IN (?))", patchedImageIDs)
+	if images, listErr := s.dockerService.ListImages(ctx); listErr == nil {
+		if len(images) == 0 {
+			return []types.PatchTarget{}, pagination.Response{}, nil
+		}
+		daemonImageIDs := make([]string, 0, len(images))
+		for i := range images {
+			daemonImageIDs = append(daemonImageIDs, images[i].ID)
+		}
+		q = q.Where("id IN ?", daemonImageIDs)
+	}
 	if len(excludedNames) > 0 {
 		q = q.Where("image_name NOT IN ?", excludedNames)
 	}

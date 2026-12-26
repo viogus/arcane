@@ -654,6 +654,9 @@ func (s *Service) DeleteBackup(ctx context.Context, backupID string, user *types
 
 // deleteArchiveBackup expects the caller to hold the volume's run lease.
 func (s *Service) deleteArchiveBackup(ctx context.Context, entry *types.VolumeBackup, user *types.Actor) error {
+	if s.deps.BackupsDisabled {
+		return rustic.ErrDisabled
+	}
 	// Remove the file before the row so a failed removal stays visible and can be retried.
 	if filename, filenameErr := backupArchiveFilename(entry.ID); filenameErr == nil {
 		containerID, cleanup, err := s.createBackupTempContainer(ctx, "/volume", false)

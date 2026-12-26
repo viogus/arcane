@@ -10,6 +10,7 @@ import (
 	"kit.getarcane.app/docker/convert"
 
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/types/v3"
 )
@@ -66,6 +67,14 @@ func (h *SystemHandler) GetDockerInfo(ctx context.Context, input *types.Environm
 }
 
 func (h *SystemHandler) GetHostTemperatures(ctx context.Context, input *types.EnvironmentInput) (*handlerutil.Out[types.HostTemperatures], error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return &handlerutil.Out[types.HostTemperatures]{
+			Body: types.ApiResponse[types.HostTemperatures]{
+				Success: true,
+				Data:    types.HostTemperatures{},
+			},
+		}, nil
+	}
 	return &handlerutil.Out[types.HostTemperatures]{
 		Body: types.ApiResponse[types.HostTemperatures]{
 			Success: true,

@@ -25,7 +25,7 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 - `+` is not valid in a Docker tag, so a build labelled `3.5.0+cdf.1` is published as
   `3.5.0-cdf.1`; the version embedded in the binary keeps the `+`.
 - Images are the **lean** variant: the same static binary on `scratch`, with the CA bundle
-  and zoneinfo (`timetzdata`) inside the image. They are about 34 MB smaller than the
+  and embedded zoneinfo (`time/tzdata`) inside the image. They are about 34 MB smaller than the
   distroless build. Note that because `scratch` ships no glibc/shared libraries, Arcane
   plugins run inside lean images must be statically linked (`CGO_ENABLED=0`).
 - Images are multi-arch (`linux/amd64`, `linux/arm64`) and built by

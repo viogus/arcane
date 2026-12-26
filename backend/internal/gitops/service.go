@@ -45,6 +45,7 @@ import (
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/gitutil"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/logging"
@@ -612,6 +613,14 @@ func (s *GitOpsSyncService) CreateSync(ctx context.Context, environmentID string
 	if err := validateSwarmStackName(change.Request.TargetType, cmp.Or(change.Request.ProjectName, change.Request.Name)); err != nil {
 		return nil, err
 	}
+	if envcontext.IsDockerHostTarget(ctx) {
+		if projectID := strings.TrimSpace(kit.FromPtr(change.Request.ProjectID)); projectID != "" {
+			if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() &&
+				!ps.AllowsResource(authz.PermProjectsUpdate, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, projectID) {
+				return nil, common.Classify(common.ErrForbidden, errors.New("permission denied: "+authz.PermProjectsUpdate))
+			}
+		}
+	}
 
 	repo, err := s.repoService.GetRepositoryByID(ctx, change.Request.RepositoryID)
 	if err != nil {
@@ -1037,7 +1046,44 @@ func (s *GitOpsSyncService) DeleteSync(ctx context.Context, environmentID, id st
 	return nil
 }
 
+func (s *GitOpsSyncService) withEnvironmentTarget(ctx context.Context, environmentID string) (context.Context, error) {
+	environmentID = strings.TrimSpace(environmentID)
+	if environmentID == "" || environmentID == types.LocalDockerEnvironmentID {
+		return ctx, nil
+	}
+	if envcontext.IsDockerHostTarget(ctx) && envcontext.EnvironmentIDFromContext(ctx) == environmentID {
+		return ctx, nil
+	}
+	var row struct {
+		DockerHost *string `gorm:"column:docker_host"`
+		Enabled    bool    `gorm:"column:enabled"`
+	}
+	err := s.db.WithContext(ctx).
+		Table("environments").
+		Select("docker_host, enabled").
+		Where("id = ?", environmentID).
+		Take(&row).Error
+	if err != nil {
+		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("failed to resolve environment %s for GitOps sync: %w", environmentID, err))
+	}
+	dockerHost := strings.TrimSpace(kit.FromPtr(row.DockerHost))
+	if dockerHost == "" {
+		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("environment %s is not a Docker host environment", environmentID))
+	}
+	if !row.Enabled {
+		return nil, common.Classify(common.ErrBadRequest, errors.New("environment is disabled"))
+	}
+	return envcontext.WithTarget(ctx, envcontext.Target{
+		EnvironmentID: environmentID,
+		DockerHost:    dockerHost,
+	}), nil
+}
+
 func (s *GitOpsSyncService) PerformSync(ctx context.Context, req SyncRequest) (syncResult *types.GitOpsSyncResult, syncErr error) {
+	ctx, targetErr := s.withEnvironmentTarget(ctx, req.EnvironmentID)
+	if targetErr != nil {
+		return nil, targetErr
+	}
 	// Webhooks and manual runs bypass ShouldRunFn, so local syncs (including push-mode backups) stop here too.
 	if req.EnvironmentID == "0" && !s.dockerService.LocalDockerEnabled() {
 		return nil, common.ErrLocalDockerDisabled

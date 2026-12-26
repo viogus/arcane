@@ -16,6 +16,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/pkg/backupbrowser"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/types/v3"
 )
 
@@ -153,6 +154,9 @@ func (s *Service) listArchiveBackupFiles(ctx context.Context, backupID string) (
 }
 
 func (s *Service) ArchivePaths(ctx context.Context, backupID string) ([]string, error) {
+	if s.deps.Engine.Disabled() {
+		return nil, rustic.ErrDisabled
+	}
 	filename, err := s.deps.ArchiveFilename(backupID)
 	if err != nil {
 		return nil, err

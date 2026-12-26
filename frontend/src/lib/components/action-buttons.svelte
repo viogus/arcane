@@ -95,7 +95,9 @@
 		environmentId === LOCAL_DOCKER_ENVIRONMENT_ID ||
 			(type === 'project' &&
 				environmentStore.available.some(
-					(env) => env.id === environmentId && env.agentCapabilities?.includes('project-log-resume-v1')
+					(env) =>
+						env.id === environmentId &&
+						(Boolean(env.dockerHost?.trim()) || env.agentCapabilities?.includes('project-log-resume-v1'))
 				))
 	);
 	const projectWatchLabel = $derived(

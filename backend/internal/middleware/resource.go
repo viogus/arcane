@@ -104,7 +104,11 @@ func AllowedProjectIDs(ctx context.Context, envID, perm string) []string {
 // A compose project name is user-controlled, so a name is dropped when another Arcane project resolves
 // to it or when a container carrying it was not deployed from a granted project's directory.
 func AllowedComposeProjects(ctx context.Context, db *database.DB, listContainers ContainerLister, envID, perm string) (map[string]struct{}, bool, error) {
-	if _, ok := PermissionsFromContext(ctx); !ok {
+	ps, ok := PermissionsFromContext(ctx)
+	if !ok {
+		return nil, true, nil
+	}
+	if ps.Allows(perm, envID) && (!envcontext.IsDockerHostTarget(ctx) || ps.IsGlobalAdmin() || !strings.HasPrefix(perm, "projects:")) {
 		return nil, true, nil
 	}
 	projectIDs := AllowedProjectIDs(ctx, envID, perm)
@@ -178,7 +182,7 @@ func AllowedProjectImageRefs(ctx context.Context, db *database.DB, envID, perm s
 	if perm != authz.PermImagesList && perm != authz.PermImagesRead {
 		return map[string]struct{}{}, false, nil
 	}
-	projectIDs := ps.ResourceIDs(perm, envID, authz.ResourceTypeProject)
+	projectIDs := AllowedProjectIDs(ctx, envID, perm)
 	if len(projectIDs) == 0 || db == nil {
 		return map[string]struct{}{}, false, nil
 	}

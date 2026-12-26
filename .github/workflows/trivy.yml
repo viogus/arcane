@@ -32,11 +32,11 @@ jobs:
           - name: manager
             dockerfile: docker/Dockerfile
             target: runner-lean
-            build_tags: timetzdata
+            build_tags: ''
           - name: agent
             dockerfile: docker/Dockerfile-agent
             target: agent-lean
-            build_tags: exclude_frontend,timetzdata
+            build_tags: exclude_frontend
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

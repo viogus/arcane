@@ -104,12 +104,17 @@ func (wh *Webhook) targetConfig() types.WebhookTargets {
 	}
 }
 
+func isManagerSharedWebhookTarget(targetType string) bool {
+	return targetType == WebhookTargetTypeProject || targetType == WebhookTargetTypeGitOps
+}
+
 func (s *WebhookService) isDockerHostEnvironment(ctx context.Context, envID string) bool {
 	envID = strings.TrimSpace(envID)
-	if envID == "" || envID == types.LocalDockerEnvironmentID {
+	if envID == "" || envID == types.LocalDockerEnvironmentID || s.environmentService == nil {
 		return false
 	}
-	return s.environmentService.DockerHostForEnvironment(ctx, envID) != ""
+	env, err := s.environmentService.GetEnvironmentByIDCached(ctx, envID)
+	return err == nil && env != nil && env.IsDockerHost()
 }
 
 func (s *WebhookService) authorizeTargets(ctx context.Context, ps *authz.PermissionSet, wh *Webhook) error {
@@ -122,7 +127,7 @@ func (s *WebhookService) authorizeTargets(ctx context.Context, ps *authz.Permiss
 		if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, wh.EnvironmentID); err != nil || cfg.TargetMode == "" {
 			return err
 		}
-		if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() {
+		if isDockerHost && isManagerSharedWebhookTarget(wh.TargetType) && !ps.IsGlobalAdmin() {
 			if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, types.LocalDockerEnvironmentID); err != nil {
 				return err
 			}
@@ -132,7 +137,7 @@ func (s *WebhookService) authorizeTargets(ctx context.Context, ps *authz.Permiss
 			if !ps.AllowsRoute(perm, wh.EnvironmentID) {
 				return ErrWebhookForbidden
 			}
-			if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() && !ps.AllowsRoute(perm, types.LocalDockerEnvironmentID) {
+			if isDockerHost && isManagerSharedWebhookTarget(wh.TargetType) && !ps.IsGlobalAdmin() && !ps.AllowsRoute(perm, types.LocalDockerEnvironmentID) {
 				return ErrWebhookForbidden
 			}
 		}
@@ -203,7 +208,7 @@ func (s *WebhookService) authorizeExecution(ctx context.Context, wh *Webhook, ta
 		if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, wh.EnvironmentID); err != nil {
 			return err
 		}
-		if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() {
+		if isDockerHost && isManagerSharedWebhookTarget(wh.TargetType) && !ps.IsGlobalAdmin() {
 			return authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, types.LocalDockerEnvironmentID)
 		}
 		return nil
@@ -220,17 +225,30 @@ func (wh *Webhook) authorizeTarget(ps *authz.PermissionSet, target remoteWebhook
 			if isDockerHost && !ps.IsGlobalAdmin() && !ps.AllowsResource(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, target.ID) {
 				return ErrWebhookForbidden
 			}
-		} else if !middleware.GitOpsSyncPermitted(ps, middleware.GitOpsSyncAccessInput{
-			EnvID:      wh.EnvironmentID,
-			Permission: perm,
-			SyncID:     target.ID,
-			ProjectID:  target.ProjectID,
-		}) {
-			return ErrWebhookForbidden
+		} else {
+			if !middleware.GitOpsSyncPermitted(ps, middleware.GitOpsSyncAccessInput{
+				EnvID:      wh.EnvironmentID,
+				Permission: perm,
+				SyncID:     target.ID,
+				ProjectID:  target.ProjectID,
+			}) {
+				return ErrWebhookForbidden
+			}
+			if isDockerHost && !ps.IsGlobalAdmin() && !middleware.GitOpsSyncPermitted(ps, middleware.GitOpsSyncAccessInput{
+				EnvID:      types.LocalDockerEnvironmentID,
+				Permission: perm,
+				SyncID:     target.ID,
+				ProjectID:  target.ProjectID,
+			}) {
+				return ErrWebhookForbidden
+			}
 		}
 	}
 	for _, perm := range authz.GitOpsSyncModeConditions.Required("mode", target.Mode) {
 		if !ps.Allows(perm, wh.EnvironmentID) {
+			return ErrWebhookForbidden
+		}
+		if isDockerHost && !ps.IsGlobalAdmin() && !ps.Allows(perm, types.LocalDockerEnvironmentID) {
 			return ErrWebhookForbidden
 		}
 	}

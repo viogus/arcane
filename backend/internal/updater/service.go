@@ -306,10 +306,11 @@ func (s *UpdaterService) ApplyPending(ctx context.Context, options types.Updater
 		return nil, err
 	}
 	defer release()
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	start := time.Now()
 	batchCompleted := false
 	started, startErr := s.deps.Activity.StartActivity(ctx, activity.StartRequest{
-		EnvironmentID: "0",
+		EnvironmentID: envID,
 		Type:          types.ActivityTypeAutoUpdate,
 		Queue:         true,
 		ResourceType:  new("system"),
@@ -348,7 +349,7 @@ func (s *UpdaterService) ApplyPending(ctx context.Context, options types.Updater
 
 	if activityID != "" {
 		// Bounded so a long queue fails the activity instead of stranding it queued.
-		if slotErr := s.deps.Activity.AwaitActivitySlotBounded(ctx, activityID, "0"); slotErr != nil {
+		if slotErr := s.deps.Activity.AwaitActivitySlotBounded(ctx, activityID, envID); slotErr != nil {
 			return out, slotErr
 		}
 	}
@@ -1223,7 +1224,7 @@ func (s *UpdaterService) recordAutoUpdateEvent(ctx context.Context, severity eve
 		Title:         title + kit.Ternary(subject != "", " "+subject, ""),
 		ResourceType:  new("system"),
 		ResourceName:  new("auto_updater"),
-		EnvironmentID: new("0"),
+		EnvironmentID: new(envcontext.EnvironmentIDOrDefault(ctx)),
 		Metadata:      metadata,
 	})
 	if err != nil {
@@ -2238,20 +2239,23 @@ func (s *UpdaterService) RecordUpdateRun(ctx context.Context, result updater.Res
 	now := time.Now()
 	errorText := s.skipReason(ctx, result.Error)
 	_, blockedReason, blocked := strings.Cut(kit.Ternary(result.Status == updater.StatusFailed, result.Error, ""), vulnerabilityInternal.UpdateGateBlockedPrefix)
-	recordErr := s.deps.DB.WithContext(ctx).Create(&AutoUpdateRecord{
-		ResourceID:       result.ResourceID,
-		ResourceType:     string(result.ResourceType),
-		ResourceName:     result.ResourceName,
-		Status:           kit.Ternary(blocked, AutoUpdateStatusBlocked, AutoUpdateStatus(result.Status)),
-		StartTime:        now,
-		EndTime:          &now,
-		UpdateAvailable:  result.UpdateAvailable || result.Status == updater.StatusUpdated || result.Status == updater.StatusUpdateAvailable,
-		UpdateApplied:    result.UpdateApplied,
-		OldImageVersions: kit.Ternary(result.OldImage != "", database.JSON{"main": result.OldImage}, nil),
-		NewImageVersions: kit.Ternary(result.NewImage != "", database.JSON{"main": result.NewImage}, nil),
-		Error:            kit.NonZeroPtr(errorText),
-		Details:          kit.Ternary(len(result.Details) > 0, maps.Clone(result.Details), nil),
-	}).Error
+	var recordErr error
+	if !envcontext.IsDockerHostTarget(ctx) {
+		recordErr = s.deps.DB.WithContext(ctx).Create(&AutoUpdateRecord{
+			ResourceID:       result.ResourceID,
+			ResourceType:     string(result.ResourceType),
+			ResourceName:     result.ResourceName,
+			Status:           kit.Ternary(blocked, AutoUpdateStatusBlocked, AutoUpdateStatus(result.Status)),
+			StartTime:        now,
+			EndTime:          &now,
+			UpdateAvailable:  result.UpdateAvailable || result.Status == updater.StatusUpdated || result.Status == updater.StatusUpdateAvailable,
+			UpdateApplied:    result.UpdateApplied,
+			OldImageVersions: kit.Ternary(result.OldImage != "", database.JSON{"main": result.OldImage}, nil),
+			NewImageVersions: kit.Ternary(result.NewImage != "", database.JSON{"main": result.NewImage}, nil),
+			Error:            kit.NonZeroPtr(errorText),
+			Details:          kit.Ternary(len(result.Details) > 0, maps.Clone(result.Details), nil),
+		}).Error
+	}
 	name := cmp.Or(strings.TrimSpace(result.ResourceName), result.ResourceID)
 	status := cmp.Or(map[updater.ResourceStatus]types.RunStatus{
 		updater.StatusUpdated:   types.RunStatusSucceeded,
