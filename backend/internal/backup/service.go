@@ -395,7 +395,7 @@ func NewEngine(admission *runs.Admission, imageService *imageInternal.ImageServi
 }
 
 func (e *Engine) Disabled() bool {
-	return e.backupsDisabled
+	return e != nil && e.backupsDisabled
 }
 
 func (e *Engine) TryAcquireRun(ctx context.Context, scope, id string) (*runs.Lease, bool, error) {

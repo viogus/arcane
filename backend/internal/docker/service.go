@@ -69,10 +69,11 @@ type (
 		boundHost       string
 		writeGeneration atomic.Uint64
 		mu              sync.Mutex
-		// hostMu guards hostClients. Clients are keyed by endpoint because two docker-host
-		// environments may point at different daemons.
-		hostMu      sync.Mutex
-		diskUsageMu sync.Mutex
+		// hostMu guards hostClients and hostClientsGen. Clients are keyed by endpoint because two
+		// docker-host environments may point at different daemons.
+		hostMu         sync.Mutex
+		hostClientsGen uint64
+		diskUsageMu    sync.Mutex
 
 		localDockerDisabled bool
 	}
@@ -156,6 +157,10 @@ func (s *DockerClientService) GetClient(ctx context.Context) (*mobyClient.Client
 	if host := s.HostForContext(ctx); host != "" {
 		return s.GetHostClient(ctx, host)
 	}
+	return s.getLocalClient(ctx)
+}
+
+func (s *DockerClientService) getLocalClient(ctx context.Context) (*mobyClient.Client, error) {
 	s.mu.Lock()
 	cli := s.Client
 	s.mu.Unlock()
@@ -348,6 +353,7 @@ func (s *DockerClientService) Close() {
 	s.hostMu.Lock()
 	hostClients := s.hostClients
 	s.hostClients = nil
+	s.hostClientsGen++
 	s.hostMu.Unlock()
 	for host, cli := range hostClients {
 		closeDockerClient(context.Background(), cli, "docker-host shutdown "+host) //nolint:forbidigo // Shutdown close runs without a request context.
@@ -369,11 +375,19 @@ func (s *DockerClientService) HostForContext(ctx context.Context) string {
 	return host
 }
 
+func isLocalSocketHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasPrefix(lower, "unix://") || strings.HasPrefix(lower, "npipe://")
+}
+
 // ResolveHostForContext returns the daemon endpoint a request must use: the environment target when
 // the request carries one (a docker-host environment), and the manager's own daemon otherwise. It is
 // for the calls that hand a host to the compose/CLI layer, which cannot read the request context.
 func (s *DockerClientService) ResolveHostForContext(ctx context.Context) (string, error) {
 	if host := s.HostForContext(ctx); host != "" {
+		if s.localDockerDisabled && isLocalSocketHost(host) {
+			return "", common.ErrLocalDockerDisabled
+		}
 		return host, nil
 	}
 	return s.DockerHost()
@@ -385,10 +399,13 @@ func (s *DockerClientService) ResolveHostForContext(ctx context.Context) (string
 func (s *DockerClientService) GetHostClient(ctx context.Context, host string) (*mobyClient.Client, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return s.GetClient(context.WithoutCancel(ctx))
+		return s.getLocalClient(context.WithoutCancel(ctx))
+	}
+	if s.localDockerDisabled && isLocalSocketHost(host) {
+		return nil, common.ErrLocalDockerDisabled
 	}
 	if local, err := s.DockerHost(); err == nil && host == local {
-		return s.GetClient(context.WithoutCancel(ctx))
+		return s.getLocalClient(context.WithoutCancel(ctx))
 	}
 
 	s.hostMu.Lock()
@@ -396,6 +413,7 @@ func (s *DockerClientService) GetHostClient(ctx context.Context, host string) (*
 		s.hostMu.Unlock()
 		return cli, nil
 	}
+	gen := s.hostClientsGen
 	s.hostMu.Unlock()
 
 	cli, err := s.newHostDockerClient(ctx, host)
@@ -404,6 +422,11 @@ func (s *DockerClientService) GetHostClient(ctx context.Context, host string) (*
 	}
 
 	s.hostMu.Lock()
+	if s.hostClientsGen != gen {
+		s.hostMu.Unlock()
+		closeDockerClient(ctx, cli, "discarded after concurrent close")
+		return nil, errors.New("docker-host client closed during initialization")
+	}
 	if s.hostClients == nil {
 		s.hostClients = make(map[string]*mobyClient.Client)
 	}
@@ -445,6 +468,7 @@ func (s *DockerClientService) CloseHostClient(ctx context.Context, host string) 
 	s.hostMu.Lock()
 	cli, ok := s.hostClients[host]
 	delete(s.hostClients, host)
+	s.hostClientsGen++
 	s.hostMu.Unlock()
 
 	if ok {

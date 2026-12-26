@@ -218,7 +218,7 @@ func TestDownloadVolumeWorkspaceFileHoldsReadLockUntilClosed(t *testing.T) {
 		DockerService:   dockerService,
 		SettingsService: newVolumeTestSettingsService(t),
 	})
-	service.helperByVolume["workspace-volume"] = &volumeHelper{
+	service.helperByVolume[volumeHelperKey(t.Context(), "workspace-volume")] = &volumeHelper{
 		id:            "helper",
 		selectedImage: service.settingsService.GetSettingsConfig().ToolsImage().Reference(),
 		lastUsedAt:    time.Now(),
@@ -287,7 +287,7 @@ func TestGetVolumeWorkspaceListsRequestedFolderUpToEntryLimit(t *testing.T) {
 		DockerService:   newVolumeTestDockerService(t, newVolumeWorkspaceTestDockerClient(t, server)),
 		SettingsService: settingsService,
 	})
-	service.helperByVolume["workspace-volume"] = &volumeHelper{
+	service.helperByVolume[volumeHelperKey(t.Context(), "workspace-volume")] = &volumeHelper{
 		id:            "helper",
 		selectedImage: settingsService.GetSettingsConfig().ToolsImage().Reference(),
 		lastUsedAt:    time.Now(),

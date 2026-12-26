@@ -43,8 +43,9 @@ func NormalizeDockerHost(value string) (string, error) {
 	if err != nil {
 		return "", invalidTargetErrorf("invalid Docker host %q: %v", host, err)
 	}
-	if _, ok := dockerHostSchemes[parsed.Scheme]; !ok {
-		if parsed.Scheme == "ssh" {
+	scheme := strings.ToLower(parsed.Scheme)
+	if _, ok := dockerHostSchemes[scheme]; !ok {
+		if scheme == "ssh" {
 			return "", invalidTargetErrorf("Docker host %q uses ssh, which the manager cannot tunnel by itself; forward the port and use tcp:// instead", host)
 		}
 		return "", invalidTargetErrorf("unsupported Docker host scheme %q (use tcp://, http://, https://, unix:// or npipe://)", parsed.Scheme)
@@ -52,11 +53,13 @@ func NormalizeDockerHost(value string) (string, error) {
 	if parsed.User != nil {
 		return "", invalidTargetErrorf("Docker host %q must not embed credentials; the manager does not forward them", host)
 	}
-	if parsed.Scheme == "unix" || parsed.Scheme == "npipe" {
+	// Normalize scheme casing so downstream checks and moby ParseHostURL see a canonical scheme.
+	normalized := scheme + host[len(parsed.Scheme):]
+	if scheme == "unix" || scheme == "npipe" {
 		if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
 			return "", invalidTargetErrorf("Docker host %q must use an absolute socket path, for example unix:///var/run/docker.sock", host)
 		}
-		return host, nil
+		return normalized, nil
 	}
 	if parsed.Host == "" {
 		return "", invalidTargetErrorf("Docker host %q must include a host and port", host)
@@ -64,12 +67,13 @@ func NormalizeDockerHost(value string) (string, error) {
 	if parsed.Port() == "" {
 		return "", invalidTargetErrorf("Docker host %q must include a port, for example tcp://192.168.2.33:2375", host)
 	}
-	return host, nil
+	return normalized, nil
 }
 
-// isLocalSocketDockerHost reports whether a normalized Docker host points at a local socket or named pipe.
+// isLocalSocketDockerHost reports whether a Docker host points at a local socket or named pipe.
 func isLocalSocketDockerHost(host string) bool {
-	return strings.HasPrefix(host, "unix://") || strings.HasPrefix(host, "npipe://")
+	lower := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasPrefix(lower, "unix://") || strings.HasPrefix(lower, "npipe://")
 }
 
 // validateEnvironmentTargetInternal rejects ambiguous or malformed connection settings on create.

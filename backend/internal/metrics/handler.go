@@ -3,6 +3,9 @@ package metrics
 import (
 	"context"
 
+	"github.com/danielgtaylor/huma/v2"
+
+	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/types/v3"
@@ -50,5 +53,8 @@ func (h *MetricsHandler) GetContainerMetrics(ctx context.Context, input *Contain
 }
 
 func (h *MetricsHandler) GetProjectMetrics(ctx context.Context, input *ProjectMetricsInput) (*handlerutil.Out[types.MetricsHistory[types.ResourceMetricPoint]], error) {
+	if ps, _ := middleware.PermissionsFromContext(ctx); ps != nil && !ps.AllowsResource(authz.PermProjectsRead, input.EnvironmentID, authz.ResourceTypeProject, input.ProjectID) {
+		return nil, huma.Error403Forbidden("You do not have permission to view this project")
+	}
 	return historyOut(h.service.ProjectHistory(ctx, input.ProjectID, input.Range))
 }

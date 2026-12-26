@@ -338,6 +338,9 @@ func (w *ImageUpdateWatcher) RunNow(ctx context.Context) (err error) {
 	}
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	if run, executing := jobcontext.Run(ctx); executing {
+		if run.EnvironmentID != "" && run.EnvironmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
+			return nil
+		}
 		if run.Trigger == "scheduled" && run.EnvironmentID == "0" {
 			w.submitScheduledDockerHosts(ctx)
 			if w.localDockerDisabled {

@@ -28,6 +28,7 @@ import (
 type (
 	Dependencies struct {
 		Policies       *backupInternal.Policies
+		Engine         *backupInternal.Engine
 		S3Destinations *s3Internal.S3DestinationService
 		Settings       *settingsInternal.SettingsService
 		LatestRun      func(ctx context.Context, policyID string) (*types.VolumeBackupEntry, error)
@@ -253,8 +254,10 @@ func (s *Service) reschedule(ctx context.Context, policy *backupInternal.Policy)
 				"localEnabled": policy.LocalEnabled, "s3Enabled": policy.S3Enabled, "s3DestinationId": policy.S3DestinationID,
 			},
 		},
-		ScheduleFn:  s.deps.Policies.Schedule(policyID, policy.Schedule),
-		ShouldRunFn: func(context.Context) bool { return s.deps.Docker.LocalDockerEnabled() },
+		ScheduleFn: s.deps.Policies.Schedule(policyID, policy.Schedule),
+		ShouldRunFn: func(context.Context) bool {
+			return s.deps.Docker.LocalDockerEnabled() && (s.deps.Engine == nil || !s.deps.Engine.Disabled())
+		},
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
 			return s.deps.Reconcile(ctx, previous, volumeName)
 		},

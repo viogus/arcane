@@ -29,6 +29,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/iconcatalog"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/projects"
@@ -216,7 +217,7 @@ func (s *Service) ServiceUpdateRecords(ctx context.Context, projectIDs []string)
 		return nil
 	}
 	var records []imageupdateInternal.ImageUpdateRecord
-	if err := s.db.WithContext(ctx).Where("project_id <> ? AND project_id IN ?", "", projectIDs).Find(&records).Error; err != nil {
+	if err := s.db.WithContext(ctx).Where("environment_id = ? AND project_id <> ? AND project_id IN ?", envcontext.EnvironmentIDOrDefault(ctx), "", projectIDs).Find(&records).Error; err != nil {
 		slog.WarnContext(ctx, "failed to fetch project service update checks", "error", err)
 		return nil
 	}

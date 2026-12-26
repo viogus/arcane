@@ -514,7 +514,11 @@ func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, id string, u
 		return nil, applyErr
 	}
 	if !s.config.LocalDockerEnabled {
-		if targetHost, ok := updates["docker_host"].(string); ok && isLocalSocketDockerHost(targetHost) {
+		effectiveHost := current.DockerHostURL()
+		if rawHost, hasHost := updates["docker_host"]; hasHost {
+			effectiveHost, _ = rawHost.(string)
+		}
+		if isLocalSocketDockerHost(effectiveHost) {
 			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
 		}
 	}
@@ -643,6 +647,12 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, id string, u
 		}
 		if deleteEnvironmentErr := tx.Delete(&Environment{}, "id = ?", id).Error; deleteEnvironmentErr != nil {
 			return fmt.Errorf("failed to delete environment: %w", deleteEnvironmentErr)
+		}
+		// Remove any docker-host-namespaced plugin KV entries belonging to this environment.
+		if env.IsDockerHost() {
+			if kvErr := tx.Table("kv_entries").Where("key LIKE ?", "plugin:%:env:"+id+":%").Delete(nil).Error; kvErr != nil {
+				slog.WarnContext(ctx, "Failed to clean up plugin KV entries for deleted docker-host environment", "environmentId", id, "error", kvErr)
+			}
 		}
 		return nil
 	}); transactionErr != nil {
@@ -895,8 +905,12 @@ func (s *EnvironmentService) IsKnownAccessToken(token string) bool {
 }
 
 func (s *EnvironmentService) SyncResourcesToEnvironment(ctx context.Context, environmentID string, user *types.Actor, activityService activity.Service) (string, error) {
-	if _, err := s.GetEnvironmentByID(ctx, environmentID); err != nil {
+	env, err := s.GetEnvironmentByID(ctx, environmentID)
+	if err != nil {
 		return "", err
+	}
+	if env.IsDockerHost() {
+		return "", common.Classify(common.ErrBadRequest, errors.New("docker-host environments do not use an Arcane agent"))
 	}
 	return activity.RunHandlerActivity(ctx, activityService, activity.HandlerOptions{
 		EnvironmentID:  environmentID,
@@ -915,10 +929,10 @@ func (s *EnvironmentService) SyncResourcesToEnvironment(ctx context.Context, env
 
 		s.RemoteTransport.ForgetSyncState(environmentID)
 		for _, resource := range s.resourceSyncs() {
-			if err := resource.sync(ctx, environmentID); err != nil {
-				slog.WarnContext(ctx, "Failed to sync resources", "kind", resource.kind, "environmentId", environmentID, "error", err.Error())
+			if syncErr := resource.sync(ctx, environmentID); syncErr != nil {
+				slog.WarnContext(ctx, "Failed to sync resources", "kind", resource.kind, "environmentId", environmentID, "error", syncErr.Error())
 				failedGroups = append(failedGroups, resource.kind)
-				if transportErr, _ := errors.AsType[*agent.TransportError](err); transportErr.Unavailable() {
+				if transportErr, _ := errors.AsType[*agent.TransportError](syncErr); transportErr.Unavailable() {
 					unreachable = append(unreachable, transportErr)
 				}
 			}

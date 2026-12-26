@@ -434,7 +434,7 @@ func (s *Service) backgroundContext(ctx context.Context, p installed) context.Co
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	for _, permission := range kit.FromPtr(p.info.BackgroundPermissions) {
 		if authz.IsOrgLevel(permission) {
-			if s.manager {
+			if s.manager && !envcontext.IsDockerHostTarget(ctx) {
 				ps.AddGlobal(permission)
 			}
 		} else {

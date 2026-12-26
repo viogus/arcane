@@ -32,23 +32,30 @@ jobs:
         image:
           - name: manager
             dockerfile: docker/Dockerfile
+            target: runner-lean
+            build_tags: timetzdata
           - name: agent
             dockerfile: docker/Dockerfile-agent
+            target: agent-lean
+            build_tags: exclude_frontend,timetzdata
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75 # v6.9.0
         with:
           context: .
           file: ${{ matrix.image.dockerfile }}
+          target: ${{ matrix.image.target }}
           platforms: linux/amd64
           load: true
           tags: arcane-${{ matrix.image.name }}:${{ github.sha }}
+          build-args: |
+            BUILD_TAGS=${{ matrix.image.build_tags }}
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

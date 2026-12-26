@@ -127,7 +127,20 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	}
 
 	suffix, ok := strings.CutPrefix(req.URL.Path, apiEnvironmentsPrefix+envID)
-	if !ok || len(suffix) <= 1 || suffix[0] != '/' || IsManagerLocalPath(req.Method, suffix) {
+	if !ok || len(suffix) <= 1 || suffix[0] != '/' {
+		return next(c)
+	}
+	if IsManagerLocalPath(req.Method, suffix) {
+		// Manager-local routes still run in-process, but if the target is a docker-host
+		// environment, attach its envcontext.Target so handlers and plugin hooks scope cleanly.
+		if resolved, err := m.resolver(ctx, envID); err == nil {
+			if dockerHost := strings.TrimSpace(resolved.DockerHost); dockerHost != "" {
+				c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
+					EnvironmentID: envID,
+					DockerHost:    dockerHost,
+				})))
+			}
+		}
 		return next(c)
 	}
 	if escaped, found := strings.CutPrefix(req.URL.EscapedPath(), apiEnvironmentsPrefix+envID); found && strings.HasPrefix(escaped, "/") {
@@ -168,6 +181,13 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	// the daemon target to the request context and continue down the local route stack.
 	// Authorization is enforced by the local route stack, which reads the target environment.
 	if dockerHost := strings.TrimSpace(resolved.DockerHost); dockerHost != "" {
+		// Projects share the manager's DB table and projects directory, so a caller restricted to
+		// a docker-host environment must also hold the corresponding permission on local ("0").
+		if (suffix == "/projects" || strings.HasPrefix(suffix, "/projects/")) && !perms.IsGlobalAdmin() {
+			if allowed, status, message := m.proxyPermitted(c, perms, m.localID, suffix); !allowed {
+				return writeProxyError(c, status, message)
+			}
+		}
 		c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
 			EnvironmentID: envID,
 			DockerHost:    dockerHost,

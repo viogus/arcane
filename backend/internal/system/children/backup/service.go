@@ -2095,6 +2095,9 @@ func (s *Service) rescheduleSystemBackupPolicy(ctx context.Context, policy *back
 		ScheduleFn: s.policies.Schedule(policyID, policy.Schedule),
 		// Manager backups need the manager's Docker; remote-only policies can run without it.
 		ShouldRunFn: func(context.Context) bool {
+			if s.engine.Disabled() {
+				return false
+			}
 			return s.dockerService.LocalDockerEnabled() ||
 				!cmp.Or(policy.Options.SelectionMode, types.SystemVolumeSelectionAll).Selects(slices.Contains(policy.Options.EnvironmentIDs, environmentInternal.LocalEnvironmentID))
 		},

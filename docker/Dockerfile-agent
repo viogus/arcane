@@ -56,9 +56,9 @@ RUN mkdir -p /out/lean-rootfs/tmp /out/lean-rootfs/etc \
     && printf 'root:x:0:\nnonroot:x:65532:\n' > /out/lean-rootfs/etc/group
 
 # Lean agent image: the same static binary on an empty base, without the distroless runtime.
-# Built with the timetzdata tag so zoneinfo travels inside the binary. Selected with
-# --target agent-lean by the fork's publish workflow. Placed before agent so un-targeted builds
-# keep upstream's default distroless target.
+# Pass --build-arg BUILD_TAGS=exclude_frontend,timetzdata so zoneinfo travels inside the binary
+# (done by the fork's publish workflow). Selected with --target agent-lean and placed before
+# agent so un-targeted builds keep upstream's default distroless target.
 FROM scratch AS agent-lean
 
 ARG TARGETARCH
@@ -80,7 +80,7 @@ USER 0:0
 
 COPY --from=agent-builder --chown=65532:65532 /out/rootfs/app/ /app/
 COPY --from=agent-builder /out/lean-rootfs/ /
-COPY --from=ghcr.io/getarcaneapp/base:distroless /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=agent-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=agent-builder --chown=65532:65532 /out/arcane-agent ./arcane-agent
 
 VOLUME ["/app/data"]

@@ -21,6 +21,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/types/v3"
 )
@@ -126,7 +127,7 @@ func (s *Service) update(ctx context.Context, t flow.Task) (any, error) {
 		ctx = context.WithValue(ctx, middleware.ContextKeyUserPermissions, permissions)
 	} else if input.UserID != "" {
 		permissions, permissionsErr := s.deps.Roles.ResolveExecutionPermissions(ctx, input.UserID, input.KeyID)
-		if permissionsErr != nil || !permissions.Allows(authz.PermImageUpdatesApply, "0") {
+		if permissionsErr != nil || !permissions.Allows(authz.PermImageUpdatesApply, envcontext.EnvironmentIDOrDefault(ctx)) {
 			return failed("requesting user no longer has permission to update containers"), nil
 		}
 		ctx = context.WithValue(ctx, middleware.ContextKeyUserPermissions, permissions)

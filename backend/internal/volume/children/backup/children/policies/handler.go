@@ -18,6 +18,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/types/v3"
 )
@@ -54,7 +55,7 @@ func NewHandler(
 }
 
 func (h *Handler) GetBackupPolicy(ctx context.Context, input *GetVolumeBackupPolicyInput) (*handlerutil.Out[types.VolumeBackupPolicyCollection], error) {
-	if input.EnvironmentID != "0" {
+	if input.EnvironmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
 		remotePath := fmt.Sprintf("/api/agents/0/volumes/%s/backups/policy", url.PathEscape(input.VolumeName))
 		response, err := handlerutil.RemoteJSONProxy(
 			h.environmentService.ProxyJSONRequest,
@@ -84,7 +85,8 @@ func (h *Handler) GetBackupPolicy(ctx context.Context, input *GetVolumeBackupPol
 }
 
 func (h *Handler) UpdateBackupPolicy(ctx context.Context, input *UpdateVolumeBackupPolicyInput) (*handlerutil.Out[types.VolumeBackupPolicyCollection], error) {
-	if input.EnvironmentID == "0" && h.checkVolumeAccess != nil {
+	isRemoteAgent := input.EnvironmentID != "0" && !envcontext.IsDockerHostTarget(ctx)
+	if !isRemoteAgent && h.checkVolumeAccess != nil {
 		if err := h.checkVolumeAccess(ctx, input.EnvironmentID, authz.PermVolumesBackup, input.VolumeName); err != nil {
 			return nil, err
 		}
@@ -110,7 +112,7 @@ func (h *Handler) UpdateBackupPolicy(ctx context.Context, input *UpdateVolumeBac
 			"policyCount": len(input.Body.Policies),
 		},
 	}, func(activityCtx context.Context) error {
-		if input.EnvironmentID != "0" {
+		if isRemoteAgent {
 			hasS3 := slices.ContainsFunc(input.Body.Policies, func(policy types.UpdateBackupPolicy) bool {
 				return policy.S3Enabled
 			})

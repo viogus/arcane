@@ -682,7 +682,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, name string, force boo
 		slog.WarnContext(ctx, "could not log volume deletion action", "volume", name, "error", logErr.Error())
 	}
 
-	s.takeHelperID(name)
+	s.takeHelperID(ctx, name)
 	s.backup.RemovePolicies(ctx, name)
 	s.dockerService.VolumeUsage.Invalidate(dockerClient)
 	return nil
@@ -733,7 +733,7 @@ func (s *VolumeService) PruneVolumes(ctx context.Context) (*types.VolumePruneRep
 	}
 
 	for _, volumeName := range volumePruneResult.Report.VolumesDeleted {
-		s.takeHelperID(volumeName)
+		s.takeHelperID(ctx, volumeName)
 		s.backup.RemovePolicies(ctx, volumeName)
 	}
 
@@ -1264,7 +1264,7 @@ func (s *VolumeService) RenameVolume(ctx context.Context, oldName, newName strin
 		}
 	}
 
-	s.takeHelperID(oldName)
+	s.takeHelperID(ctx, oldName)
 	s.dockerService.VolumeUsage.Invalidate(dockerClient)
 
 	renamed, err := s.GetVolumeByName(ctx, envcontext.EnvironmentIDOrDefault(ctx), newName)

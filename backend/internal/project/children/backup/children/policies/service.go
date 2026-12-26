@@ -344,7 +344,7 @@ func (s *Service) reschedule(ctx context.Context, policy *backupInternal.Policy)
 			},
 		},
 		ScheduleFn:  s.deps.Policies.Schedule(policyID, policy.Schedule),
-		ShouldRunFn: func(context.Context) bool { return s.deps.Config.LocalDockerEnabled },
+		ShouldRunFn: func(context.Context) bool { return s.deps.Config.LocalDockerEnabled && !s.deps.Config.BackupsDisabled },
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
 			outcome, resumed, resumeErr := s.resumeScheduled(ctx, previous, policyID)
 			if resumed || resumeErr != nil {
@@ -847,7 +847,7 @@ func (s *Service) rescheduleGlobal(ctx context.Context, policy *backupInternal.P
 			Metadata: database.JSON{"action": "scheduled_project_backups", "policyId": policyID, "schedule": policy.Schedule},
 		},
 		ScheduleFn:  s.deps.Policies.Schedule(policyID, policy.Schedule),
-		ShouldRunFn: func(context.Context) bool { return !s.deps.Config.AgentEnabled },
+		ShouldRunFn: func(context.Context) bool { return !s.deps.Config.AgentEnabled && !s.deps.Config.BackupsDisabled },
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
 			return s.backUpGlobal(ctx, globalRun{PolicyID: policyID}, previous)
 		},

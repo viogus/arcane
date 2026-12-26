@@ -44,6 +44,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
@@ -807,8 +808,15 @@ func (s *WebhookService) DrainActions(ctx context.Context) error {
 func (s *WebhookService) executeWebhookAction(ctx context.Context, wh *Webhook, attempt int) (types.RunStatus, error) {
 	var result *types.UpdaterResult
 	var err error
+	isRemoteAgent := wh.EnvironmentID != "" && wh.EnvironmentID != types.LocalDockerEnvironmentID
+	if isRemoteAgent {
+		if dockerHost := s.environmentService.DockerHostForEnvironment(ctx, wh.EnvironmentID); dockerHost != "" {
+			ctx = envcontext.WithTarget(ctx, envcontext.Target{EnvironmentID: wh.EnvironmentID, DockerHost: dockerHost})
+			isRemoteAgent = false
+		}
+	}
 	switch {
-	case wh.EnvironmentID != "" && wh.EnvironmentID != types.LocalDockerEnvironmentID:
+	case isRemoteAgent:
 		var skipped bool
 		result, skipped, err = s.executeRemoteWebhookAction(ctx, wh, wh.ActionType)
 		if err == nil && skipped {

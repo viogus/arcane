@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   upload:
+    if: github.repository == 'getarcaneapp/arcane'
     runs-on: ubuntu-latest
 
     steps:

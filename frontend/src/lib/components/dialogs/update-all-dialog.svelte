@@ -254,7 +254,11 @@
 	const planOpen = $derived(foldToggles['plan'] ?? false);
 	const onlineEnvironments = $derived(
 		environmentStore.available.filter(
-			(env) => env.enabled && isEnvironmentOnline(env) && (!canConfirm || hasPermission('system:upgrade', env.id))
+			(env) =>
+				env.enabled &&
+				!env.dockerHost?.trim() &&
+				isEnvironmentOnline(env) &&
+				(!canConfirm || hasPermission('system:upgrade', env.id))
 		)
 	);
 	const versionQueries = createQueries(() => ({

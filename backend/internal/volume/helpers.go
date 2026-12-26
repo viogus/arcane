@@ -26,6 +26,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/arcane/v3/pkg/volumes"
@@ -36,19 +37,37 @@ type (
 	volumeHelper struct {
 		drained       chan struct{}
 		lastUsedAt    time.Time
+		target        envcontext.Target
 		id            string
 		selectedImage string
 		inUse         int
 		protocol      int
 		listLimit     bool
 	}
+
+	reapHelperTarget struct {
+		target envcontext.Target
+		id     string
+	}
 )
 
 const secretsVolumeMinAge = time.Hour
 
+func volumeHelperKey(ctx context.Context, volumeName string) string {
+	return envcontext.EnvironmentIDOrDefault(ctx) + "\x00" + volumeName
+}
+
+func helperRemovalContext(ctx context.Context, target envcontext.Target) context.Context {
+	if target.DockerHost != "" {
+		return envcontext.WithTarget(ctx, target)
+	}
+	return ctx
+}
+
 func (s *VolumeService) requireVolumeHelperACFS(ctx context.Context, volumeName, containerID string) (bool, error) {
+	key := volumeHelperKey(ctx, volumeName)
 	s.helperMu.Lock()
-	helper := s.helperByVolume[volumeName]
+	helper := s.helperByVolume[key]
 	if helper != nil && helper.id == containerID && helper.protocol >= acfs.ProtocolVersion {
 		listLimit := helper.listLimit
 		s.helperMu.Unlock()
@@ -70,7 +89,7 @@ func (s *VolumeService) requireVolumeHelperACFS(ctx context.Context, volumeName,
 	listLimit := err == nil && semver.Compare(strings.TrimSpace(response.Version), "0.9.0") >= 0
 
 	s.helperMu.Lock()
-	if helper = s.helperByVolume[volumeName]; helper != nil && helper.id == containerID && helper.protocol == 0 {
+	if helper = s.helperByVolume[key]; helper != nil && helper.id == containerID && helper.protocol == 0 {
 		switch {
 		case err == nil:
 			helper.protocol = response.Protocol
@@ -108,7 +127,7 @@ func (s *VolumeService) acquireVolumeHelper(ctx context.Context, volumeName stri
 		if resolveHelperErr != nil {
 			return "", nil, resolveHelperErr
 		}
-		if release, ok := s.acquireHelper(volumeName, containerID, s.settingsService.GetSettingsConfig().ToolsImage().Reference()); ok {
+		if release, ok := s.acquireHelper(volumeHelperKey(ctx, volumeName), containerID, s.settingsService.GetSettingsConfig().ToolsImage().Reference()); ok {
 			return containerID, release, nil
 		}
 	}
@@ -116,7 +135,9 @@ func (s *VolumeService) acquireVolumeHelper(ctx context.Context, volumeName stri
 }
 
 func (s *VolumeService) resolveHelper(ctx context.Context, volumeName string) (string, error) {
-	resultCh := s.helperGroup.DoChan(volumeName, func() (any, error) {
+	key := volumeHelperKey(ctx, volumeName)
+	target, _ := envcontext.TargetFromContext(ctx)
+	resultCh := s.helperGroup.DoChan(key, func() (any, error) {
 		// Bound the shared work independently of any caller waiting for it.
 		sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultDockerImagePull)
 		defer cancel()
@@ -136,7 +157,8 @@ func (s *VolumeService) resolveHelper(ctx context.Context, volumeName string) (s
 		}
 
 		s.helperMu.Lock()
-		s.helperByVolume[volumeName] = &volumeHelper{
+		s.helperByVolume[key] = &volumeHelper{
+			target:        target,
 			id:            containerID,
 			selectedImage: tools.Reference(),
 			lastUsedAt:    time.Now(),
@@ -228,8 +250,9 @@ func (s *VolumeService) startHelperContainer(ctx context.Context, volumeName str
 }
 
 func (s *VolumeService) getReusableHelper(ctx context.Context, volumeName, selectedImage string) (kit.Option[string], error) {
+	key := volumeHelperKey(ctx, volumeName)
 	s.helperMu.Lock()
-	helper := s.helperByVolume[volumeName]
+	helper := s.helperByVolume[key]
 	if helper == nil || helper.id == "" {
 		s.helperMu.Unlock()
 		return kit.None[string](), nil
@@ -268,14 +291,14 @@ func (s *VolumeService) getReusableHelper(ctx context.Context, volumeName, selec
 	}
 	if !running {
 		s.helperMu.Lock()
-		if s.helperByVolume[volumeName] == helper {
-			delete(s.helperByVolume, volumeName)
+		if s.helperByVolume[key] == helper {
+			delete(s.helperByVolume, key)
 		}
 		s.helperMu.Unlock()
 		return kit.None[string](), nil
 	}
 
-	s.touchHelper(volumeName)
+	s.touchHelper(key)
 
 	return kit.Some(helper.id), nil
 }
@@ -306,20 +329,21 @@ func (s *VolumeService) touchHelper(volumeName string) {
 
 func (s *VolumeService) CleanupHelperContainers(ctx context.Context) {
 	s.helperMu.Lock()
-	helperIDs := make([]string, 0, len(s.helperByVolume))
+	helpers := make([]reapHelperTarget, 0, len(s.helperByVolume))
 	for _, helper := range s.helperByVolume {
 		if helper != nil && helper.id != "" {
-			helperIDs = append(helperIDs, helper.id)
+			helpers = append(helpers, reapHelperTarget{target: helper.target, id: helper.id})
 		}
 	}
 	s.helperByVolume = make(map[string]*volumeHelper)
 	s.helperMu.Unlock()
 
-	for _, containerID := range helperIDs {
-		if _, containerRemoveErr := s.dockerService.Call(ctx, dockerInternal.TimeoutVolume, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
-			return dockerClient.ContainerRemove(ctx, containerID, volumes.RemoveOptions())
+	for _, helper := range helpers {
+		rmCtx := helperRemovalContext(ctx, helper.target)
+		if _, containerRemoveErr := s.dockerService.Call(rmCtx, dockerInternal.TimeoutVolume, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
+			return dockerClient.ContainerRemove(ctx, helper.id, volumes.RemoveOptions())
 		}); containerRemoveErr != nil {
-			slog.WarnContext(ctx, "failed to remove helper container", "containerId", containerID, "error", containerRemoveErr.Error())
+			slog.WarnContext(rmCtx, "failed to remove helper container", "containerId", helper.id, "error", containerRemoveErr.Error())
 		}
 	}
 }
@@ -329,14 +353,15 @@ func (s *VolumeService) ReapIdleHelpers(ctx context.Context, idleTimeout time.Du
 		return 0, nil
 	}
 
-	staleIDs := s.collectStaleHelperIDs(time.Now(), idleTimeout)
+	staleHelpers := s.collectStaleHelpers(time.Now(), idleTimeout)
 
 	removed := 0
-	for _, containerID := range staleIDs {
-		if _, containerRemoveErr := s.dockerService.Call(ctx, dockerInternal.TimeoutVolume, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
-			return dockerClient.ContainerRemove(ctx, containerID, volumes.RemoveOptions())
+	for _, helper := range staleHelpers {
+		rmCtx := helperRemovalContext(ctx, helper.target)
+		if _, containerRemoveErr := s.dockerService.Call(rmCtx, dockerInternal.TimeoutVolume, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
+			return dockerClient.ContainerRemove(ctx, helper.id, volumes.RemoveOptions())
 		}); containerRemoveErr != nil {
-			slog.WarnContext(ctx, "failed to remove idle helper container", "containerId", containerID, "error", containerRemoveErr.Error())
+			slog.WarnContext(rmCtx, "failed to remove idle helper container", "containerId", helper.id, "error", containerRemoveErr.Error())
 			continue
 		}
 		removed++
@@ -346,13 +371,13 @@ func (s *VolumeService) ReapIdleHelpers(ctx context.Context, idleTimeout time.Du
 }
 
 // Entries go before the containers so a concurrent request re-creates a fresh helper.
-func (s *VolumeService) collectStaleHelperIDs(now time.Time, idleTimeout time.Duration) []string {
-	staleIDs := make([]string, 0)
+func (s *VolumeService) collectStaleHelpers(now time.Time, idleTimeout time.Duration) []reapHelperTarget {
+	staleHelpers := make([]reapHelperTarget, 0)
 	s.helperMu.Lock()
 	defer s.helperMu.Unlock()
-	for volumeName, helper := range s.helperByVolume {
+	for key, helper := range s.helperByVolume {
 		if helper == nil {
-			delete(s.helperByVolume, volumeName)
+			delete(s.helperByVolume, key)
 			continue
 		}
 		// Held helpers are serving a request; release refreshes lastUsedAt.
@@ -360,11 +385,11 @@ func (s *VolumeService) collectStaleHelperIDs(now time.Time, idleTimeout time.Du
 			continue
 		}
 		if now.Sub(helper.lastUsedAt) >= idleTimeout {
-			staleIDs = append(staleIDs, helper.id)
-			delete(s.helperByVolume, volumeName)
+			staleHelpers = append(staleHelpers, reapHelperTarget{target: helper.target, id: helper.id})
+			delete(s.helperByVolume, key)
 		}
 	}
-	return staleIDs
+	return staleHelpers
 }
 
 func (s *VolumeService) StopHelper(ctx context.Context, volumeName string) error {
@@ -372,7 +397,7 @@ func (s *VolumeService) StopHelper(ctx context.Context, volumeName string) error
 		return nil
 	}
 
-	containerID := s.takeHelperID(volumeName)
+	containerID := s.takeHelperID(ctx, volumeName)
 	if containerID == "" {
 		return nil
 	}
@@ -386,11 +411,12 @@ func (s *VolumeService) StopHelper(ctx context.Context, volumeName string) error
 	return nil
 }
 
-func (s *VolumeService) takeHelperID(volumeName string) string {
+func (s *VolumeService) takeHelperID(ctx context.Context, volumeName string) string {
+	key := volumeHelperKey(ctx, volumeName)
 	s.helperMu.Lock()
 	defer s.helperMu.Unlock()
-	helper := s.helperByVolume[volumeName]
-	delete(s.helperByVolume, volumeName)
+	helper := s.helperByVolume[key]
+	delete(s.helperByVolume, key)
 	if helper == nil {
 		return ""
 	}

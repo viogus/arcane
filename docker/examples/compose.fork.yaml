@@ -37,7 +37,7 @@ services:
     stop_grace_period: 15s
 
   # Optional: run this block on the remote machine instead of exposing its Docker API to the
-  # manager, then pair it from Environments → New environment.
+  # manager, then pair it from Agents → Add Agent.
   arcane-agent:
     image: ghcr.io/viogus/arcane-agent:latest
     container_name: arcane-agent

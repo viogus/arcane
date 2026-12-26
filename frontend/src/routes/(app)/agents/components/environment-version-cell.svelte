@@ -13,7 +13,7 @@
 	// remote version lookups are proxied through the agent and would just time out.
 	const versionQuery = createQuery(() => ({
 		...upgradeVersionInfoQuery(environment.id),
-		enabled: isOnline,
+		enabled: isOnline && !environment.dockerHost?.trim(),
 		retry: false
 	}));
 

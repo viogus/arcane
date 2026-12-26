@@ -103,7 +103,7 @@
 		const environmentId = environment.id;
 		return {
 			...environmentVersionInfoQuery(environmentId),
-			enabled: environmentId !== '0' && isCurrentlyOnline,
+			enabled: environmentId !== '0' && !runtimeEnvironment.dockerHost?.trim() && isCurrentlyOnline,
 			retry: false
 		};
 	});
@@ -400,7 +400,9 @@
 
 	async function reloadEnvironmentData() {
 		await featureStore.refresh([environment.id]);
-		if (environment.id !== '0' && isCurrentlyOnline) await versionQuery.refetch();
+		if (environment.id !== '0' && !runtimeEnvironment.dockerHost?.trim() && isCurrentlyOnline) {
+			await versionQuery.refetch();
+		}
 		await refreshAll();
 	}
 

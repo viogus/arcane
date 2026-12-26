@@ -20,7 +20,7 @@ on:
         type: boolean
 
 concurrency:
-  group: publish-${{ inputs.version }}
+  group: publish-images
   cancel-in-progress: false
 
 permissions:
@@ -31,6 +31,7 @@ jobs:
   build:
     name: ${{ matrix.image }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +72,15 @@ jobs:
         id: buildtime
         run: echo "value=$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
 
+      - name: Compute image tag prefix
+        id: tag
+        run: |
+          echo "version=${INPUT_VERSION//+/-}" >> "$GITHUB_OUTPUT"
+          echo "owner=${REPO_OWNER,,}" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
+
       - name: Log in to the container registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -79,10 +89,10 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75 # v6.9.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -90,7 +100,7 @@ jobs:
           push: true
           provenance: false
           target: ${{ matrix.target }}
-          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ matrix.arch }}
+          tags: ghcr.io/${{ steps.tag.outputs.owner }}/${{ matrix.image }}:${{ steps.tag.outputs.version }}-${{ matrix.arch }}
           build-args: |
             VERSION=${{ inputs.version }}
             REVISION=${{ github.sha }}
@@ -102,6 +112,7 @@ jobs:
   manifest:
     name: Publish ${{ matrix.image }} manifests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: build
     strategy:
       fail-fast: false
@@ -116,20 +127,24 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
       # A "+" is not allowed in an image tag, so 3.5.0+cdf.1 is published as 3.5.0-cdf.1.
       - name: Create the versioned multi-arch manifest
         run: |
-          image="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}"
-          docker buildx imagetools create -t "$image:${INPUT_VERSION//+/-}" "$image:arm64" "$image:amd64"
+          tag="${INPUT_VERSION//+/-}"
+          image="ghcr.io/${REPO_OWNER,,}/${{ matrix.image }}"
+          docker buildx imagetools create -t "$image:$tag" "$image:$tag-arm64" "$image:$tag-amd64"
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}
 
       - name: Move the latest tag
         if: inputs.move_latest
         run: |
-          image="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}"
-          docker buildx imagetools create -t "$image:latest" "$image:${INPUT_VERSION//+/-}"
+          tag="${INPUT_VERSION//+/-}"
+          image="ghcr.io/${REPO_OWNER,,}/${{ matrix.image }}"
+          docker buildx imagetools create -t "$image:latest" "$image:$tag"
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          REPO_OWNER: ${{ github.repository_owner }}

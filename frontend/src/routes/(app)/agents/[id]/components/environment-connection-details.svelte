@@ -191,14 +191,14 @@
 		{#if status.description}
 			<p class="text-sm text-muted-foreground">
 				{status.description}
-				{#if transportLabel && !environment.connected}
+				{#if !dockerHost && transportLabel && !environment.connected}
 					{m.environments_agent_last_transport({
 						transport: transportLabel
 					})}
 				{/if}
 			</p>
 		{/if}
-		{#if !environment.connected && lastDisconnectSummary}
+		{#if !dockerHost && !environment.connected && lastDisconnectSummary}
 			<p class="text-xs text-muted-foreground">{lastDisconnectSummary}</p>
 		{/if}
 	</div>

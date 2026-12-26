@@ -42,6 +42,7 @@
 	const upgradeCheckEnvironments = $derived(
 		environmentStore.available.filter(
 			(env) =>
+				!env.dockerHost?.trim() &&
 				shouldLoadEnvironment(env) &&
 				hasPermission('environments:update', env.id) &&
 				hasPermission('system:read', env.id)

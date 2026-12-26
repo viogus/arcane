@@ -185,6 +185,11 @@
 		environmentCards.filter(({ environment }) => shouldLoadEnvironment(environment))
 	);
 	const loadableEnvironmentIds = $derived(new Set(loadableEnvironmentCards.map(({ environment }) => environment.id)));
+	const dockerHostEnvironmentIds = $derived(
+		new Set(
+			availableEnvironments.filter((environment) => environment.dockerHost?.trim()).map((environment) => environment.id)
+		)
+	);
 
 	const isMobile = new IsMobile();
 	const hasTwoCardColumns = new MediaQuery('(width >= 80rem)');
@@ -346,7 +351,9 @@
 	});
 
 	const versionsQuery = createQuery(() => {
-		const options = dashboardVersionsQuery(loadableEnvironments('environments:read'));
+		const options = dashboardVersionsQuery(
+			loadableEnvironments('environments:read').filter((environment) => !dockerHostEnvironmentIds.has(environment.id))
+		);
 		return {
 			...options,
 			placeholderData: keepWithinFilter(options.queryKey)
@@ -1011,13 +1018,11 @@
 				<div class="flex flex-wrap items-center justify-between gap-2">
 					<Alert.Description>
 						{#if failedEnvironments.length > 0}
-							<p
-								title={failedEnvironments
-									.map(({ environment, message }) => `${environment.name}: ${message}`)
-									.join('\n')}
-							>
+							<p>
 								{m.all_environments_unavailable({
-									environments: failedEnvironments.map(({ environment }) => environment.name).join(', ')
+									environments: failedEnvironments
+										.map(({ environment, message }) => `${environment.name} (${message})`)
+										.join(', ')
 								})}
 							</p>
 						{/if}

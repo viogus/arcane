@@ -75,14 +75,14 @@
 
 	function handleAgentSubmit() {
 		const data = agentForm.validate();
+		const dockerHost = agentInputs.dockerHost.value.trim();
+		if (dockerHostMode && !dockerHost) {
+			agentInputs.dockerHost.error = m.environments_docker_host_required();
+		}
 		if (!data) return;
 
 		if (dockerHostMode) {
-			const dockerHost = data.dockerHost.trim();
-			if (!dockerHost) {
-				agentInputs.dockerHost.error = m.environments_docker_host_required();
-				return;
-			}
+			if (!dockerHost) return;
 			createEnvironmentMutation.mutate({ dto: { name: data.name, dockerHost }, useMTLS: false });
 			return;
 		}
@@ -159,9 +159,9 @@
 				<ArcaneButton action="base" class="w-full" onclick={handleDone} customLabel={m.common_done()} />
 			</div>
 		{:else}
-			<p class="text-sm text-muted-foreground">
-				{dockerHostMode ? m.environments_docker_host_desc() : m.environments_agent_desc()}
-			</p>
+			{#if !dockerHostMode}
+				<p class="text-sm text-muted-foreground">{m.environments_agent_desc()}</p>
+			{/if}
 			<form onsubmit={preventDefault(handleAgentSubmit)} class="space-y-4">
 				<FormInput label={m.common_name()} placeholder={m.env_remote_docker_host()} bind:input={agentInputs.name} />
 
@@ -170,7 +170,10 @@
 					label={m.environments_docker_host_enable()}
 					description={m.environments_docker_host_desc()}
 					checked={dockerHostMode}
-					onCheckedChange={(checked) => (dockerHostMode = checked)}
+					onCheckedChange={(checked) => {
+						dockerHostMode = checked;
+						agentInputs.dockerHost.error = null;
+					}}
 					disabled={isSubmittingNewAgent}
 				/>
 

@@ -378,10 +378,12 @@ func rescheduleJob(ctx context.Context, jobScheduler settingsEffectsScheduler, s
 }
 
 func registerDynamicJobs(params dynamicJobsParams) {
-	params.Volume.RegisterBackupJobsOnStartup(params.AppCtx)
-	params.Projects.RegisterBackupJobsOnStartup(params.AppCtx)
-	if !params.Config.AgentEnabled {
-		params.System.RegisterBackupJobOnStartup(params.AppCtx)
+	if !params.Config.BackupsDisabled {
+		params.Volume.RegisterBackupJobsOnStartup(params.AppCtx)
+		params.Projects.RegisterBackupJobsOnStartup(params.AppCtx)
+		if !params.Config.AgentEnabled {
+			params.System.RegisterBackupJobOnStartup(params.AppCtx)
+		}
 	}
 
 	if !params.Config.AgentEnabled {

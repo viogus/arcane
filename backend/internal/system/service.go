@@ -64,12 +64,13 @@ import (
 
 type (
 	SystemService struct {
-		db                    *database.DB
-		dockerService         *dockerInternal.DockerClientService
-		containerService      *containerInternal.ContainerService
-		settingsService       *settingsInternal.SettingsService
-		activityService       *activityInternal.ActivityService
-		dockerHostMemoryCache *cache.Cache[struct{}, dockerHostMemoryInfo]
+		db                       *database.DB
+		dockerService            *dockerInternal.DockerClientService
+		containerService         *containerInternal.ContainerService
+		settingsService          *settingsInternal.SettingsService
+		activityService          *activityInternal.ActivityService
+		dockerHostMemoryCache    *cache.Cache[struct{}, dockerHostMemoryInfo]
+		dockerHostDiskUsageCache *cache.Cache[string, uint64]
 
 		prune   *prune.Service
 		upgrade *upgrade.Service
@@ -123,7 +124,13 @@ type (
 )
 
 const (
-	dockerHostMemoryCacheTTL = 30 * time.Second
+	dockerHostMemoryCacheTTL    = 30 * time.Second
+	dockerHostDiskUsageCacheTTL = 30 * time.Second
+
+	volumeOnlyBackupHistoryQuery = "SELECT id, size, created_at, status, trigger, destination, format, local_snapshot_id, " +
+		"remote_snapshot_id, COALESCE(remote_instance_id, '') AS remote_instance_id, s3_destination_id, policy_id, error, " +
+		"'volume' AS type, 'volume' AS resource_type, volume_name AS resource_name, '' AS resource_id, " +
+		"FALSE AS resource_missing FROM volume_backups WHERE environment_id = ?"
 
 	systemBackupHistoryUnion = "SELECT id, size, created_at, status, trigger, destination, '' AS format, local_snapshot_id, " +
 		"remote_snapshot_id, '' AS remote_instance_id, s3_destination_id, policy_id, error, 'system' AS type, 'system' AS " +
@@ -147,6 +154,10 @@ func NewSystemService(p SystemServiceParams) *SystemService {
 		dockerHostMemoryCache: &cache.Cache[struct{}, dockerHostMemoryInfo]{
 			Capacity: 1,
 			TTL:      dockerHostMemoryCacheTTL,
+		},
+		dockerHostDiskUsageCache: &cache.Cache[string, uint64]{
+			Capacity: 64,
+			TTL:      dockerHostDiskUsageCacheTTL,
 		},
 		prune: prune.NewService(prune.ServiceParams{
 			Location:        p.Config.GetLocation(),
@@ -379,12 +390,28 @@ func (s *SystemService) PingDocker(ctx context.Context) error {
 // cache occupy. It is the disk figure a docker-host environment can offer: the Docker API exposes
 // no host filesystem counters.
 func (s *SystemService) GetDockerObjectsDiskUsage(ctx context.Context) (uint64, error) {
+	cacheKey := envcontext.EnvironmentIDOrDefault(ctx)
+	if s.dockerHostDiskUsageCache != nil {
+		if cached, ok, _ := s.dockerHostDiskUsageCache.Get(cacheKey); ok {
+			return cached, nil
+		}
+	}
 	usage, err := s.dockerService.GetDiskUsage(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to read Docker disk usage: %w", err)
 	}
-	return uint64(max(usage.Images.TotalSize, 0) + max(usage.Containers.TotalSize, 0) +
-		max(usage.Volumes.TotalSize, 0) + max(usage.BuildCache.TotalSize, 0)), nil
+	containersSize := max(usage.Containers.TotalSize, 0)
+	if containersSize == 0 {
+		for _, c := range usage.Containers.Items {
+			containersSize += max(c.SizeRw, 0)
+		}
+	}
+	total := uint64(max(usage.Images.TotalSize, 0) + containersSize +
+		max(usage.Volumes.TotalSize, 0) + max(usage.BuildCache.TotalSize, 0))
+	if s.dockerHostDiskUsageCache != nil {
+		s.dockerHostDiskUsageCache.Set(cache.Entry[string, uint64]{Key: cacheKey, Value: total})
+	}
+	return total, nil
 }
 
 func (s *SystemService) GetDockerInfo(ctx context.Context) (types.DockerInfo, error) {
@@ -679,27 +706,31 @@ func (s *SystemService) backupStore() systembackup.Store {
 			return count, err
 		},
 		CountVolumeRepositoryRuns: func(ctx context.Context) (int64, error) {
+			envID := envcontext.EnvironmentIDOrDefault(ctx)
 			var volumeRuns, projectRuns int64
-			err := errors.Join(
-				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
-					Where("environment_id = ? AND format = ?", envcontext.EnvironmentIDOrDefault(ctx), volumeInternal.VolumeBackupFormatRustic).
-					Count(&volumeRuns).Error,
-				s.db.WithContext(ctx).Table("project_backups").Count(&projectRuns).Error,
-			)
+			err := s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
+				Where("environment_id = ? AND format = ?", envID, volumeInternal.VolumeBackupFormatRustic).
+				Count(&volumeRuns).Error
+			if envID == types.LocalDockerEnvironmentID {
+				err = errors.Join(err, s.db.WithContext(ctx).Table("project_backups").Count(&projectRuns).Error)
+			}
 			return volumeRuns + projectRuns, err
 		},
 		CountRunningVolumeBackups: func(ctx context.Context) (int64, error) {
+			envID := envcontext.EnvironmentIDOrDefault(ctx)
 			var volumeRuns, projectRuns int64
-			err := errors.Join(
-				s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
-					Where("environment_id = ? AND status = ?", envcontext.EnvironmentIDOrDefault(ctx), volumeInternal.VolumeBackupStatusRunning).
-					Count(&volumeRuns).Error,
-				s.db.WithContext(ctx).Table("project_backups").Where("status = ?", types.VolumeBackupStatusRunning).Count(&projectRuns).Error,
-			)
+			err := s.db.WithContext(ctx).Model(&volumeInternal.VolumeBackup{}).
+				Where("environment_id = ? AND status = ?", envID, volumeInternal.VolumeBackupStatusRunning).
+				Count(&volumeRuns).Error
+			if envID == types.LocalDockerEnvironmentID {
+				err = errors.Join(err, s.db.WithContext(ctx).Table("project_backups").Where("status = ?", types.VolumeBackupStatusRunning).Count(&projectRuns).Error)
+			}
 			return volumeRuns + projectRuns, err
 		},
 		ListHistory: func(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
-			query := s.db.WithContext(ctx).Table("(?) AS backup_history", s.db.Raw(systemBackupHistoryUnion, envcontext.EnvironmentIDOrDefault(ctx)))
+			envID := envcontext.EnvironmentIDOrDefault(ctx)
+			rawQuery := kit.Ternary(envID == types.LocalDockerEnvironmentID, systemBackupHistoryUnion, volumeOnlyBackupHistoryQuery)
+			query := s.db.WithContext(ctx).Table("(?) AS backup_history", s.db.Raw(rawQuery, envID))
 			if term := strings.TrimSpace(params.Search); term != "" {
 				pattern := "%" + term + "%"
 				query = query.Where("id LIKE ? OR status LIKE ? OR trigger LIKE ? OR destination LIKE ? OR COALESCE(error, '') LIKE ? OR "+

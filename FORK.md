@@ -70,7 +70,7 @@ A ready-to-edit version of that file, including the agent side, is in
   endpoint (`tcp://192.168.2.33:2375`, `unix:///var/run/docker.sock`, …) instead of
   running an agent. The manager serves those environments in-process against that
   daemon: containers, projects, backups, events and scheduled jobs all run against it.
-  Create one from _Environments → New environment → Docker host environment_.
+  Create one from _Agents → Add Agent → Docker host environment_.
 - **Docker host dashboard stats.** The dashboard reports a docker-host environment's own
   CPU and container stats, and never falls back to the manager's daemon figures for it.
 - **Per-environment backup history.** Volume backup history and policies are scoped to the

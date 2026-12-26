@@ -1971,7 +1971,7 @@ func (s *ImageUpdateService) finalizeImageCheck(ctx context.Context, t flow.Task
 		}
 	}
 	s.changePending.Store(false)
-	s.eventService.PublishChange("0", "image_update")
+	s.eventService.PublishChange(envcontext.EnvironmentIDOrDefault(ctx), "image_update")
 	s.notifyStopMu.RLock()
 	if s.notifyStopped {
 		s.notifyStopMu.RUnlock()

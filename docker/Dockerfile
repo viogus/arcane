@@ -81,10 +81,10 @@ RUN mkdir -p /build/lean-rootfs/tmp /build/lean-rootfs/etc \
 
 # Stage 3: Lean Production Image
 # The same static binary and data layout on an empty base instead of the distroless runtime,
-# which drops the glibc/libcrypto/libcurl stack the binary does not need. Built with the
-# timetzdata tag so zoneinfo travels inside the binary. Selected with --target runner-lean by
-# the fork's publish workflow. Placed before runner-hardened so un-targeted builds (such as E2E)
-# keep upstream's default distroless target.
+# which drops the glibc/libcrypto/libcurl stack the binary does not need. Pass
+# --build-arg BUILD_TAGS=timetzdata so zoneinfo travels inside the binary (done by the fork's
+# publish workflow). Selected with --target runner-lean and placed before runner-hardened so
+# un-targeted builds (such as E2E) keep upstream's default distroless target.
 FROM scratch AS runner-lean
 
 ARG TARGETARCH
@@ -109,7 +109,7 @@ USER 0:0
 COPY --from=backend-builder --chown=65532:65532 /build/rootfs/app/ /app/
 COPY --from=backend-builder --chown=65532:65532 /build/rootfs/builds/ /builds/
 COPY --from=backend-builder /build/lean-rootfs/ /
-COPY --from=ghcr.io/getarcaneapp/base:distroless /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=backend-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=backend-builder --chown=65532:65532 /build/arcane .
 
 EXPOSE 3552

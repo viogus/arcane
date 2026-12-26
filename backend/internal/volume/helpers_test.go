@@ -41,15 +41,15 @@ func TestCollectStaleHelperIDsSkipsInUseHelpers(t *testing.T) {
 	release, ok := s.acquireHelper("vol-a", "c-a", "")
 	require.True(t, ok)
 
-	require.Empty(t, s.collectStaleHelperIDs(now, 10*time.Minute),
+	require.Empty(t, s.collectStaleHelpers(now, 10*time.Minute),
 		"an in-use helper must survive the reaper regardless of lastUsedAt")
 	require.Contains(t, s.helperByVolume, "vol-a")
 
 	release()
-	require.Empty(t, s.collectStaleHelperIDs(now, 10*time.Minute),
+	require.Empty(t, s.collectStaleHelpers(now, 10*time.Minute),
 		"release refreshes the idle clock, so the helper is fresh again")
-	stale := s.collectStaleHelperIDs(now.Add(11*time.Minute), 10*time.Minute)
-	require.Equal(t, []string{"c-a"}, stale)
+	stale := s.collectStaleHelpers(now.Add(11*time.Minute), 10*time.Minute)
+	require.Equal(t, []reapHelperTarget{{id: "c-a"}}, stale)
 
 	// Acquiring a helper that was reaped (or replaced) since resolve must fail
 	// so the caller re-resolves instead of using a dead container.

@@ -2505,16 +2505,20 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 	if waitErr := g.Wait(); waitErr != nil {
 		return nil, fmt.Errorf("check project updates: %w", waitErr)
 	}
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
+	for i := range records {
+		records[i].EnvironmentID = envID
+	}
 	if transactionErr := s.deps.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// The checks ran unlocked, so the project may be gone; the row lock holds off a delete until this commits.
 		if _, lockErr := projectInternal.LockProjectForSync(tx, projectID); lockErr != nil {
 			return lockErr
 		}
 		var pending []imageupdateInternal.ImageUpdateRecord
-		if findPendingErr := tx.Where("project_id = ? AND has_update = ?", projectID, true).Find(&pending).Error; findPendingErr != nil {
+		if findPendingErr := tx.Where("environment_id = ? AND project_id = ? AND has_update = ?", envID, projectID, true).Find(&pending).Error; findPendingErr != nil {
 			return findPendingErr
 		}
-		if deleteProjectUpdatesErr := tx.Where("project_id = ?", projectID).Delete(&imageupdateInternal.ImageUpdateRecord{}).Error; deleteProjectUpdatesErr != nil {
+		if deleteProjectUpdatesErr := tx.Where("environment_id = ? AND project_id = ?", envID, projectID).Delete(&imageupdateInternal.ImageUpdateRecord{}).Error; deleteProjectUpdatesErr != nil {
 			return deleteProjectUpdatesErr
 		}
 		if len(records) == 0 {
@@ -2525,7 +2529,7 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 		}
 		for _, record := range pending {
 			if carryErr := tx.Model(&imageupdateInternal.ImageUpdateRecord{}).
-				Where("id = ? AND policy_key = ?", record.ID, record.PolicyKey).
+				Where("environment_id = ? AND id = ? AND policy_key = ?", envID, record.ID, record.PolicyKey).
 				Where(
 					"(has_update = ? AND COALESCE(latest_digest, '') = ? AND COALESCE(latest_version, '') = ?) OR (has_update = ? AND COALESCE(last_error, '') <> '')",
 					true, kit.FromPtr(record.LatestDigest), kit.FromPtr(record.LatestVersion), false,
@@ -2544,7 +2548,7 @@ func (s *UpdaterService) CheckProjectUpdates(ctx context.Context, projectID stri
 		if len(pending) == 0 {
 			return nil
 		}
-		return tx.Where("project_id = ?", projectID).Find(&records).Error
+		return tx.Where("environment_id = ? AND project_id = ?", envID, projectID).Find(&records).Error
 	}); transactionErr != nil {
 		return nil, fmt.Errorf("save project update checks: %w", transactionErr)
 	}
@@ -2948,7 +2952,7 @@ func (s *UpdaterService) autoUpdateDeferral(ctx context.Context, now time.Time) 
 func (s *UpdaterService) pendingSourceContainers(ctx context.Context, failed []types.TargetOutcome) ([]string, error) {
 	var pending int64
 	if err := s.deps.DB.WithContext(ctx).Model(&imageupdateInternal.ImageUpdateRecord{}).
-		Where("has_update = ? AND update_type = ? AND project_id = ?", true, imageupdateInternal.UpdateTypeSource, "").
+		Where("environment_id = ? AND has_update = ? AND update_type = ? AND project_id = ?", envcontext.EnvironmentIDOrDefault(ctx), true, imageupdateInternal.UpdateTypeSource, "").
 		Limit(1).Count(&pending).Error; err != nil || pending == 0 {
 		return nil, err
 	}

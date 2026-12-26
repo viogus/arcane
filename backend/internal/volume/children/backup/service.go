@@ -143,6 +143,7 @@ func NewService(deps Dependencies) *Service {
 	s := &Service{deps: deps}
 	s.policies = policies.NewService(policies.Dependencies{
 		Policies:       deps.Policies,
+		Engine:         deps.Engine,
 		Docker:         deps.Docker,
 		S3Destinations: deps.S3Destinations,
 		Settings:       deps.Settings,

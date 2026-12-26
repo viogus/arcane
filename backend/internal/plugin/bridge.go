@@ -78,7 +78,7 @@ func (s *Service) operationRequest(ctx context.Context, input plugin.Request) (*
 	if op.RequestBody != nil && len(op.RequestBody.Content) > 0 && op.RequestBody.Content["application/json"] == nil {
 		return nil, failure(415, "only JSON bodies are supported")
 	}
-	if !s.manager && !strings.HasPrefix(op.Path, "/agents/{id}/") {
+	if (!s.manager || envcontext.IsDockerHostTarget(ctx)) && !strings.HasPrefix(op.Path, "/agents/{id}/") {
 		return nil, failure(403, "manager operation unavailable on an agent")
 	}
 	parts := strings.Split(op.Path, "/")

@@ -32,6 +32,7 @@ import (
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	systemInternal "getarcane.dev/arcane/v3/internal/system"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/types/v3"
 )
 
@@ -321,6 +322,14 @@ func (s *MetricsService) Prune(ctx context.Context, retentionDays int) (int64, e
 // HostHistory charts the host over a range, alongside the disks from the latest sample.
 func (s *MetricsService) HostHistory(ctx context.Context, r types.MetricsRange) (types.HostMetricsHistory, error) {
 	window := newHistoryWindow(time.Now(), r, s.SampleInterval(ctx))
+	// Host metrics only sample the manager host, so never expose them to docker-host environments.
+	if envcontext.IsDockerHostTarget(ctx) {
+		//exhaustruct:enforce
+		return types.HostMetricsHistory{
+			MetricsHistory: newHistory(window, false, []types.HostMetricPoint{}),
+			Disks:          nil,
+		}, nil
+	}
 	var rows []hostBucketRow
 	if err := s.db.WithContext(ctx).Raw(hostHistoryQuery, window.bucketSeconds, window.bucketSeconds, window.from.Unix(), window.to.Unix()).Scan(&rows).Error; err != nil {
 		return types.HostMetricsHistory{}, fmt.Errorf("query host metrics: %w", err)
@@ -349,6 +358,9 @@ func (s *MetricsService) ProjectHistory(ctx context.Context, projectID string, r
 
 func (s *MetricsService) resourceHistory(ctx context.Context, r types.MetricsRange, query, id string) (types.MetricsHistory[types.ResourceMetricPoint], error) {
 	window := newHistoryWindow(time.Now(), r, s.SampleInterval(ctx))
+	if envcontext.IsDockerHostTarget(ctx) {
+		return newHistory(window, false, []types.ResourceMetricPoint{}), nil
+	}
 	var rows []resourceBucketRow
 	if err := s.db.WithContext(ctx).Raw(query, window.bucketSeconds, window.bucketSeconds, id, window.from.Unix(), window.to.Unix()).Scan(&rows).Error; err != nil {
 		return types.MetricsHistory[types.ResourceMetricPoint]{}, fmt.Errorf("query container metrics: %w", err)

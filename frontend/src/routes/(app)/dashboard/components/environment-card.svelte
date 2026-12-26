@@ -264,11 +264,8 @@
 			{/if}
 
 			{#if overview.error}
-				<div
-					class="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive"
-					title={overview.error}
-				>
-					{m.stats_unavailable()}
+				<div class="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+					{m.dashboard_all_summary_unavailable({ error: overview.error })}
 				</div>
 			{/if}
 		</div>

@@ -143,7 +143,7 @@ func (s *Service) RestoreBackup(ctx context.Context, volumeName, backupID string
 	if entry.Status == types.VolumeBackupStatusRunning {
 		return errBackupRunning
 	}
-	if entry.Format != types.VolumeBackupFormatArchive && s.deps.Engine.Disabled() {
+	if s.deps.Engine.Disabled() {
 		return rustic.ErrDisabled
 	}
 	unlock := s.deps.Locks.Lock(volumeName)
@@ -495,7 +495,7 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, volumeName, backupID s
 	if entry.Status == types.VolumeBackupStatusRunning {
 		return errBackupRunning
 	}
-	if entry.Format != types.VolumeBackupFormatArchive && s.deps.Engine.Disabled() {
+	if s.deps.Engine.Disabled() {
 		return rustic.ErrDisabled
 	}
 	unlock := s.deps.Locks.Lock(volumeName)
@@ -654,6 +654,9 @@ func (s *Service) RestoreArchiveMembers(ctx context.Context, containerID, filena
 }
 
 func (s *Service) UploadAndRestore(ctx context.Context, volumeName, uploadID string, composeVolume *types.ComposeVolumeTarget, user types.Actor) error {
+	if s.deps.Engine.Disabled() {
+		return rustic.ErrDisabled
+	}
 	slog.DebugContext(ctx, "volume service: upload and restore", "volume", volumeName, "uploadId", uploadID, "user", user.ID)
 
 	unlock := s.deps.Locks.Lock(volumeName)

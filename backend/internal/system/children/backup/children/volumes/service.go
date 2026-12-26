@@ -523,7 +523,7 @@ func (s *Service) runScheduledSystemVolumeBackup(ctx context.Context, policyID, 
 	if err != nil {
 		return types.SchedulerOutcome{}, err
 	}
-	if policy == nil {
+	if policy == nil || !policy.Enabled {
 		return types.SchedulerOutcome{Status: types.RunStatusSkipped}, nil
 	}
 	// Scheduled jobs run in the manager's environment, so a policy owned by a docker-host environment
@@ -691,7 +691,7 @@ func (s *Service) rescheduleSystemVolumeBackup(ctx context.Context, policy *back
 			},
 		},
 		ScheduleFn:  s.policies.Schedule(policyID, policy.Schedule),
-		ShouldRunFn: func(context.Context) bool { return s.config.LocalDockerEnabled },
+		ShouldRunFn: func(context.Context) bool { return s.config.LocalDockerEnabled && !s.config.BackupsDisabled },
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
 			return s.resumeSelection(ctx, previous, "")
 		},

@@ -24,7 +24,7 @@
 
 	const versionQuery = createQuery(() => ({
 		...upgradeVersionInfoQuery(environment.id),
-		enabled: isOnline && environment.id !== '0',
+		enabled: isOnline && environment.id !== '0' && !environment.dockerHost?.trim(),
 		staleTime: 60 * 1000,
 		retry: false
 	}));

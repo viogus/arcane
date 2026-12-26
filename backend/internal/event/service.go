@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -1063,7 +1064,8 @@ func (s *EventService) recordDockerEventForEnvironment(ctx context.Context, envi
 		}
 		return
 	}
-	if s.ShouldSuppressDaemonEvent(string(msg.Type), msg.Actor.ID, *req.ResourceName, msg.Actor.Attributes["com.docker.compose.project"]) {
+	isLocal := environmentID == "" || environmentID == types.LocalDockerEnvironmentID
+	if isLocal && s.ShouldSuppressDaemonEvent(string(msg.Type), msg.Actor.ID, *req.ResourceName, msg.Actor.Attributes["com.docker.compose.project"]) {
 		s.PublishChange(cmp.Or(environmentID, "0"), string(msg.Type))
 		return
 	}
@@ -1073,9 +1075,15 @@ func (s *EventService) recordDockerEventForEnvironment(ctx context.Context, envi
 			slog.WarnContext(ctx, "Failed to identify Docker daemon event", "type", req.Type, "resourceId", msg.Actor.ID, "error", err)
 			return
 		}
-		req.deduplicationKey = fmt.Sprintf("%x", sha256.Sum256(identity))
+		h := sha256.New()
+		_, _ = h.Write([]byte(cmp.Or(environmentID, types.LocalDockerEnvironmentID)))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(identity)
+		req.deduplicationKey = hex.EncodeToString(h.Sum(nil))
 	}
-	s.daemonStart.Do(func() { go s.writeDaemonEvents(context.WithoutCancel(ctx)) })
+	// Never inherit a docker-host envcontext.Target from the first event into the shared daemon writer;
+	// every queued event already carries its explicit EnvironmentID.
+	s.daemonStart.Do(func() { go s.writeDaemonEvents(context.Background()) }) //nolint:forbidigo // Long-lived queue writer shuts down when s.daemonQueue closes.
 	s.daemonMu.RLock()
 	queued := false
 	if !s.daemonStopped {
