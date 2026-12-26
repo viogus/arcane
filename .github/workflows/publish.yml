@@ -100,7 +100,7 @@ jobs:
           push: true
           provenance: false
           target: ${{ matrix.target }}
-          tags: ghcr.io/${{ steps.tag.outputs.owner }}/${{ matrix.image }}:${{ steps.tag.outputs.version }}-${{ matrix.arch }}
+          tags: ghcr.io/${{ steps.tag.outputs.owner }}/${{ matrix.image }}:staging-${{ matrix.arch }}
           build-args: |
             VERSION=${{ inputs.version }}
             REVISION=${{ github.sha }}
@@ -134,7 +134,7 @@ jobs:
         run: |
           tag="${INPUT_VERSION//+/-}"
           image="ghcr.io/${REPO_OWNER,,}/${{ matrix.image }}"
-          docker buildx imagetools create -t "$image:$tag" "$image:$tag-arm64" "$image:$tag-amd64"
+          docker buildx imagetools create -t "$image:$tag" "$image:staging-arm64" "$image:staging-amd64"
         env:
           INPUT_VERSION: ${{ inputs.version }}
           REPO_OWNER: ${{ github.repository_owner }}

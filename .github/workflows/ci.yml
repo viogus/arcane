@@ -12,7 +12,6 @@ permissions:
   actions: read
   checks: write
   pull-requests: write
-  id-token: write
 
 concurrency:
   group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}'
@@ -177,7 +176,6 @@ jobs:
     permissions:
       contents: read
       actions: write
-      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +245,6 @@ jobs:
     permissions:
       contents: read
       actions: write
-      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

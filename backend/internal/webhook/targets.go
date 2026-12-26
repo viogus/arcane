@@ -104,25 +104,42 @@ func (wh *Webhook) targetConfig() types.WebhookTargets {
 	}
 }
 
+func (s *WebhookService) isDockerHostEnvironment(ctx context.Context, envID string) bool {
+	envID = strings.TrimSpace(envID)
+	if envID == "" || envID == types.LocalDockerEnvironmentID {
+		return false
+	}
+	return s.environmentService.DockerHostForEnvironment(ctx, envID) != ""
+}
+
 func (s *WebhookService) authorizeTargets(ctx context.Context, ps *authz.PermissionSet, wh *Webhook) error {
 	if ps == nil {
 		return ErrWebhookForbidden
 	}
+	isDockerHost := s.isDockerHostEnvironment(ctx, wh.EnvironmentID)
 	cfg := wh.targetConfig()
 	if cfg.TargetMode != targetSelected {
 		if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, wh.EnvironmentID); err != nil || cfg.TargetMode == "" {
 			return err
+		}
+		if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() {
+			if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, types.LocalDockerEnvironmentID); err != nil {
+				return err
+			}
 		}
 	} else {
 		for _, perm := range webhookActionPermissions[wh.TargetType][wh.ActionType] {
 			if !ps.AllowsRoute(perm, wh.EnvironmentID) {
 				return ErrWebhookForbidden
 			}
+			if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() && !ps.AllowsRoute(perm, types.LocalDockerEnvironmentID) {
+				return ErrWebhookForbidden
+			}
 		}
 	}
 	if cfg.TargetMode == targetSelected && wh.TargetType == WebhookTargetTypeProject {
 		for _, id := range cfg.ResourceIDs {
-			if err := wh.authorizeTarget(ps, remoteWebhookTarget{ID: id}); err != nil {
+			if err := wh.authorizeTarget(ps, remoteWebhookTarget{ID: id}, isDockerHost); err != nil {
 				return err
 			}
 		}
@@ -145,7 +162,7 @@ func (s *WebhookService) authorizeTargets(ctx context.Context, ps *authz.Permiss
 		return common.Classify(common.ErrNotFound, errors.New("webhook target not found in this environment"))
 	}
 	for _, target := range targets {
-		if authErr := wh.authorizeTarget(ps, target); authErr != nil {
+		if authErr := wh.authorizeTarget(ps, target, isDockerHost); authErr != nil {
 			return authErr
 		}
 	}
@@ -181,16 +198,26 @@ func (s *WebhookService) authorizeExecution(ctx context.Context, wh *Webhook, ta
 			return err
 		}
 	}
+	isDockerHost := s.isDockerHostEnvironment(ctx, wh.EnvironmentID)
 	if wh.Targets.TargetMode == "" {
-		return authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, wh.EnvironmentID)
+		if err := authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, wh.EnvironmentID); err != nil {
+			return err
+		}
+		if isDockerHost && wh.TargetType == WebhookTargetTypeProject && !ps.IsGlobalAdmin() {
+			return authorizeWebhookAction(ps, wh.TargetType, wh.ActionType, types.LocalDockerEnvironmentID)
+		}
+		return nil
 	}
-	return wh.authorizeTarget(ps, target)
+	return wh.authorizeTarget(ps, target, isDockerHost)
 }
 
-func (wh *Webhook) authorizeTarget(ps *authz.PermissionSet, target remoteWebhookTarget) error {
+func (wh *Webhook) authorizeTarget(ps *authz.PermissionSet, target remoteWebhookTarget, isDockerHost bool) error {
 	for _, perm := range webhookActionPermissions[wh.TargetType][wh.ActionType] {
 		if wh.TargetType == WebhookTargetTypeProject {
 			if !ps.AllowsResource(perm, wh.EnvironmentID, authz.ResourceTypeProject, target.ID) {
+				return ErrWebhookForbidden
+			}
+			if isDockerHost && !ps.IsGlobalAdmin() && !ps.AllowsResource(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, target.ID) {
 				return ErrWebhookForbidden
 			}
 		} else if !middleware.GitOpsSyncPermitted(ps, middleware.GitOpsSyncAccessInput{
@@ -213,7 +240,7 @@ func (wh *Webhook) authorizeTarget(ps *authz.PermissionSet, target remoteWebhook
 func (s *WebhookService) listTargets(ctx context.Context, wh *Webhook, ids []string) ([]remoteWebhookTarget, error) {
 	var targets []remoteWebhookTarget
 	envID := cmp.Or(wh.EnvironmentID, types.LocalDockerEnvironmentID)
-	if envID != types.LocalDockerEnvironmentID {
+	if envID != types.LocalDockerEnvironmentID && !s.isDockerHostEnvironment(ctx, envID) {
 		path := remoteWebhookTargetListPaths[wh.TargetType]
 		if wh.TargetType == WebhookTargetTypeGitOps && len(ids) == 1 {
 			var out types.ApiResponse[remoteWebhookTarget]

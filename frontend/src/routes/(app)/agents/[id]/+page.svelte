@@ -176,6 +176,7 @@
 		});
 		if (
 			environment.id !== '0' &&
+			!runtimeEnvironment.dockerHost?.trim() &&
 			runtimeEnvironment.connected &&
 			hasPermission('environments:restart', environment.id)
 		) {

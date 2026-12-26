@@ -46,6 +46,7 @@ import (
 	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
 	kvInternal "getarcane.dev/arcane/v3/internal/kv"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	notificationInternal "getarcane.dev/arcane/v3/internal/notification"
 	podmanInternal "getarcane.dev/arcane/v3/internal/podman"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
@@ -60,6 +61,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/updater/children/recovery"
 	vulnerabilityInternal "getarcane.dev/arcane/v3/internal/vulnerability"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -537,6 +539,12 @@ func (s *UpdaterService) scopedContainerIDs(ctx context.Context, options types.U
 		}
 		name, discovered := strings.CutPrefix(ref, "compose:")
 		if !discovered {
+			if envcontext.IsDockerHostTarget(ctx) {
+				if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() &&
+					!ps.AllowsResource(authz.PermProjectsRead, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, ref) {
+					return nil, nil, nil, nil, common.Classify(common.ErrForbidden, errors.New("permission denied: "+authz.PermProjectsRead))
+				}
+			}
 			if project, lookupErr := s.deps.Projects.GetProjectFromDatabaseByID(ctx, ref); lookupErr == nil && project != nil {
 				name = cmp.Or(strings.TrimSpace(kit.FromPtr(project.ComposeProjectName)), strings.TrimSpace(project.Name), name)
 			}
@@ -902,6 +910,9 @@ func (s *UpdaterService) GetStatus() types.UpdaterStatus {
 }
 
 func (s *UpdaterService) GetHistory(ctx context.Context, limit int) ([]AutoUpdateRecord, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return []AutoUpdateRecord{}, nil
+	}
 	var records []AutoUpdateRecord
 	query := s.deps.DB.WithContext(ctx).Order("start_time DESC")
 	if limit > 0 {
@@ -937,6 +948,23 @@ func (s *UpdaterService) AggregateHistory(ctx context.Context, limit int) (types
 
 // GetOverview summarizes the container updates recorded over the last days days.
 func (s *UpdaterService) GetOverview(ctx context.Context, days int) (*types.UpdaterOverview, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return &types.UpdaterOverview{ //exhaustruct:enforce
+			Trend:               []types.UpdaterTrendPoint{},
+			TopContainers:       []types.UpdatedResource{},
+			TopProjects:         []types.UpdatedResource{},
+			Recent:              []types.RecentUpdate{},
+			Failures:            []types.FailedUpdate{},
+			ProjectsUnavailable: false,
+			Totals: types.UpdaterOverviewTotals{ //exhaustruct:enforce
+				Updated:    0,
+				Failed:     0,
+				Blocked:    0,
+				Containers: 0,
+				Projects:   0,
+			},
+		}, nil
+	}
 	var records []AutoUpdateRecord
 	since := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1-days)
 	if err := s.deps.DB.WithContext(ctx).
@@ -1858,7 +1886,7 @@ func (s *UpdaterService) singleContainerActivityRequest(ctx context.Context, con
 		return cmp.Or(strings.TrimPrefix(inspected.Container.Name, "/"), containerID)
 	}()
 	return activity.StartRequest{
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Type:          types.ActivityTypeAutoUpdate,
 		Queue:         true,
 		DeferSlot:     true,

@@ -68,7 +68,6 @@ func (s *Service) RegisterWorkflows(engine *flow.Engine) error {
 		Timeout:     2 * time.Hour,
 		Activity: activity.StartRequest{
 			Type:          types.ActivityTypeAutoUpdate,
-			EnvironmentID: "0",
 			Queue:         true,
 			DeferSlot:     true,
 			ResourceType:  new("container"),

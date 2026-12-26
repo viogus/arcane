@@ -1052,6 +1052,9 @@ func (s *Service) resumeScheduled(ctx context.Context, previous types.SchedulerR
 }
 
 func (s *Service) backUpScheduled(ctx context.Context, run policies.ScheduledBackup) error {
+	if s.deps.Engine.Disabled() {
+		return rustic.ErrDisabled
+	}
 	admitted, err := s.admitScheduled(ctx, run.ProjectID, run.SeriesID, run.Read)
 	if err != nil {
 		return err

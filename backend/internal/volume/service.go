@@ -698,7 +698,7 @@ func (s *VolumeService) PruneVolumes(ctx context.Context) (*types.VolumePruneRep
 	// Stop idle read-only browse helpers first; a helper mounting a volume marks it
 	// "in use" and would prevent VolumePrune from reclaiming an otherwise-unused
 	// volume. Helpers are re-created on demand on the next browse request.
-	if _, reapErr := s.ReapIdleHelpers(ctx, 0); reapErr != nil {
+	if _, reapErr := s.ReapIdleHelpersForEnvironment(ctx, 0); reapErr != nil {
 		slog.WarnContext(ctx, "could not remove idle volume helpers before prune", "error", reapErr.Error())
 	}
 

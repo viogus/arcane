@@ -56,9 +56,8 @@ RUN mkdir -p /out/lean-rootfs/tmp /out/lean-rootfs/etc \
     && printf 'root:x:0:\nnonroot:x:65532:\n' > /out/lean-rootfs/etc/group
 
 # Lean agent image: the same static binary on an empty base, without the distroless runtime.
-# Pass --build-arg BUILD_TAGS=exclude_frontend,timetzdata so zoneinfo travels inside the binary
-# (done by the fork's publish workflow). Selected with --target agent-lean and placed before
-# agent so un-targeted builds keep upstream's default distroless target.
+# Zoneinfo is embedded directly by the backend (`time/tzdata`). Selected with --target agent-lean
+# and placed before agent so un-targeted builds keep upstream's default distroless target.
 FROM scratch AS agent-lean
 
 ARG TARGETARCH

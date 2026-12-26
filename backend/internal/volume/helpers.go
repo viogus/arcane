@@ -30,6 +30,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/arcane/v3/pkg/volumes"
+	"getarcane.dev/types/v3"
 )
 
 type (
@@ -61,7 +62,7 @@ func helperRemovalContext(ctx context.Context, target envcontext.Target) context
 	if target.DockerHost != "" {
 		return envcontext.WithTarget(ctx, target)
 	}
-	return ctx
+	return envcontext.WithTarget(ctx, envcontext.Target{EnvironmentID: types.LocalDockerEnvironmentID})
 }
 
 func (s *VolumeService) requireVolumeHelperACFS(ctx context.Context, volumeName, containerID string) (bool, error) {
@@ -349,11 +350,19 @@ func (s *VolumeService) CleanupHelperContainers(ctx context.Context) {
 }
 
 func (s *VolumeService) ReapIdleHelpers(ctx context.Context, idleTimeout time.Duration) (int, error) {
+	return s.reapIdleHelpers(ctx, idleTimeout, "")
+}
+
+func (s *VolumeService) ReapIdleHelpersForEnvironment(ctx context.Context, idleTimeout time.Duration) (int, error) {
+	return s.reapIdleHelpers(ctx, idleTimeout, envcontext.EnvironmentIDOrDefault(ctx))
+}
+
+func (s *VolumeService) reapIdleHelpers(ctx context.Context, idleTimeout time.Duration, envFilter string) (int, error) {
 	if idleTimeout < 0 {
 		return 0, nil
 	}
 
-	staleHelpers := s.collectStaleHelpers(time.Now(), idleTimeout)
+	staleHelpers := s.collectStaleHelpers(time.Now(), idleTimeout, envFilter)
 
 	removed := 0
 	for _, helper := range staleHelpers {
@@ -371,7 +380,7 @@ func (s *VolumeService) ReapIdleHelpers(ctx context.Context, idleTimeout time.Du
 }
 
 // Entries go before the containers so a concurrent request re-creates a fresh helper.
-func (s *VolumeService) collectStaleHelpers(now time.Time, idleTimeout time.Duration) []reapHelperTarget {
+func (s *VolumeService) collectStaleHelpers(now time.Time, idleTimeout time.Duration, envFilter string) []reapHelperTarget {
 	staleHelpers := make([]reapHelperTarget, 0)
 	s.helperMu.Lock()
 	defer s.helperMu.Unlock()
@@ -382,6 +391,9 @@ func (s *VolumeService) collectStaleHelpers(now time.Time, idleTimeout time.Dura
 		}
 		// Held helpers are serving a request; release refreshes lastUsedAt.
 		if helper.inUse > 0 {
+			continue
+		}
+		if envFilter != "" && cmp.Or(helper.target.EnvironmentID, types.LocalDockerEnvironmentID) != envFilter {
 			continue
 		}
 		if now.Sub(helper.lastUsedAt) >= idleTimeout {

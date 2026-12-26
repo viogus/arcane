@@ -24,6 +24,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/podman/children/pods"
 	"getarcane.dev/arcane/v3/internal/podman/children/quadlets"
 	"getarcane.dev/arcane/v3/internal/podman/children/secrets"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/notifications"
 	"getarcane.dev/arcane/v3/pkg/podman"
@@ -36,9 +37,9 @@ type (
 		Engine          func(context.Context) (compat.EngineCompatibilityInfo, error)
 		ProbeTimeout    func() time.Duration
 		ContainerLabels func(ctx context.Context, containerRef string) (map[string]string, error)
-		NewSystemd      func(rootless bool) podman.Systemd
+		NewSystemd      func(ctx context.Context, host string, rootless bool) podman.Systemd
 		NotifyUpdates   func(context.Context, []notifications.ContainerUpdateBatchEntry) error
-		Host            func() (string, error)
+		Host            func(context.Context) (string, error)
 	}
 
 	Service struct {
@@ -50,13 +51,16 @@ type (
 		secrets  *secrets.Service
 	}
 
+	cachedRuntime struct {
+		cachedAt time.Time
+		runtime  podman.Runtime
+	}
+
 	detector struct {
-		config     Config
-		conn       *hostClient
-		flight     singleflight.Group
-		cachedAt   time.Time
-		cachedHost string
-		cached     podman.Runtime
+		config Config
+		conns  map[string]*hostClient
+		cached map[string]cachedRuntime
+		flight singleflight.Group
 
 		mu sync.Mutex
 	}
@@ -80,7 +84,11 @@ const (
 )
 
 func NewService(cfg Config) *Service {
-	d := &detector{config: cfg}
+	d := &detector{
+		config: cfg,
+		conns:  make(map[string]*hostClient),
+		cached: make(map[string]cachedRuntime),
+	}
 	return &Service{
 		detector: d,
 		pods:     pods.NewService(d.detect),
@@ -350,22 +358,22 @@ func (s *detector) detect(ctx context.Context) (podman.Runtime, error) {
 }
 
 func (s *detector) detectWithInfo(ctx context.Context) (detection, error) {
-	host, err := s.config.Host()
+	host, err := s.config.Host(ctx)
 	if err != nil {
 		return detection{}, err
 	}
+	cacheKey := envcontext.EnvironmentIDOrDefault(ctx) + "\x00" + host
 	s.mu.Lock()
-	if s.cachedHost == host && time.Since(s.cachedAt) < detectionTTL {
-		cached := s.cached
+	if entry, ok := s.cached[cacheKey]; ok && time.Since(entry.cachedAt) < detectionTTL {
 		s.mu.Unlock()
-		return detection{runtime: cached}, nil
+		return detection{runtime: entry.runtime}, nil
 	}
 
 	// Join the flight before unlocking so a refresh cannot finish between the miss and registration.
-	results := s.flight.DoChan(host, func() (any, error) {
+	results := s.flight.DoChan(cacheKey, func() (any, error) {
 		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.ProbeTimeout())
 		defer cancel()
-		return s.probe(probeCtx, host)
+		return s.probe(probeCtx, cacheKey, host)
 	})
 	s.mu.Unlock()
 
@@ -384,7 +392,7 @@ func (s *detector) detectWithInfo(ctx context.Context) (detection, error) {
 	}
 }
 
-func (s *detector) probe(ctx context.Context, host string) (detection, error) {
+func (s *detector) probe(ctx context.Context, cacheKey, host string) (detection, error) {
 	engine, err := s.config.Engine(ctx)
 	if err != nil {
 		return detection{}, err
@@ -393,15 +401,16 @@ func (s *detector) probe(ctx context.Context, host string) (detection, error) {
 		return detection{}, common.ErrPodmanNotDetected
 	}
 	s.mu.Lock()
-	if s.conn == nil || s.conn.host != host {
+	conn := s.conns[cacheKey]
+	if conn == nil || conn.host != host {
 		client, clientErr := podman.NewClient(host)
-		s.conn = &hostClient{
+		conn = &hostClient{
 			err:    clientErr,
 			client: client,
 			host:   host,
 		}
+		s.conns[cacheKey] = conn
 	}
-	conn := s.conn
 	s.mu.Unlock()
 	if conn.err != nil {
 		return detection{}, fmt.Errorf("%w: %w", common.ErrPodmanAPIUnavailable, conn.err)
@@ -420,11 +429,11 @@ func (s *detector) probe(ctx context.Context, host string) (detection, error) {
 		Client:   conn.client,
 		Version:  version,
 		Rootless: info.Host.Security.Rootless,
-		Local:    strings.HasPrefix(host, "unix://"),
-		Systemd:  s.config.NewSystemd(info.Host.Security.Rootless),
+		Local:    !envcontext.IsDockerHostTarget(ctx) && strings.HasPrefix(host, "unix://"),
+		Systemd:  s.config.NewSystemd(ctx, host, info.Host.Security.Rootless),
 	}
 	s.mu.Lock()
-	s.cached, s.cachedAt, s.cachedHost = rt, time.Now(), host
+	s.cached[cacheKey] = cachedRuntime{cachedAt: time.Now(), runtime: rt}
 	s.mu.Unlock()
 	return detection{info: &info, runtime: rt}, nil
 }

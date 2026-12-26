@@ -297,11 +297,11 @@ func registerJobs(params registerJobsParams) error {
 		params.GitCloneCleanup,
 		params.UpgradeLogCleanup,
 	}
-	if params.Config.LocalDockerEnabled {
+	if params.Config.LocalDockerEnabled || !params.Config.AgentEnabled {
 		jobs = append(jobs, params.PruningVolumeHelper)
-		if !params.Config.BackupsDisabled {
-			jobs = append(jobs, params.BackupRepositoryPrune, params.ProjectDiscovery)
-		}
+	}
+	if params.Config.LocalDockerEnabled && !params.Config.BackupsDisabled {
+		jobs = append(jobs, params.BackupRepositoryPrune, params.ProjectDiscovery)
 	}
 	for _, job := range jobs {
 		if err := params.Scheduler.RegisterJob(job); err != nil {

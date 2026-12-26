@@ -20,6 +20,8 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
+	"getarcane.dev/types/v3"
 )
 
 type (
@@ -66,6 +68,22 @@ const (
 	composeWorkingDirLabel = "com.docker.compose.project.working_dir"
 )
 
+func intersectResourceIDs(a, b []string) []string {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	out := make([]string, 0, min(len(a), len(b)))
+	for _, id := range a {
+		if slices.Contains(b, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // AllowedProjectIDs returns nil when the caller has unrestricted env/global access for perm
 // (or when no request PermissionSet is present, such as internal background jobs).
 func AllowedProjectIDs(ctx context.Context, envID, perm string) []string {
@@ -73,7 +91,12 @@ func AllowedProjectIDs(ctx context.Context, envID, perm string) []string {
 	if !ok {
 		return nil
 	}
-	return ps.ResourceIDs(perm, envID, authz.ResourceTypeProject)
+	ids := ps.ResourceIDs(perm, envID, authz.ResourceTypeProject)
+	if envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() {
+		localIDs := ps.ResourceIDs(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject)
+		ids = intersectResourceIDs(ids, localIDs)
+	}
+	return ids
 }
 
 // AllowedComposeProjects returns (nil, true, nil) when the caller has unrestricted access for perm.
@@ -81,11 +104,13 @@ func AllowedProjectIDs(ctx context.Context, envID, perm string) []string {
 // A compose project name is user-controlled, so a name is dropped when another Arcane project resolves
 // to it or when a container carrying it was not deployed from a granted project's directory.
 func AllowedComposeProjects(ctx context.Context, db *database.DB, listContainers ContainerLister, envID, perm string) (map[string]struct{}, bool, error) {
-	ps, ok := PermissionsFromContext(ctx)
-	if !ok || ps.Allows(perm, envID) {
+	if _, ok := PermissionsFromContext(ctx); !ok {
 		return nil, true, nil
 	}
-	projectIDs := ps.ResourceIDs(perm, envID, authz.ResourceTypeProject)
+	projectIDs := AllowedProjectIDs(ctx, envID, perm)
+	if projectIDs == nil {
+		return nil, true, nil
+	}
 	if len(projectIDs) == 0 || db == nil {
 		return map[string]struct{}{}, false, nil
 	}

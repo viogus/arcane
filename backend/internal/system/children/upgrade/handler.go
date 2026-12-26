@@ -17,6 +17,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/types/v3"
@@ -53,6 +54,15 @@ func NewHandler(service *Service, cfg *config.Config, appCtx context.Context) *H
 }
 
 func (h *Handler) CheckUpgradeAvailable(ctx context.Context, input *types.EnvironmentInput) (*CheckUpgradeOutput, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return &CheckUpgradeOutput{
+			Body: types.UpgradeCheckResult{
+				CanUpgrade: false,
+				Error:      false,
+				Message:    "Self-upgrade is not supported for Docker host environments",
+			},
+		}, nil
+	}
 	if _, ok := httpx.EnvironmentScopeFromContext(ctx); ok {
 		body, err := h.service.AggregateUpgradeChecks(ctx)
 		if err != nil {
@@ -82,6 +92,9 @@ func (h *Handler) CheckUpgradeAvailable(ctx context.Context, input *types.Enviro
 }
 
 func (h *Handler) TriggerUpgrade(ctx context.Context, input *TriggerUpgradeInput) (*handlerutil.Out[TriggerUpgradeData], error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return nil, huma.Error400BadRequest("Self-upgrade is not supported for Docker host environments")
+	}
 	user, err := handlerutil.RequireUser(ctx)
 	if err != nil {
 		return nil, err
@@ -172,6 +185,9 @@ func (h *Handler) GetCurrentUpgradeJob(ctx context.Context, input *types.Environ
 }
 
 func (h *Handler) StreamUpgradeProgress(ctx context.Context, input *types.EnvironmentInput, send sse.Sender) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return
+	}
 	h.service.StreamProgress(ctx, func(event types.UpgradeProgressEvent) bool {
 		return send.Data(event) == nil
 	})

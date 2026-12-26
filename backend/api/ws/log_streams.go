@@ -159,7 +159,10 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 	if !ok {
 		return err
 	}
-	if ps, _ := middleware.PermissionsFromContext(c.Request().Context()); !ps.AllowsResource(authz.PermProjectsLogs, c.Param("id"), authz.ResourceTypeProject, projectID) {
+	reqCtx := c.Request().Context()
+	ps, _ := middleware.PermissionsFromContext(reqCtx)
+	if !ps.AllowsResource(authz.PermProjectsLogs, c.Param("id"), authz.ResourceTypeProject, projectID) ||
+		(envcontext.IsDockerHostTarget(reqCtx) && !ps.IsGlobalAdmin() && !ps.AllowsResource(authz.PermProjectsLogs, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, projectID)) {
 		return c.JSON(http.StatusForbidden, map[string]any{"success": false, "error": "permission denied: " + authz.PermProjectsLogs})
 	}
 

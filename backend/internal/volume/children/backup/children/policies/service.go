@@ -236,7 +236,7 @@ func (s *Service) runScheduledBackup(ctx context.Context, t flow.Task) (any, err
 }
 
 func (s *Service) reschedule(ctx context.Context, policy *backupInternal.Policy) {
-	if !policy.Enabled {
+	if !policy.Enabled || (policy.EnvironmentID != "" && policy.EnvironmentID != types.LocalDockerEnvironmentID) {
 		s.jobs.Unregister(ctx, policy.ID)
 		return
 	}

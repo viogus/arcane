@@ -169,7 +169,7 @@
 	<div class="flex flex-col gap-1.5">
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
 			<span class="text-base font-semibold">{status.label}</span>
-			{#if environment.connected}
+			{#if !dockerHost && environment.connected}
 				<Badge variant={notResponding ? 'amber' : 'green'} size="sm" hoverEffect="none">
 					{notResponding ? m.not_responding() : m.environments_agent_health_healthy()}
 				</Badge>
@@ -221,7 +221,7 @@
 		</div>
 	{/if}
 
-	{#if environment.connected}
+	{#if !dockerHost && environment.connected}
 		<div class="grid grid-cols-2 gap-x-6 gap-y-5 border-t border-border/50 pt-5 lg:grid-cols-4">
 			{#if environment.agentRoundTripMs !== undefined}
 				{@render stat(

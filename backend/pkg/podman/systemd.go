@@ -33,10 +33,11 @@ type (
 	}
 
 	SystemdConfig struct {
-		Getenv   func(string) string
-		Stat     func(string) (os.FileInfo, error)
-		Host     string
-		Rootless bool
+		Getenv         func(string) string
+		Stat           func(string) (os.FileInfo, error)
+		Host           string
+		DisabledReason string
+		Rootless       bool
 	}
 
 	dbusSystemd struct {
@@ -57,6 +58,11 @@ func NewSystemd(cfg SystemdConfig) Systemd {
 	scheme, _, _ := strings.Cut(cfg.Host, "://")
 
 	switch {
+	case cfg.DisabledReason != "":
+		return &dbusSystemd{
+			scope:  scope,
+			reason: cfg.DisabledReason,
+		}
 	case address == "" && cfg.Host != "" && scheme != "unix" && scheme != "npipe":
 		return &dbusSystemd{
 			scope:  scope,

@@ -11,8 +11,11 @@ import (
 	"kit.getarcane.app/mapping"
 
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/internal/updater/children/patch"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/types/v3"
@@ -103,6 +106,17 @@ func (h *UpdaterHandler) DecidePatchDeployment(ctx context.Context, input *Patch
 }
 
 func (h *UpdaterHandler) GetUpdaterStatus(ctx context.Context, input *types.EnvironmentInput) (*handlerutil.Out[types.UpdaterStatus], error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return &handlerutil.Out[types.UpdaterStatus]{
+			Body: types.ApiResponse[types.UpdaterStatus]{
+				Success: true,
+				Data: types.UpdaterStatus{
+					ContainerIds: []string{},
+					ProjectIds:   []string{},
+				},
+			},
+		}, nil
+	}
 	return &handlerutil.Out[types.UpdaterStatus]{
 		Body: types.ApiResponse[types.UpdaterStatus]{
 			Success: true,
@@ -187,6 +201,12 @@ func (h *UpdaterHandler) updateContainer(ctx context.Context, input *UpdateConta
 }
 
 func (h *UpdaterHandler) CheckProjectUpdates(ctx context.Context, input *types.UpdaterCheckProjectInput) (*handlerutil.Out[*types.ProjectUpdateInfo], error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() &&
+			!ps.AllowsResource(authz.PermProjectsRead, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, input.ProjectID) {
+			return nil, huma.Error403Forbidden("permission denied: " + authz.PermProjectsRead)
+		}
+	}
 	result, err := h.updaterService.CheckProjectUpdates(ctx, input.ProjectID)
 	if err != nil {
 		apiErr := common.ToAPIError(err)

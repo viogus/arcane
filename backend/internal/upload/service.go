@@ -25,11 +25,17 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/types/v3"
 )
 
 type (
+	uploadSessionMeta struct {
+		EnvironmentID string `json:"environmentId,omitempty"`
+		types.UploadSession
+	}
+
 	UploadService struct {
 		locks           concurrency.KeyedMutex
 		settingsService *settingsInternal.SettingsService
@@ -206,20 +212,27 @@ func (s *UploadService) loadMeta(ctx context.Context, kind, uploadID string) (*t
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", common.ErrUploadSessionNotFound, uploadID)
 	}
-	var session types.UploadSession
-	if unmarshalErr := json.Unmarshal(payload, &session); unmarshalErr != nil {
+	var meta uploadSessionMeta
+	if unmarshalErr := json.Unmarshal(payload, &meta); unmarshalErr != nil {
 		return nil, fmt.Errorf("%w: corrupt session metadata", common.ErrUploadSessionNotFound)
 	}
-	if session.Kind != kind {
-		return nil, fmt.Errorf("%w: session is for %s uploads", common.ErrUploadKindMismatch, session.Kind)
+	if meta.EnvironmentID != "" && meta.EnvironmentID != envcontext.EnvironmentIDOrDefault(ctx) {
+		return nil, fmt.Errorf("%w: %s", common.ErrUploadSessionNotFound, uploadID)
 	}
-	session.Complete = len(session.ReceivedChunks) == session.TotalChunks
-	return &session, nil
+	if meta.Kind != kind {
+		return nil, fmt.Errorf("%w: session is for %s uploads", common.ErrUploadKindMismatch, meta.Kind)
+	}
+	meta.Complete = len(meta.ReceivedChunks) == meta.TotalChunks
+	return &meta.UploadSession, nil
 }
 
 func (s *UploadService) writeMeta(ctx context.Context, session *types.UploadSession) error {
 	session.Complete = len(session.ReceivedChunks) == session.TotalChunks
-	payload, err := json.Marshal(session)
+	meta := uploadSessionMeta{
+		UploadSession: *session,
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
+	}
+	payload, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("encode upload session metadata: %w", err)
 	}

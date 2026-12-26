@@ -33,6 +33,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/types/v3"
 )
 
@@ -673,7 +674,7 @@ func (s *Service) rescheduleSystemVolumeBackup(ctx context.Context, policy *back
 	if s.config.AgentEnabled {
 		return
 	}
-	if !policy.Enabled {
+	if !policy.Enabled || (policy.EnvironmentID != "" && policy.EnvironmentID != types.LocalDockerEnvironmentID) {
 		s.jobs.Unregister(ctx, systemVolumeBackupJobPrefix+policy.ID)
 		return
 	}
@@ -700,6 +701,9 @@ func (s *Service) rescheduleSystemVolumeBackup(ctx context.Context, policy *back
 
 // Start freezes the selected policy and volumes, then submits their workflow.
 func (s *Service) Start(ctx context.Context, user types.Actor, request types.RunSystemVolumeBackupsRequest) (*types.BackupRunAccepted, error) {
+	if s.config.BackupsDisabled || s.engine.Disabled() {
+		return nil, rustic.ErrDisabled
+	}
 	requester := backupInternal.NewRequester(ctx, user, "0", authz.PermSystemBackupsCreate)
 	if err := s.engine.Authorize(ctx, requester); err != nil {
 		return nil, err

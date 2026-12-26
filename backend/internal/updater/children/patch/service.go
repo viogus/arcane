@@ -23,6 +23,7 @@ import (
 	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/types/v3"
 )
@@ -76,13 +77,25 @@ func New(p ServiceParams) *Service {
 	}
 }
 
+func patchDeploymentPrefix(ctx context.Context) string {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return prefix + "env:" + envcontext.EnvironmentIDOrDefault(ctx) + ":"
+	}
+	return prefix
+}
+
 func (s *Service) List(ctx context.Context) ([]types.PatchDeployment, error) {
-	entries, err := s.store.ListByPrefix(ctx, prefix)
+	keyPrefix := patchDeploymentPrefix(ctx)
+	entries, err := s.store.ListByPrefix(ctx, keyPrefix)
 	if err != nil {
 		return nil, err
 	}
+	isDockerHost := envcontext.IsDockerHostTarget(ctx)
 	rows := make([]types.PatchDeployment, 0, len(entries))
 	for _, entry := range entries {
+		if !isDockerHost && strings.HasPrefix(entry.Key, prefix+"env:") {
+			continue
+		}
 		var row types.PatchDeployment
 		if decodeErr := json.Unmarshal([]byte(entry.Value), &row); decodeErr != nil {
 			return nil, fmt.Errorf("read deployment %s: %w", entry.Key, decodeErr)
@@ -98,7 +111,7 @@ func (s *Service) save(ctx context.Context, row types.PatchDeployment) error {
 	if err != nil {
 		return err
 	}
-	return s.store.Set(ctx, prefix+row.Workload, string(data))
+	return s.store.Set(ctx, patchDeploymentPrefix(ctx)+row.Workload, string(data))
 }
 
 // A Compose service is a single approval, including all its replicas.

@@ -858,8 +858,8 @@ func TestContainerServiceGetContainerProcessesPodmanFallback(t *testing.T) {
 				return compat.EngineCompatibilityInfo{Name: "podman"}, nil
 			},
 			ProbeTimeout: func() time.Duration { return time.Minute },
-			Host:         func() (string, error) { return server.URL, nil },
-			NewSystemd:   func(bool) podman.Systemd { return &quadletTestSystemd{} },
+			Host:         func(context.Context) (string, error) { return server.URL, nil },
+			NewSystemd:   func(context.Context, string, bool) podman.Systemd { return &quadletTestSystemd{} },
 		}),
 	})
 
@@ -1195,10 +1195,10 @@ func newQuadletTestContainerService(t *testing.T) (*ContainerService, *quadletTe
 				return compat.EngineCompatibilityInfo{Name: "podman"}, nil
 			},
 			ProbeTimeout: func() time.Duration { return time.Minute },
-			Host: func() (string, error) {
+			Host: func(context.Context) (string, error) {
 				return libpodServer.URL, nil
 			},
-			NewSystemd: func(bool) podman.Systemd {
+			NewSystemd: func(context.Context, string, bool) podman.Systemd {
 				return systemd
 			},
 		}),

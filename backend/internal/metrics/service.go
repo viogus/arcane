@@ -350,6 +350,10 @@ func (s *MetricsService) ContainerHistory(ctx context.Context, containerID strin
 }
 
 func (s *MetricsService) ProjectHistory(ctx context.Context, projectID string, r types.MetricsRange) (types.MetricsHistory[types.ResourceMetricPoint], error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		window := newHistoryWindow(time.Now(), r, s.SampleInterval(ctx))
+		return newHistory(window, false, []types.ResourceMetricPoint{}), nil
+	}
 	if _, err := s.projectService.GetProjectFromDatabaseByID(ctx, projectID); err != nil {
 		return types.MetricsHistory[types.ResourceMetricPoint]{}, err
 	}

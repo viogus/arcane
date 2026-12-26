@@ -59,6 +59,7 @@ import (
 	webhookInternal "getarcane.dev/arcane/v3/internal/webhook"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/podman"
 	"getarcane.dev/arcane/v3/resources"
 	"getarcane.dev/types/v3"
@@ -236,10 +237,17 @@ var (
 						}
 						return kit.FromPtr(inspect.Container.Config).Labels, nil
 					},
-					Host: localDocker.DockerHost,
-					NewSystemd: func(rootless bool) podman.Systemd {
-						// Podman detection resolved the host before it asks for systemd.
-						host, _ := localDocker.DockerHost()
+					Host: localDocker.ResolveHostForContext,
+					NewSystemd: func(ctx context.Context, host string, rootless bool) podman.Systemd {
+						if envcontext.IsDockerHostTarget(ctx) {
+							return podman.NewSystemd(podman.SystemdConfig{
+								Getenv:         func(string) string { return "" },
+								Stat:           func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+								Host:           host,
+								DisabledReason: "systemd management is not supported for Docker host environments",
+								Rootless:       rootless,
+							})
+						}
 						return podman.NewSystemd(podman.SystemdConfig{
 							Getenv:   os.Getenv,
 							Stat:     os.Stat,

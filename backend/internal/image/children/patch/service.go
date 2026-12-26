@@ -45,6 +45,7 @@ import (
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	vulnerabilityInternal "getarcane.dev/arcane/v3/internal/vulnerability"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/logging"
@@ -337,6 +338,23 @@ func (s *Service) startPatch(
 	return record, func() error { return s.runPatch(runCtx, record, opts, []byte(report.Data), copaImageRef, activityID) }, nil
 }
 
+func withDockerHostEnv(dockerHost string) (func(), error) {
+	prevDockerHost, hadPrevDockerHost := os.LookupEnv("DOCKER_HOST")
+	if hadPrevDockerHost && prevDockerHost == dockerHost {
+		return func() {}, nil
+	}
+	if err := os.Setenv("DOCKER_HOST", dockerHost); err != nil {
+		return nil, err
+	}
+	return func() {
+		if hadPrevDockerHost {
+			_ = os.Setenv("DOCKER_HOST", prevDockerHost)
+		} else {
+			_ = os.Unsetenv("DOCKER_HOST")
+		}
+	}, nil
+}
+
 // runPatch executes one recorded patch with Copacetic and settles its record and activity.
 func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts patchRequest, reportData []byte, copaImageRef, activityID string) (runErr error) {
 	ctx, span := otel.Tracer(logging.InstrumentationName).Start(ctx, "image.patch", trace.WithAttributes(
@@ -366,13 +384,18 @@ func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts p
 		}
 	}
 
+	if envcontext.IsDockerHostTarget(ctx) {
+		return fail(common.Classify(common.ErrBadRequest, errors.New("image patching is not supported for Docker host environments")), 0)
+	}
 	dockerHost, err := s.dockerService.ResolveHostForContext(ctx)
 	if err != nil {
 		return fail(err, 0)
 	}
-	if err = os.Setenv("DOCKER_HOST", dockerHost); err != nil {
+	restoreDockerHost, err := withDockerHostEnv(dockerHost)
+	if err != nil {
 		return fail(fmt.Errorf("failed to set DOCKER_HOST for image patching: %w", err), 0)
 	}
+	defer restoreDockerHost()
 
 	// Copa consumes the scan report as a file; materialize the stored report
 	// into a temp file for the duration of the run.

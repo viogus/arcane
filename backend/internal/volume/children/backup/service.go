@@ -878,14 +878,14 @@ func (s *Service) pruneDeletedLocalBackups(ctx context.Context) error {
 
 // DownloadBackup streams legacy archives as stored and packages local Rustic snapshots via a scratch volume.
 func (s *Service) DownloadBackup(ctx context.Context, backupID string, user *types.Actor) (io.ReadCloser, int64, error) {
+	if s.deps.BackupsDisabled {
+		return nil, 0, rustic.ErrDisabled
+	}
 	entry, err := s.deps.Store.Run(ctx, backupID)
 	if err != nil {
 		return nil, 0, err
 	}
 	if entry.Format != types.VolumeBackupFormatArchive {
-		if s.deps.BackupsDisabled {
-			return nil, 0, rustic.ErrDisabled
-		}
 		if entry.LocalSnapshotID == "" {
 			return nil, 0, common.ErrVolumeBackupNotDownloadable
 		}
@@ -946,6 +946,9 @@ func (s *Service) DownloadBackup(ctx context.Context, backupID string, user *typ
 }
 
 func (s *Service) ExportVolumeArchive(ctx context.Context, volumeName string) (*types.UploadSession, error) {
+	if s.deps.BackupsDisabled {
+		return nil, rustic.ErrDisabled
+	}
 	unlock, err := s.deps.Locks.LockContext(ctx, volumeName)
 	if err != nil {
 		return nil, err
@@ -991,6 +994,9 @@ func (s *Service) RestoreUpload(ctx context.Context, volumeName string, request 
 
 // RestoreFile restores one backed-up file into the volume; legacy archives extract inside a helper that mounts backup storage at /backups.
 func (s *Service) RestoreFile(ctx context.Context, opts types.VolumeBackupFileRestoreOptions) (string, error) {
+	if s.deps.BackupsDisabled {
+		return "", rustic.ErrDisabled
+	}
 	entry, err := s.deps.Store.Run(ctx, opts.BackupID)
 	if err != nil {
 		return "", common.Classify(common.ErrVolumeWorkspaceNotFound, err)

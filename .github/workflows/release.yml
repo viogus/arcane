@@ -35,6 +35,7 @@ jobs:
 
   prepare:
     name: Prepare release
+    if: github.repository == 'getarcaneapp/arcane'
     needs: translations
     runs-on: depot-ubuntu-latest
     outputs:

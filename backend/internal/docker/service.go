@@ -61,6 +61,7 @@ type (
 		streamConnected *concurrency.Signal[struct{}]
 		inventory       atomic.Pointer[dockerInventory]
 		hostClients     map[string]*mobyClient.Client
+		hostClientsGen  map[string]uint64
 		diskUsage       atomic.Pointer[diskUsageSnapshot]
 
 		engine          compat.EngineCompatibilityInfo
@@ -69,11 +70,11 @@ type (
 		boundHost       string
 		writeGeneration atomic.Uint64
 		mu              sync.Mutex
-		// hostMu guards hostClients and hostClientsGen. Clients are keyed by endpoint because two
-		// docker-host environments may point at different daemons.
-		hostMu         sync.Mutex
-		hostClientsGen uint64
-		diskUsageMu    sync.Mutex
+		// hostMu guards hostClients, hostClientsGen, and hostClientsCloseGen. Clients are keyed by
+		// endpoint because two docker-host environments may point at different daemons.
+		hostMu              sync.Mutex
+		hostClientsCloseGen uint64
+		diskUsageMu         sync.Mutex
 
 		localDockerDisabled bool
 	}
@@ -353,7 +354,7 @@ func (s *DockerClientService) Close() {
 	s.hostMu.Lock()
 	hostClients := s.hostClients
 	s.hostClients = nil
-	s.hostClientsGen++
+	s.hostClientsCloseGen++
 	s.hostMu.Unlock()
 	for host, cli := range hostClients {
 		closeDockerClient(context.Background(), cli, "docker-host shutdown "+host) //nolint:forbidigo // Shutdown close runs without a request context.
@@ -377,7 +378,7 @@ func (s *DockerClientService) HostForContext(ctx context.Context) string {
 
 func isLocalSocketHost(host string) bool {
 	lower := strings.ToLower(strings.TrimSpace(host))
-	return strings.HasPrefix(lower, "unix://") || strings.HasPrefix(lower, "npipe://")
+	return strings.HasPrefix(lower, "unix:") || strings.HasPrefix(lower, "npipe:")
 }
 
 // ResolveHostForContext returns the daemon endpoint a request must use: the environment target when
@@ -413,7 +414,8 @@ func (s *DockerClientService) GetHostClient(ctx context.Context, host string) (*
 		s.hostMu.Unlock()
 		return cli, nil
 	}
-	gen := s.hostClientsGen
+	closeGen := s.hostClientsCloseGen
+	hostGen := s.hostClientsGen[host]
 	s.hostMu.Unlock()
 
 	cli, err := s.newHostDockerClient(ctx, host)
@@ -422,7 +424,7 @@ func (s *DockerClientService) GetHostClient(ctx context.Context, host string) (*
 	}
 
 	s.hostMu.Lock()
-	if s.hostClientsGen != gen {
+	if s.hostClientsCloseGen != closeGen || s.hostClientsGen[host] != hostGen {
 		s.hostMu.Unlock()
 		closeDockerClient(ctx, cli, "discarded after concurrent close")
 		return nil, errors.New("docker-host client closed during initialization")
@@ -468,7 +470,10 @@ func (s *DockerClientService) CloseHostClient(ctx context.Context, host string) 
 	s.hostMu.Lock()
 	cli, ok := s.hostClients[host]
 	delete(s.hostClients, host)
-	s.hostClientsGen++
+	if s.hostClientsGen == nil {
+		s.hostClientsGen = make(map[string]uint64)
+	}
+	s.hostClientsGen[host]++
 	s.hostMu.Unlock()
 
 	if ok {

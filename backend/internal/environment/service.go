@@ -436,8 +436,13 @@ func (s *EnvironmentService) CreateEnvironment(ctx context.Context, env *Environ
 	if validateErr := validateEnvironmentTargetInternal(env); validateErr != nil {
 		return nil, validateErr
 	}
-	if !s.config.LocalDockerEnabled && isLocalSocketDockerHost(env.DockerHostURL()) {
-		return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
+	if isLocalSocketDockerHost(env.DockerHostURL()) {
+		if !s.config.LocalDockerEnabled {
+			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
+		}
+		if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
+			return nil, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure local socket Docker hosts"))
+		}
 	}
 	id := uuid.New().String()
 	now := time.Now()
@@ -513,13 +518,25 @@ func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, id string, u
 	if applyErr := applyDockerHostUpdateInternal(updates, current); applyErr != nil {
 		return nil, applyErr
 	}
-	if !s.config.LocalDockerEnabled {
-		effectiveHost := current.DockerHostURL()
-		if rawHost, hasHost := updates["docker_host"]; hasHost {
-			effectiveHost, _ = rawHost.(string)
+	effectiveHost := current.DockerHostURL()
+	rawHost, changingHost := updates["docker_host"]
+	if changingHost {
+		effectiveHost, _ = rawHost.(string)
+	}
+	effectiveEnabled := current.Enabled
+	if rawEnabled, hasEnabled := updates["enabled"]; hasEnabled {
+		if enabled, ok := rawEnabled.(bool); ok {
+			effectiveEnabled = enabled
 		}
-		if isLocalSocketDockerHost(effectiveHost) {
+	}
+	if isLocalSocketDockerHost(effectiveHost) {
+		if !s.config.LocalDockerEnabled && (changingHost || effectiveEnabled) {
 			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
+		}
+		if changingHost {
+			if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
+				return nil, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure local socket Docker hosts"))
+			}
 		}
 	}
 
@@ -648,10 +665,10 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, id string, u
 		if deleteEnvironmentErr := tx.Delete(&Environment{}, "id = ?", id).Error; deleteEnvironmentErr != nil {
 			return fmt.Errorf("failed to delete environment: %w", deleteEnvironmentErr)
 		}
-		// Remove any docker-host-namespaced plugin KV entries belonging to this environment.
+		// Remove any docker-host-namespaced plugin and patch-deployment KV entries belonging to this environment.
 		if env.IsDockerHost() {
-			if kvErr := tx.Table("kv_entries").Where("key LIKE ?", "plugin:%:env:"+id+":%").Delete(nil).Error; kvErr != nil {
-				slog.WarnContext(ctx, "Failed to clean up plugin KV entries for deleted docker-host environment", "environmentId", id, "error", kvErr)
+			if kvErr := tx.Exec("DELETE FROM kv WHERE key LIKE ? OR key LIKE ?", "plugin:%:env:"+id+":%", "patch-deployment:env:"+id+":%").Error; kvErr != nil {
+				return fmt.Errorf("failed to delete environment kv entries: %w", kvErr)
 			}
 		}
 		return nil
@@ -828,12 +845,15 @@ func (s *EnvironmentService) ListDockerHostEnvironments(ctx context.Context) (ma
 // serves in-process, or "" for the local environment and for agent-backed environments. Background
 // work uses it to scope a run to the daemon it belongs to.
 func (s *EnvironmentService) DockerHostForEnvironment(ctx context.Context, environmentID string) string {
+	if s == nil {
+		return ""
+	}
 	environmentID = strings.TrimSpace(environmentID)
 	if environmentID == "" || environmentID == LocalEnvironmentID {
 		return ""
 	}
 	env, err := s.GetEnvironmentByIDCached(ctx, environmentID)
-	if err != nil || env == nil {
+	if err != nil || env == nil || !env.Enabled {
 		return ""
 	}
 	return env.DockerHostURL()

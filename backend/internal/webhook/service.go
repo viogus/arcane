@@ -434,12 +434,20 @@ func (s *WebhookService) CreateWebhook(
 		}
 	}
 
-	// Container references can only be resolved against the local Docker daemon;
-	// remote-environment webhooks keep the raw target and resolve on trigger.
-	if targetType == WebhookTargetTypeContainer && (environmentID == "" || environmentID == types.LocalDockerEnvironmentID) {
-		targetRef, err = s.resolveContainerWebhookTargetRef(ctx, targetID)
-		if err != nil {
-			return nil, "", err
+	// Container references can be resolved against the local daemon or an in-process docker-host
+	// daemon; remote agent-backed webhooks keep the raw target and resolve on trigger.
+	if targetType == WebhookTargetTypeContainer {
+		if environmentID == "" || environmentID == types.LocalDockerEnvironmentID {
+			targetRef, err = s.resolveContainerWebhookTargetRef(ctx, targetID)
+			if err != nil {
+				return nil, "", err
+			}
+		} else if dockerHost := s.environmentService.DockerHostForEnvironment(ctx, environmentID); dockerHost != "" {
+			resolveCtx := envcontext.WithTarget(ctx, envcontext.Target{EnvironmentID: environmentID, DockerHost: dockerHost})
+			targetRef, err = s.resolveContainerWebhookTargetRef(resolveCtx, targetID)
+			if err != nil {
+				return nil, "", err
+			}
 		}
 	}
 

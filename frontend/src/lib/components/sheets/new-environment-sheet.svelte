@@ -99,9 +99,19 @@
 <ResponsiveDialog.Root
 	bind:open
 	variant="sheet"
-	title={createdEnvironment ? m.environments_created_title() : m.environments_create_new_agent()}
+	title={
+		createdEnvironment
+			? m.environments_created_title()
+			: dockerHostMode
+				? m.environments_docker_host_enable()
+				: m.environments_create_new_agent()
+	}
 	description={
-		createdEnvironment ? m.environments_created_description() : m.environments_create_new_agent_description()
+		createdEnvironment
+			? m.environments_created_description()
+			: dockerHostMode
+				? m.environments_docker_host_desc()
+				: m.environments_create_new_agent_description()
 	}
 	contentClass="sm:max-w-2xl"
 >

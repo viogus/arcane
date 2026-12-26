@@ -1863,6 +1863,9 @@ func (r *VolumeRepository) Password(ctx context.Context, dockerClient *mobyClien
 		}
 		previous, rekeyErr := r.deps.Engine.RekeyRepository(ctx, dockerClient, repository, key, r.legacyPassword)
 		if rekeyErr != nil {
+			if errors.Is(rekeyErr, rustic.ErrDisabled) {
+				return "", rekeyErr
+			}
 			slog.DebugContext(ctx, "volume backup repository was not re-keyed", "repository", repository.ID, "error", rekeyErr.Error())
 			continue
 		}
@@ -1917,6 +1920,9 @@ func (r *VolumeRepository) HoldLocal(ctx context.Context) (context.Context, func
 }
 
 func (r *VolumeRepository) WriteRunSnapshots(ctx context.Context, dockerClient *mobyClient.Client, run SnapshotRun, write SnapshotWrite) error {
+	if r.deps.Engine.Disabled() {
+		return rustic.ErrDisabled
+	}
 	if run.Local && *run.Snapshots.LocalID == "" {
 		local, err := r.Local(ctx, dockerClient, LocalRepositoryOptions{})
 		if err != nil {

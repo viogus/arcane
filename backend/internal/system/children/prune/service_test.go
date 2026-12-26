@@ -449,11 +449,11 @@ func TestPruneBuildCacheFallsBackToPodman(t *testing.T) {
 				DockerService: docker.dockerService,
 				PodmanService: podmanInternal.NewService(podmanInternal.Config{
 					ProbeTimeout: func() time.Duration { return time.Minute },
-					NewSystemd:   func(bool) podman.Systemd { return nil },
+					NewSystemd:   func(context.Context, string, bool) podman.Systemd { return nil },
 					Engine: func(context.Context) (compat.EngineCompatibilityInfo, error) {
 						return compat.EngineCompatibilityInfo{Name: tt.engine}, nil
 					},
-					Host: func() (string, error) { return libpod.URL, nil },
+					Host: func(context.Context) (string, error) { return libpod.URL, nil },
 				}),
 			})
 

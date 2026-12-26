@@ -37,6 +37,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
+	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/types/v3"
 )
 
@@ -744,6 +745,9 @@ func (s *Service) localGlobalOptions(ctx context.Context, envTag types.Environme
 }
 
 func (s *Service) StartGlobal(ctx context.Context, user types.Actor, request types.RunGlobalProjectBackupsRequest) (types.BackupRunAccepted, error) {
+	if s.deps.Config.BackupsDisabled || s.deps.Engine.Disabled() {
+		return types.BackupRunAccepted{}, rustic.ErrDisabled
+	}
 	requester := backupInternal.NewRequester(ctx, user, "0", authz.PermSystemBackupsCreate)
 	if err := s.deps.Engine.Authorize(ctx, requester); err != nil {
 		return types.BackupRunAccepted{}, err
@@ -993,6 +997,9 @@ func (s *Service) loadGlobalPolicy(ctx context.Context, input globalRun) (*backu
 }
 
 func (s *Service) backUpGlobal(ctx context.Context, input globalRun, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
+	if s.deps.Config.BackupsDisabled || s.deps.Engine.Disabled() {
+		return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: rustic.ErrDisabled.Error()}, nil
+	}
 	canceled := types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy disabled or deleted"}
 	lease, admitted, err := s.deps.Engine.AcquireRun(ctx, globalAdmissionScope, input.PolicyID, input.Claim)
 	if err == nil && !admitted {

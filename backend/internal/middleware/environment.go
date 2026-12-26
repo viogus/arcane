@@ -131,10 +131,19 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 		return next(c)
 	}
 	if IsManagerLocalPath(req.Method, suffix) {
-		// Manager-local routes still run in-process, but if the target is a docker-host
+		// Manager-local routes still run in-process, but if the target is an enabled docker-host
 		// environment, attach its envcontext.Target so handlers and plugin hooks scope cleanly.
 		if resolved, err := m.resolver(ctx, envID); err == nil {
 			if dockerHost := strings.TrimSpace(resolved.DockerHost); dockerHost != "" {
+				if !resolved.Enabled {
+					parts := strings.Split(strings.Trim(suffix, "/"), "/")
+					isVolumePolicy := len(parts) == 4 && parts[0] == "volumes" && parts[1] != "" && parts[2] == "backups" && parts[3] == "policy"
+					isProjectTransfer := len(parts) >= 3 && parts[0] == "projects" && parts[1] != "" && parts[2] == "transfer"
+					if isVolumePolicy || isProjectTransfer {
+						return writeProxyError(c, http.StatusBadRequest, "Environment is disabled")
+					}
+					return next(c)
+				}
 				c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
 					EnvironmentID: envID,
 					DockerHost:    dockerHost,
@@ -179,15 +188,9 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 	}
 	// A docker-host environment has no agent: the manager serves its daemon in-process, so attach
 	// the daemon target to the request context and continue down the local route stack.
-	// Authorization is enforced by the local route stack, which reads the target environment.
+	// Authorization (including manager-shared projects/build-workspaces local checks) is enforced
+	// by the local route stack in middleware/role.go.
 	if dockerHost := strings.TrimSpace(resolved.DockerHost); dockerHost != "" {
-		// Projects share the manager's DB table and projects directory, so a caller restricted to
-		// a docker-host environment must also hold the corresponding permission on local ("0").
-		if (suffix == "/projects" || strings.HasPrefix(suffix, "/projects/")) && !perms.IsGlobalAdmin() {
-			if allowed, status, message := m.proxyPermitted(c, perms, m.localID, suffix); !allowed {
-				return writeProxyError(c, status, message)
-			}
-		}
 		c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
 			EnvironmentID: envID,
 			DockerHost:    dockerHost,

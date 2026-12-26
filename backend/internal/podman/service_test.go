@@ -132,10 +132,10 @@ func newTestService(t *testing.T, host *testHost) *Service {
 		Engine: func(context.Context) (compat.EngineCompatibilityInfo, error) {
 			return compat.EngineCompatibilityInfo{Name: host.engine}, nil
 		},
-		Host: func() (string, error) {
+		Host: func(context.Context) (string, error) {
 			return server.URL, nil
 		},
-		NewSystemd: func(rootless bool) podman.Systemd {
+		NewSystemd: func(_ context.Context, _ string, rootless bool) podman.Systemd {
 			assert.Equal(t, host.rootless, rootless)
 			return host.systemd
 		},

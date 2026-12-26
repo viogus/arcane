@@ -650,7 +650,7 @@ func (s *Service) AggregatePruneAll(ctx context.Context) (types.ApiResponse[type
 
 func (s *Service) preparePrunePlan(ctx context.Context, req types.PruneAllRequest) (prunePlan, error) {
 	if req.Volumes != nil {
-		if _, reapErr := s.volumeService.ReapIdleHelpers(ctx, 0); reapErr != nil {
+		if _, reapErr := s.volumeService.ReapIdleHelpersForEnvironment(ctx, 0); reapErr != nil {
 			slog.WarnContext(ctx, "could not remove idle volume helpers before prune", "error", reapErr.Error())
 		}
 	}

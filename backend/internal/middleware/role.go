@@ -16,6 +16,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
+	"getarcane.dev/types/v3"
 )
 
 type EchoRoute struct {
@@ -61,15 +62,40 @@ func RegisterWithActionPermissions[I, O any](api huma.API, op huma.Operation, pa
 	huma.Register(api, op, handler)
 }
 
+func isManagerSharedResourcePermission(perm string) bool {
+	return strings.HasPrefix(perm, "projects:") || strings.HasPrefix(perm, "build-workspaces:")
+}
+
+func dockerHostSharedResourceAllowed(ctx context.Context, ps *authz.PermissionSet, perm, projectID string) bool {
+	if !envcontext.IsDockerHostTarget(ctx) || ps.IsGlobalAdmin() || !isManagerSharedResourcePermission(perm) {
+		return true
+	}
+	if projectID != "" && strings.HasPrefix(perm, "projects:") {
+		return ps.AllowsResource(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, projectID)
+	}
+	return ps.AllowsRoute(perm, types.LocalDockerEnvironmentID)
+}
+
 func RequireEchoPermission(perm string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			ps, _ := c.Get(string(ContextKeyUserPermissions)).(*authz.PermissionSet)
+			reqCtx := c.Request().Context()
 			envID := ""
 			if authz.IsEnvScoped(perm) {
 				envID = authz.EnvIDFromPath(c.Request().URL.Path)
+				if target := envcontext.EnvironmentIDFromContext(reqCtx); target != "" {
+					envID = target
+				}
 			}
-			if projectID := c.Param("projectId"); projectID != "" && strings.HasPrefix(perm, "projects:") {
+			projectID := c.Param("projectId")
+			if !dockerHostSharedResourceAllowed(reqCtx, ps, perm, projectID) {
+				return c.JSON(http.StatusForbidden, common.APIError{
+					Code:    "FORBIDDEN",
+					Message: "permission denied: " + perm,
+				})
+			}
+			if projectID != "" && strings.HasPrefix(perm, "projects:") {
 				if !ps.AllowsResource(perm, envID, authz.ResourceTypeProject, projectID) {
 					return c.JSON(http.StatusForbidden, common.APIError{
 						Code:    "FORBIDDEN",
@@ -149,7 +175,11 @@ func permissionAllowed(ctx huma.Context, ps *authz.PermissionSet, perm string) b
 	if target := envcontext.EnvironmentIDFromContext(ctx.Context()); target != "" && authz.IsEnvScoped(perm) {
 		envID = target
 	}
-	if projectID := ctx.Param("projectId"); projectID != "" && strings.HasPrefix(perm, "projects:") {
+	projectID := ctx.Param("projectId")
+	if !dockerHostSharedResourceAllowed(ctx.Context(), ps, perm, projectID) {
+		return false
+	}
+	if projectID != "" && strings.HasPrefix(perm, "projects:") {
 		return ps.AllowsResource(perm, envID, authz.ResourceTypeProject, projectID)
 	}
 	return ps.AllowsRoute(perm, envID)

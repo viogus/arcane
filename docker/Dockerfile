@@ -81,10 +81,9 @@ RUN mkdir -p /build/lean-rootfs/tmp /build/lean-rootfs/etc \
 
 # Stage 3: Lean Production Image
 # The same static binary and data layout on an empty base instead of the distroless runtime,
-# which drops the glibc/libcrypto/libcurl stack the binary does not need. Pass
-# --build-arg BUILD_TAGS=timetzdata so zoneinfo travels inside the binary (done by the fork's
-# publish workflow). Selected with --target runner-lean and placed before runner-hardened so
-# un-targeted builds (such as E2E) keep upstream's default distroless target.
+# which drops the glibc/libcrypto/libcurl stack the binary does not need. Zoneinfo is embedded
+# directly by the backend (`time/tzdata`). Selected with --target runner-lean and placed before
+# runner-hardened so un-targeted builds (such as E2E) keep upstream's default distroless target.
 FROM scratch AS runner-lean
 
 ARG TARGETARCH

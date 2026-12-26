@@ -56,7 +56,7 @@ func NormalizeDockerHost(value string) (string, error) {
 	// Normalize scheme casing so downstream checks and moby ParseHostURL see a canonical scheme.
 	normalized := scheme + host[len(parsed.Scheme):]
 	if scheme == "unix" || scheme == "npipe" {
-		if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+		if !strings.HasPrefix(normalized, scheme+"://") || parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
 			return "", invalidTargetErrorf("Docker host %q must use an absolute socket path, for example unix:///var/run/docker.sock", host)
 		}
 		return normalized, nil
@@ -73,7 +73,7 @@ func NormalizeDockerHost(value string) (string, error) {
 // isLocalSocketDockerHost reports whether a Docker host points at a local socket or named pipe.
 func isLocalSocketDockerHost(host string) bool {
 	lower := strings.ToLower(strings.TrimSpace(host))
-	return strings.HasPrefix(lower, "unix://") || strings.HasPrefix(lower, "npipe://")
+	return strings.HasPrefix(lower, "unix:") || strings.HasPrefix(lower, "npipe:")
 }
 
 // validateEnvironmentTargetInternal rejects ambiguous or malformed connection settings on create.

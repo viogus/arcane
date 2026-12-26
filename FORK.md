@@ -101,10 +101,11 @@ renumber it past the fork's versions instead of moving an applied migration: ups
 
 Upstream v3 is a breaking release; the parts that bite a deployment:
 
-1. **Every environment variable gained the `ARCANE_` prefix**: `PORT` → `ARCANE_PORT`,
-   `DATABASE_URL` → `ARCANE_DATABASE_URL`, `UPDATE_CHECK_DISABLED` →
-   `ARCANE_UPDATE_CHECK_DISABLED`, `AGENT_MODE` → `ARCANE_AGENT`, … Variables without the
-   prefix are ignored. `TZ`, `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` keep their names.
+1. **Every Arcane environment variable gained the `ARCANE_` prefix**: `PORT` → `ARCANE_PORT`,
+   `DATABASE_URL` → `ARCANE_DATABASE_URL`, `UPDATE_CHECK_DISABLED=true` →
+   `ARCANE_UPDATE_CHECK_ENABLED=false`, `AGENT_MODE` → `ARCANE_AGENT`, … Legacy unprefixed
+   Arcane variables fail startup with an error listing the required renames. `PUID`, `PGID`,
+   `DOCKER_CONFIG`, `TZ`, `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` keep their names.
 2. **Database migrations moved to Goose** with a v2 baseline, so an existing v2 database is
    upgraded in place on first start. Take a backup first: going back to 2.x needs the
    database restored, not just the old image.
