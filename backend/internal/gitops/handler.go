@@ -12,6 +12,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/middleware"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/types/v3"
@@ -114,13 +115,7 @@ const (
 )
 
 func requireConditionPermissions(ctx context.Context, environmentID string, conditions authz.PermissionConditions, field, value string) error {
-	ps, _ := middleware.PermissionsFromContext(ctx)
-	for _, perm := range conditions.Required(field, value) {
-		if !ps.Allows(perm, environmentID) {
-			return huma.Error403Forbidden("permission denied: " + perm)
-		}
-	}
-	return nil
+	return middleware.RequirePermissions(ctx, environmentID, conditions.Required(field, value))
 }
 
 func (h *GitOpsSyncHandler) requireBackupSyncPermission(ctx context.Context, environmentID, syncID string, conditions authz.PermissionConditions, extra ...string) error {
@@ -129,15 +124,14 @@ func (h *GitOpsSyncHandler) requireBackupSyncPermission(ctx context.Context, env
 		apiErr := common.ToAPIError(err)
 		return huma.NewError(apiErr.HTTPStatus(), "Failed to retrieve GitOps sync")
 	}
-	ps, _ := middleware.PermissionsFromContext(ctx)
 	for _, perm := range slices.Concat(conditions.Required("mode", sync.Mode), extra) {
-		if !middleware.GitOpsSyncPermitted(ps, middleware.GitOpsSyncAccessInput{
+		if permErr := middleware.RequireGitOpsSyncPermission(ctx, middleware.GitOpsSyncAccessInput{
 			EnvID:      environmentID,
 			Permission: perm,
 			SyncID:     sync.ID,
 			ProjectID:  sync.ProjectID,
-		}) {
-			return huma.Error403Forbidden("permission denied: " + perm)
+		}); permErr != nil {
+			return permErr
 		}
 	}
 	return nil
@@ -230,7 +224,10 @@ func (h *GitOpsSyncHandler) ImportSyncs(ctx context.Context, input *ImportGitOps
 
 func (h *GitOpsSyncHandler) requireSyncAccess(ctx context.Context, environmentID, perm, syncID string) error {
 	ps, ok := middleware.PermissionsFromContext(ctx)
-	if !ok || ps.Allows(perm, environmentID) {
+	if !ok {
+		return nil
+	}
+	if ps.Allows(perm, environmentID) && (!envcontext.IsDockerHostTarget(ctx) || ps.IsGlobalAdmin() || ps.Allows(perm, types.LocalDockerEnvironmentID)) {
 		return nil
 	}
 	sync, err := h.syncService.GetSyncByID(ctx, environmentID, syncID)

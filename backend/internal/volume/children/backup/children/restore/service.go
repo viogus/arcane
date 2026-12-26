@@ -31,6 +31,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	uploadInternal "getarcane.dev/arcane/v3/internal/upload"
 	"getarcane.dev/arcane/v3/pkg/backupbrowser"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/volumes"
@@ -188,7 +189,7 @@ func (s *Service) RestoreBackup(ctx context.Context, volumeName, backupID string
 		ResourceName:  volumeName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume backup restore event", "volume", volumeName, "error", logErr)
@@ -544,7 +545,7 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, volumeName, backupID s
 		ResourceName:  volumeName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume backup restore files event", "volume", volumeName, "error", logErr)
@@ -731,7 +732,7 @@ func (s *Service) UploadAndRestore(ctx context.Context, volumeName, uploadID str
 		ResourceName:  volumeName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume backup upload restore event", "volume", volumeName, "error", logErr.Error())

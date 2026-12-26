@@ -49,6 +49,7 @@ import (
 	webhookInternal "getarcane.dev/arcane/v3/internal/webhook"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/francis"
 	"getarcane.dev/types/v3"
 )
@@ -193,6 +194,14 @@ func provideBackupEngine(p backupEngineParams) *backupInternal.Engine {
 			allowed = permissions.AllowsResource(requester.Permission, requester.EnvironmentID, requester.ResourceType, requester.ResourceID)
 		} else {
 			allowed = permissions.Allows(requester.Permission, requester.EnvironmentID)
+		}
+		if allowed && envcontext.IsDockerHostTarget(ctx) && !permissions.IsGlobalAdmin() &&
+			(strings.HasPrefix(requester.Permission, "projects:") || strings.HasPrefix(requester.Permission, "gitops:")) {
+			if requester.ResourceType != "" && requester.ResourceID != "" {
+				allowed = permissions.AllowsResource(requester.Permission, types.LocalDockerEnvironmentID, requester.ResourceType, requester.ResourceID)
+			} else {
+				allowed = permissions.Allows(requester.Permission, types.LocalDockerEnvironmentID)
+			}
 		}
 		if !allowed && requester.ResourceType == authz.ResourceTypeVolume {
 			allowed = projectGrantsVolume(ctx, p, permissions, requester)

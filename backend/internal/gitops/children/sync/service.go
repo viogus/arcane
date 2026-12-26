@@ -30,9 +30,12 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	gitrepoInternal "getarcane.dev/arcane/v3/internal/gitrepo"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
+	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/gitutil"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
@@ -1082,6 +1085,15 @@ func (s *Service) recoverProject(ctx context.Context, sync *projectInternal.GitO
 	var project projectInternal.Project
 	err = s.db.WithContext(ctx).Where("path = ?", matches[0]).First(&project).Error
 	if err == nil {
+		if kit.FromPtr(project.GitOpsManagedBy) != sync.ID {
+			if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
+				envID := envcontext.EnvironmentIDOrDefault(ctx)
+				if !ps.AllowsResource(authz.PermProjectsUpdate, envID, authz.ResourceTypeProject, project.ID) ||
+					(envcontext.IsDockerHostTarget(ctx) && !ps.AllowsResource(authz.PermProjectsUpdate, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, project.ID)) {
+					return nil, common.Classify(common.ErrForbidden, errors.New("permission denied: "+authz.PermProjectsUpdate))
+				}
+			}
+		}
 		if ensureErr := s.projectService.EnsureProjectPathUnderRoot(ctx, &project); ensureErr != nil {
 			return nil, ensureErr
 		}

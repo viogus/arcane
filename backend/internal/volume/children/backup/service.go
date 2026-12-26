@@ -572,6 +572,9 @@ func (s *Service) captureSnapshot(
 }
 
 func (s *Service) UploadBackup(ctx context.Context, backupID, s3DestinationID string) (*types.VolumeBackup, error) {
+	if s.deps.BackupsDisabled {
+		return nil, rustic.ErrDisabled
+	}
 	entry, err := s.deps.Store.Run(ctx, backupID)
 	if err != nil {
 		return nil, err
@@ -1047,6 +1050,9 @@ func (s *Service) DiscoverBackups(ctx context.Context, request types.DiscoverBac
 }
 
 func (s *Service) discoverLocalBackups(ctx context.Context) (int, error) {
+	if s.deps.BackupsDisabled {
+		return 0, rustic.ErrDisabled
+	}
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {
 		return 0, err

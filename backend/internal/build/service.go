@@ -316,6 +316,39 @@ func (s *BuildService) effectiveBuildProvider(provider string) string {
 	return cmp.Or(strings.ToLower(strings.TrimSpace(s.settings.GetSettingsConfig().BuildProvider.Value)), "local")
 }
 
+func validateBuildCacheOptions(entries []string) error {
+	for _, raw := range entries {
+		for part := range strings.SplitSeq(raw, ",") {
+			key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "type") && strings.EqualFold(strings.TrimSpace(val), "local") {
+				return common.Classify(common.ErrForbidden, errors.New("local build cache sources and destinations are not permitted"))
+			}
+		}
+	}
+	return nil
+}
+
+func validateConfinedDockerfile(ctx context.Context, contextDir, dockerfile string) error {
+	trimmed := strings.TrimSpace(dockerfile)
+	explicit := trimmed != ""
+	rel := cmp.Or(trimmed, "Dockerfile")
+	if filepath.IsAbs(rel) || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerfile %q must be a relative path inside the build context", rel))
+	}
+	slashRel := path.Clean("/" + filepath.ToSlash(rel))
+	entry, err := acfs.Root{Path: contextDir}.Stat(ctx, slashRel, acfs.StatOptions{})
+	if err != nil {
+		if !explicit && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerfile %q must reside within the build context", rel))
+	}
+	if entry.IsSymlink || entry.IsDirectory {
+		return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerfile %q must be a regular file inside the build context", rel))
+	}
+	return nil
+}
+
 func (s *BuildService) resolveBuildRequest(
 	ctx context.Context,
 	req types.BuildRequest,
@@ -323,6 +356,16 @@ func (s *BuildService) resolveBuildRequest(
 	serviceName string,
 	buildRecordID string,
 ) (types.BuildRequest, func() error, error) {
+	ps, hasPerms := middleware.PermissionsFromContext(ctx)
+	if hasPerms && !ps.IsGlobalAdmin() {
+		if cacheErr := validateBuildCacheOptions(req.CacheFrom); cacheErr != nil {
+			return types.BuildRequest{}, func() error { return nil }, cacheErr
+		}
+		if cacheErr := validateBuildCacheOptions(req.CacheTo); cacheErr != nil {
+			return types.BuildRequest{}, func() error { return nil }, cacheErr
+		}
+	}
+
 	source, ok, err := contextsource.ParseGitBuildContextSource(req.ContextDir)
 	if err != nil {
 		return types.BuildRequest{}, func() error { return nil }, err
@@ -331,16 +374,20 @@ func (s *BuildService) resolveBuildRequest(
 		if gitkit.IsSupportedRepositoryURL(req.ContextDir) {
 			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
 		}
-		if envcontext.IsDockerHostTarget(ctx) {
-			ps, hasPerms := middleware.PermissionsFromContext(ctx)
-			allowed := hasPerms && (ps.IsGlobalAdmin() ||
+		if envcontext.IsDockerHostTarget(ctx) && hasPerms && serviceName == "" {
+			allowed := ps.IsGlobalAdmin() ||
 				(ps.Allows(authz.PermImagesBuild, types.LocalDockerEnvironmentID) &&
-					ps.Allows(authz.PermBuildWorkspacesRead, types.LocalDockerEnvironmentID)))
+					ps.Allows(authz.PermBuildWorkspacesRead, types.LocalDockerEnvironmentID))
 			if !allowed {
 				return types.BuildRequest{}, func() error { return nil }, common.Classify(
 					common.ErrForbidden,
 					errors.New("local filesystem build contexts are not allowed for Docker host environments without manager build permissions; use a Git repository URL instead"),
 				)
+			}
+			if req.DockerfileInline == "" && !ps.IsGlobalAdmin() {
+				if dfErr := validateConfinedDockerfile(ctx, req.ContextDir, req.Dockerfile); dfErr != nil {
+					return types.BuildRequest{}, func() error { return nil }, dfErr
+				}
 			}
 		}
 		return req, func() error { return nil }, nil
@@ -384,6 +431,12 @@ func (s *BuildService) resolveBuildRequest(
 	if !entry.IsDirectory {
 		_ = s.cleanupGitContext(repoPath)
 		return types.BuildRequest{}, func() error { return nil }, errors.New("resolved git build context is not a directory")
+	}
+	if req.DockerfileInline == "" {
+		if dfErr := validateConfinedDockerfile(ctx, contextDir, req.Dockerfile); dfErr != nil {
+			_ = s.cleanupGitContext(repoPath)
+			return types.BuildRequest{}, func() error { return nil }, dfErr
+		}
 	}
 
 	writeBuildProgressStatus(ctx, progressWriter, serviceName, "using remote build context "+source.Raw)
@@ -429,6 +482,14 @@ func (s *BuildService) resolveBuildRequest(
 }
 
 func (s *BuildService) resolveGitBuildAuth(ctx context.Context, rawURL string) (git.AuthConfig, bool, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		if ps, hasPerms := middleware.PermissionsFromContext(ctx); hasPerms &&
+			!ps.IsGlobalAdmin() &&
+			!ps.Allows(authz.PermGitReposRead, "") &&
+			!ps.Allows(authz.PermImagesBuild, types.LocalDockerEnvironmentID) {
+			return git.AuthConfig{}, false, nil
+		}
+	}
 	repository, err := s.gitRepository.FindEnabledRepositoryByURL(ctx, rawURL)
 	if err != nil {
 		return git.AuthConfig{}, false, fmt.Errorf("failed to resolve git repository credentials: %w", err)
@@ -454,9 +515,10 @@ func WithSourceBuildCache(ctx context.Context) context.Context {
 }
 
 func (s *BuildService) loadSourceBuild(ctx context.Context, buildID string) (sourceBuild, bool, error) {
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	load := func(id string) (sourceBuild, bool, error) {
 		var build ImageBuild
-		if err := s.db.WithContext(ctx).Select("context_dir", "tags").Where("id = ? AND status = ?", id, ImageBuildStatusSuccess).Limit(1).Find(&build).Error; err != nil {
+		if err := s.db.WithContext(ctx).Select("context_dir", "tags").Where("id = ? AND environment_id = ? AND status = ?", id, envID, ImageBuildStatusSuccess).Limit(1).Find(&build).Error; err != nil {
 			return sourceBuild{}, false, fmt.Errorf("failed to load source build: %w", err)
 		}
 		source, isGit, err := contextsource.ParseGitBuildContextSource(build.ContextDir)
@@ -586,7 +648,7 @@ func (s *BuildService) RebuildFromSource(
 	}
 
 	var build ImageBuild
-	if err = s.db.WithContext(ctx).Omit("output").First(&build, "id = ?", labels[imageref.SourceBuildLabel]).Error; err != nil {
+	if err = s.db.WithContext(ctx).Omit("output").First(&build, "id = ? AND environment_id = ?", labels[imageref.SourceBuildLabel], envcontext.EnvironmentIDOrDefault(ctx)).Error; err != nil {
 		return true, fmt.Errorf("failed to load source build: %w", err)
 	}
 	// Tags of the original build that were since moved to another image are left alone.
@@ -933,6 +995,7 @@ func (s *BuildService) PruneHistory(ctx context.Context, retentionDays int) (int
 		return 0, fmt.Errorf("failed to list images built from source: %w", err)
 	}
 	expired := s.db.WithContext(ctx).Model(&ImageBuild{}).
+		Where("environment_id = ?", envcontext.EnvironmentIDOrDefault(ctx)).
 		Where("status IN ?", []ImageBuildStatus{ImageBuildStatusSuccess, ImageBuildStatusFailed}).
 		Where("COALESCE(completed_at, updated_at, created_at) < ?", time.Now().Add(-time.Duration(retentionDays)*24*time.Hour))
 	var buildIDs []string

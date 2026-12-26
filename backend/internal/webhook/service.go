@@ -706,6 +706,9 @@ func (s *WebhookService) UpdateWebhook(
 	}
 	if !changed && !enabled && wh.TargetType == WebhookTargetTypeGitOps {
 		err = authorizeWebhookAction(callerPerms, wh.TargetType, wh.ActionType, wh.EnvironmentID)
+		if err == nil && s.isDockerHostEnvironment(ctx, wh.EnvironmentID) && !callerPerms.IsGlobalAdmin() {
+			err = authorizeWebhookAction(callerPerms, wh.TargetType, wh.ActionType, types.LocalDockerEnvironmentID)
+		}
 	} else {
 		err = s.authorizeTargets(ctx, callerPerms, wh)
 	}

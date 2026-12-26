@@ -20,6 +20,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/types/v3"
 )
@@ -86,7 +87,7 @@ func (s *Service) logBackupEvent(ctx context.Context, eventType eventInternal.Ev
 		ResourceName:  volumeName,
 		UserID:        actor.ID,
 		Username:      actor.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); err != nil {
 		slog.WarnContext(ctx, "could not log volume backup event", "volume", volumeName, "action", metadata["action"], "error", err)

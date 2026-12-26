@@ -72,7 +72,8 @@ A ready-to-edit version of that file, including the agent side, is in
   daemon: containers, projects, backups, events and scheduled jobs all run against it.
   Create one from _Agents → Add Agent → Docker host environment_.
 - **Docker host dashboard stats.** The dashboard reports a docker-host environment's own
-  CPU and container stats, and never falls back to the manager's daemon figures for it.
+  CPU, memory, disk usage and container stats, and never falls back to the manager's daemon
+  figures for it.
 - **Per-environment backup history.** Volume backup history and policies are scoped to the
   environment that owns the volume, so two daemons can each have an `app-data` volume. Volume
   policies live in the shared `backup_policies` table, which carries the `environment_id` column;

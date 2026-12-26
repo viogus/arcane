@@ -854,6 +854,22 @@ func (s *Service) currentSourceScans(ctx context.Context) *gorm.DB {
 		Where("image_name NOT LIKE '%:arcane-stage-%' AND image_name NOT LIKE 'arcane-rollback:%' AND image_name NOT LIKE '%:arcane-rollback-%'")
 }
 
+func (s *Service) hasDockerHostEnvironments(ctx context.Context) bool {
+	if s.db == nil {
+		return false
+	}
+	var exists int
+	if err := s.db.WithContext(ctx).
+		Table("environments").
+		Select("1").
+		Where("docker_host IS NOT NULL AND docker_host <> ''").
+		Limit(1).
+		Take(&exists).Error; err != nil {
+		return false
+	}
+	return exists == 1
+}
+
 // ListPatchTargets returns scanned images with their fixable-vulnerability
 // counts and latest patch run, for the security page's patching view. Images
 // that are themselves patch outputs are folded into their original's row: they
@@ -879,7 +895,12 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 		Where("environment_id = ?", envID)
 	q := s.currentSourceScans(ctx).Select("id", "image_name", "fixable_count", "total_count", "scan_time").
 		Where("(fixable_count > 0 OR id IN (?))", patchedImageIDs)
-	if images, listErr := s.dockerService.ListImages(ctx); listErr == nil {
+	images, listErr := s.dockerService.ListImages(ctx)
+	if listErr != nil {
+		if s.hasDockerHostEnvironments(ctx) {
+			return []types.PatchTarget{}, pagination.Response{}, nil
+		}
+	} else {
 		if len(images) == 0 {
 			return []types.PatchTarget{}, pagination.Response{}, nil
 		}

@@ -43,6 +43,9 @@ func NewService(deps Dependencies) *Service {
 }
 
 func (s *Service) ListBackupFiles(ctx context.Context, backupID string) ([]string, error) {
+	if s.deps.Engine.Disabled() {
+		return nil, rustic.ErrDisabled
+	}
 	entry, err := s.deps.Run(ctx, backupID)
 	if err != nil {
 		return nil, err
@@ -83,6 +86,9 @@ func (s *Service) BrowseBackupFiles(ctx context.Context, backupID, requestedPath
 }
 
 func (s *Service) backupFileEntries(ctx context.Context, entry *types.VolumeBackup, browsePath string, recursive bool) ([]types.BackupFileEntry, error) {
+	if s.deps.Engine.Disabled() {
+		return nil, rustic.ErrDisabled
+	}
 	if entry.Format == types.VolumeBackupFormatArchive {
 		paths, err := s.ArchivePaths(ctx, entry.ID)
 		if err != nil {
@@ -110,6 +116,9 @@ func (s *Service) backupFileEntries(ctx context.Context, entry *types.VolumeBack
 }
 
 func (s *Service) BackupHasPath(ctx context.Context, backupID, filePath string) (bool, error) {
+	if s.deps.Engine.Disabled() {
+		return false, rustic.ErrDisabled
+	}
 	cleaned, err := s.deps.SanitizePath(filePath)
 	if err != nil {
 		return false, err

@@ -75,18 +75,12 @@ func (h *Handler) UpdateBuildWorkspace(ctx context.Context, input *UpdateBuildWo
 	if err != nil {
 		return nil, err
 	}
-	permissions, ok := middleware.PermissionsFromContext(ctx)
-	if !ok || permissions == nil {
-		return nil, huma.Error403Forbidden("insufficient permissions")
-	}
 	required, valid := authz.WorkspaceRequiredPermissions(authz.BuildWorkspaceConditions, manifest.FileChanges, func(c types.WorkspaceFileChange) string { return c.Operation })
 	if !valid {
 		return nil, huma.Error400BadRequest("unsupported build workspace operation")
 	}
-	for _, permission := range required {
-		if !permissions.Allows(permission, input.EnvironmentID) {
-			return nil, huma.Error403Forbidden("insufficient permissions for build workspace operation")
-		}
+	if permErr := middleware.RequirePermissions(ctx, input.EnvironmentID, required); permErr != nil {
+		return nil, permErr
 	}
 	uploads, err := handlerutil.ReadWorkspaceUploads(input.RawBody, workspace.MaxFileSizeBytes(h.service.settingsService.GetIntSetting(ctx, "projectWorkspaceMaxFileSizeMb")))
 	if err != nil {

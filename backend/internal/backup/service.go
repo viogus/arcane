@@ -1721,6 +1721,9 @@ func NewVolumeRepository(deps VolumeRepositoryDependencies) *VolumeRepository {
 }
 
 func (r *VolumeRepository) StorageMount(ctx context.Context, dockerClient *mobyClient.Client, target string, readOnly bool) (mobyMount.Mount, error) {
+	if r.deps.Engine.Disabled() {
+		return mobyMount.Mount{}, rustic.ErrDisabled
+	}
 	inspect, err := selfcontainer.InspectCurrentArcaneContainer(ctx, dockerClient)
 	if err != nil {
 		slog.WarnContext(ctx, "backup: failed to inspect arcane container for backup mount resolution, falling back to named volume", "error", err.Error())

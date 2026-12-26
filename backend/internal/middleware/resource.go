@@ -93,7 +93,13 @@ func AllowedProjectIDs(ctx context.Context, envID, perm string) []string {
 	}
 	ids := ps.ResourceIDs(perm, envID, authz.ResourceTypeProject)
 	if envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() {
-		localIDs := ps.ResourceIDs(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject)
+		localPerm := perm
+		if !strings.HasPrefix(perm, "projects:") {
+			// Project-scoped runtime permissions on a docker-host only need project read
+			// visibility on local ("0") rather than duplicating local daemon permissions.
+			localPerm = authz.PermProjectsRead
+		}
+		localIDs := ps.ResourceIDs(localPerm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject)
 		ids = intersectResourceIDs(ids, localIDs)
 	}
 	return ids
@@ -357,6 +363,13 @@ func RequireGitOpsSyncPermission(ctx context.Context, in GitOpsSyncAccessInput) 
 	ps, _ := PermissionsFromContext(ctx)
 	if !GitOpsSyncPermitted(ps, in) {
 		return huma.Error403Forbidden("permission denied: " + in.Permission)
+	}
+	if envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() {
+		localIn := in
+		localIn.EnvID = types.LocalDockerEnvironmentID
+		if !GitOpsSyncPermitted(ps, localIn) {
+			return huma.Error403Forbidden("permission denied: " + in.Permission)
+		}
 	}
 	return nil
 }

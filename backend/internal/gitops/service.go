@@ -369,8 +369,12 @@ func (s *GitOpsSyncService) registerSyncJob(ctx context.Context, syncID, environ
 			if !s.sync.Unchanged(runCtx, syncRecord) {
 				return ""
 			}
-			if _, driftErr := s.checkDrift(runCtx, syncRecord); driftErr != nil {
-				slog.WarnContext(runCtx, "Failed to check GitOps drift", "syncId", syncID, "error", driftErr)
+			scopedCtx, targetErr := s.withEnvironmentTarget(runCtx, environmentID)
+			if targetErr != nil {
+				return targetErr.Error()
+			}
+			if _, driftErr := s.checkDrift(scopedCtx, syncRecord); driftErr != nil {
+				slog.WarnContext(scopedCtx, "Failed to check GitOps drift", "syncId", syncID, "error", driftErr)
 			}
 			return "Branch " + syncRecord.Branch + " is unchanged at " + kit.FromPtr(syncRecord.LastSyncCommit)
 		},
@@ -423,18 +427,31 @@ func (s *GitOpsSyncService) GetSyncsPaginated(ctx context.Context, environmentID
 	var syncs []projectInternal.GitOpsSync
 	q := s.db.WithContext(ctx).Model(&projectInternal.GitOpsSync{}).
 		Where("environment_id = ?", environmentID)
-	if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.Allows(authz.PermGitOpsList, environmentID) {
-		syncIDs := ps.ResourceIDs(authz.PermGitOpsList, environmentID, authz.ResourceTypeGitOps)
-		projectIDs := ps.ResourceIDs(authz.PermGitOpsList, environmentID, authz.ResourceTypeProject)
-		switch {
-		case len(syncIDs) > 0 && len(projectIDs) > 0:
-			q = q.Where("id IN ? OR project_id IN ?", syncIDs, projectIDs)
-		case len(syncIDs) > 0:
-			q = q.Where("id IN ?", syncIDs)
-		case len(projectIDs) > 0:
-			q = q.Where("project_id IN ?", projectIDs)
-		default:
-			return []types.GitOpsSync{}, pagination.BuildResponse(0, 0, params), types.GitOpsSyncCounts{}, nil
+	if ps, ok := middleware.PermissionsFromContext(ctx); ok {
+		needEnvFilter := !ps.Allows(authz.PermGitOpsList, environmentID)
+		needLocalFilter := envcontext.IsDockerHostTarget(ctx) && !ps.IsGlobalAdmin() && !ps.Allows(authz.PermGitOpsList, types.LocalDockerEnvironmentID)
+		if needEnvFilter || needLocalFilter {
+			applyScope := func(scopeEnv string) bool {
+				syncIDs := ps.ResourceIDs(authz.PermGitOpsList, scopeEnv, authz.ResourceTypeGitOps)
+				projectIDs := ps.ResourceIDs(authz.PermGitOpsList, scopeEnv, authz.ResourceTypeProject)
+				switch {
+				case len(syncIDs) > 0 && len(projectIDs) > 0:
+					q = q.Where("(id IN ? OR project_id IN ?)", syncIDs, projectIDs)
+				case len(syncIDs) > 0:
+					q = q.Where("id IN ?", syncIDs)
+				case len(projectIDs) > 0:
+					q = q.Where("project_id IN ?", projectIDs)
+				default:
+					return false
+				}
+				return true
+			}
+			if needEnvFilter && !applyScope(environmentID) {
+				return []types.GitOpsSync{}, pagination.BuildResponse(0, 0, params), types.GitOpsSyncCounts{}, nil
+			}
+			if needLocalFilter && !applyScope(types.LocalDockerEnvironmentID) {
+				return []types.GitOpsSync{}, pagination.BuildResponse(0, 0, params), types.GitOpsSyncCounts{}, nil
+			}
 		}
 	}
 
@@ -613,13 +630,8 @@ func (s *GitOpsSyncService) CreateSync(ctx context.Context, environmentID string
 	if err := validateSwarmStackName(change.Request.TargetType, cmp.Or(change.Request.ProjectName, change.Request.Name)); err != nil {
 		return nil, err
 	}
-	if envcontext.IsDockerHostTarget(ctx) {
-		if projectID := strings.TrimSpace(kit.FromPtr(change.Request.ProjectID)); projectID != "" {
-			if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() &&
-				!ps.AllowsResource(authz.PermProjectsUpdate, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, projectID) {
-				return nil, common.Classify(common.ErrForbidden, errors.New("permission denied: "+authz.PermProjectsUpdate))
-			}
-		}
+	if authErr := authorizeSyncProjectLink(ctx, environmentID, mode, kit.FromPtr(change.Request.ProjectID)); authErr != nil {
+		return nil, authErr
 	}
 
 	repo, err := s.repoService.GetRepositoryByID(ctx, change.Request.RepositoryID)
@@ -1046,6 +1058,30 @@ func (s *GitOpsSyncService) DeleteSync(ctx context.Context, environmentID, id st
 	return nil
 }
 
+func authorizeSyncProjectLink(ctx context.Context, environmentID, mode, rawProjectID string) error {
+	projectID := strings.TrimSpace(rawProjectID)
+	if projectID == "" {
+		return nil
+	}
+	ps, ok := middleware.PermissionsFromContext(ctx)
+	if !ok || ps.IsGlobalAdmin() {
+		return nil
+	}
+	requiredPerms := []string{authz.PermProjectsUpdate}
+	if slices.Contains(projectInternal.GitOpsPushModes, mode) {
+		requiredPerms = append(requiredPerms, authz.PermProjectsRead)
+	}
+	for _, perm := range requiredPerms {
+		if !ps.AllowsResource(perm, environmentID, authz.ResourceTypeProject, projectID) {
+			return common.Classify(common.ErrForbidden, errors.New("permission denied: "+perm))
+		}
+		if envcontext.IsDockerHostTarget(ctx) && !ps.AllowsResource(perm, types.LocalDockerEnvironmentID, authz.ResourceTypeProject, projectID) {
+			return common.Classify(common.ErrForbidden, errors.New("permission denied: "+perm))
+		}
+	}
+	return nil
+}
+
 func (s *GitOpsSyncService) withEnvironmentTarget(ctx context.Context, environmentID string) (context.Context, error) {
 	environmentID = strings.TrimSpace(environmentID)
 	if environmentID == "" || environmentID == types.LocalDockerEnvironmentID {
@@ -1064,6 +1100,9 @@ func (s *GitOpsSyncService) withEnvironmentTarget(ctx context.Context, environme
 		Where("id = ?", environmentID).
 		Take(&row).Error
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, common.Classify(common.ErrNotFound, fmt.Errorf("environment %s not found for GitOps sync", environmentID))
+		}
 		return nil, common.Classify(common.ErrUnavailable, fmt.Errorf("failed to resolve environment %s for GitOps sync: %w", environmentID, err))
 	}
 	dockerHost := strings.TrimSpace(kit.FromPtr(row.DockerHost))
