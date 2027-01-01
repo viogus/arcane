@@ -1,13 +1,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { RoleBody } from '@getarcaneapp/types';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { roleService } from '#lib/services/role-service.js';
-	import type { RoleCreate } from '#lib/types/ui/role.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -20,7 +20,7 @@
 
 	async function handleClone() {
 		isLoading = true;
-		const clonePayload: RoleCreate = {
+		const clonePayload: RoleBody = {
 			name: `${data.role.name} (copy)`,
 			description: data.role.description,
 			permissions: [...data.role.permissions]

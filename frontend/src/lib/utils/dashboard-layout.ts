@@ -1,20 +1,20 @@
 import { goto } from '$app/navigation';
 import { resolve } from '$app/paths';
+import type {
+	DashboardWidgetConfig,
+	DashboardWidgetLayout,
+	EnvironmentRef,
+	UserPreferences
+} from '@getarcaneapp/types';
 import { toast } from 'svelte-sonner';
 
 import type { ActionButton } from '#lib/components/action-button-group/types.js';
 import { PinOnIcon } from '#lib/icons/index.js';
 import { m } from '#lib/paraglide/messages.js';
-import { environmentStore, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
+import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 import userStore from '#lib/stores/user-store.svelte.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 import type { DashboardWidgetType } from '#lib/types/ui/user.js';
-import type {
-	DashboardResourceKind,
-	DashboardWidgetConfig,
-	DashboardWidgetLayout,
-	EnvironmentsBoardViewPref
-} from '#lib/types/user.js';
 import { ENVIRONMENT_FILTER, environmentFilterIds } from '#lib/utils/environments.js';
 import { saveUserPreferences } from '#lib/utils/user-preferences.js';
 
@@ -97,7 +97,7 @@ export interface EnvironmentsLayoutOptions {
 const ENVIRONMENTS_CARDS_MIN_H = 6;
 
 export function resolveEnvironmentsBoardView(
-	pref: EnvironmentsBoardViewPref,
+	pref: NonNullable<UserPreferences['dashboardEnvironmentsView']>,
 	environmentCount: number,
 	isMobile: boolean
 ): EnvironmentsBoardView {
@@ -107,7 +107,8 @@ export function resolveEnvironmentsBoardView(
 }
 
 function readPersistedEnvironmentsLayout(environmentCount: number): EnvironmentsLayoutOptions {
-	const pref: EnvironmentsBoardViewPref = userStore.current?.preferences?.dashboardEnvironmentsView ?? 'table';
+	const pref: NonNullable<UserPreferences['dashboardEnvironmentsView']> =
+		userStore.current?.preferences?.dashboardEnvironmentsView ?? 'table';
 	const isMobile = window.matchMedia('(max-width: 767px)').matches;
 	const hasTwoCardColumns = window.matchMedia('(width >= 80rem)').matches;
 	return {
@@ -237,7 +238,7 @@ export function createDashboardWidget(
 	title?: string
 ): DashboardWidgetInput {
 	const { defaultW, defaultH } = DASHBOARD_WIDGET_TYPES[type];
-	return { type, title, x: 0, y: 0, w: defaultW, h: defaultH, config };
+	return { id: '', type, title, x: 0, y: 0, w: defaultW, h: defaultH, config };
 }
 
 export interface PluginWidget {
@@ -313,7 +314,7 @@ export function pinDashboardAction(id: string, label: string, widget: () => Dash
 }
 
 export function pinViewAction(
-	resourceKind: DashboardResourceKind,
+	resourceKind: NonNullable<DashboardWidgetConfig['resourceKind']>,
 	request: SearchPaginationSortRequest,
 	environments: EnvironmentRef[]
 ): ActionButton {

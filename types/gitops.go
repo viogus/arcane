@@ -10,7 +10,7 @@ type (
 		ID              string    `json:"id"`
 		Name            string    `json:"name"`
 		Host            string    `json:"host"`
-		AuthType        string    `json:"authType"`
+		AuthType        string    `json:"authType" enum:"http,ssh"`
 		RepositoryCount int64     `json:"repositoryCount"`
 	}
 
@@ -70,18 +70,20 @@ type (
 		PreDeployExtraMounts   *string        `json:"preDeployExtraMounts,omitempty" doc:"Extra bind mounts for the pre-deploy runner, one src:target[:ro|:rw] per line, both paths absolute"`
 		LastSyncAt             *time.Time     `json:"lastSyncAt,omitempty" readOnly:"true"`
 		ProjectID              *string        `json:"projectId,omitempty" doc:"Existing project: required for a backup or bidirectional sync, optional for a deploy sync to adopt it; ignored on update"`
+		ParentSyncID           *string        `json:"parentSyncId,omitempty" readOnly:"true" doc:"Parent discovery sync that manages this sync"`
 
 		PreDeployRunnerImage *string `json:"preDeployRunnerImage,omitempty" doc:"Image that runs the pre-deploy script; empty uses the lifecycleDefaultRunnerImage setting"`
 
 		PreDeployScriptPath *string `json:"preDeployScriptPath,omitempty" doc:"Script run in a throwaway container before each deploy, relative to the project; needs lifecycleEnabled and syncDirectory"`
 		LastSyncCommit      *string `json:"lastSyncCommit,omitempty" readOnly:"true"`
 
-		SyncedFiles         *string    `json:"syncedFiles,omitempty" readOnly:"true"`
-		LastSyncError       *string    `json:"lastSyncError,omitempty" readOnly:"true"`
-		LastSyncStatus      *string    `json:"lastSyncStatus,omitempty" readOnly:"true"`
-		BackupFailureReason *string    `json:"backupFailureReason,omitempty" readOnly:"true"`
-		LastBackupAt        *time.Time `json:"lastBackupAt,omitempty" readOnly:"true"`
-		ProjectName         string     `json:"projectName" required:"false" doc:"Project or swarm stack name the sync deploys; defaults to name, or the project's name if projectId is set"`
+		SyncedFiles         *string `json:"syncedFiles,omitempty" readOnly:"true"`
+		LastSyncError       *string `json:"lastSyncError,omitempty" readOnly:"true"`
+		LastSyncStatus      *string `json:"lastSyncStatus,omitempty" readOnly:"true"`
+		BackupFailureReason *string `json:"backupFailureReason,omitempty" readOnly:"true" enum:"repository,auth,project_missing,snapshot,unreadable_files,limits,conflict,destination_occupied,push_rejected"`
+
+		LastBackupAt *time.Time `json:"lastBackupAt,omitempty" readOnly:"true"`
+		ProjectName  string     `json:"projectName" required:"false" doc:"Project or swarm stack name the sync deploys; defaults to name, or the project's name if projectId is set"`
 
 		PreDeployNetworkMode string `json:"preDeployNetworkMode" required:"false" doc:"Network mode of the pre-deploy runner: none (default), bridge, host or a network name"`
 		Name                 string `json:"name" required:"false" doc:"Display name of the sync; required on create"`
@@ -94,13 +96,16 @@ type (
 		Branch          string   `json:"branch" required:"false" doc:"Branch to sync from or back up to; required on create"`
 		ComposePath     string   `json:"composePath" required:"false" doc:"Compose file path in the repository; required for a deploy sync, set by Arcane for a backup or bidirectional sync"`
 		ID              string   `json:"id" readOnly:"true"`
-		TargetType      string   `json:"targetType" required:"false" doc:"What the sync deploys: project (default) or, for a deploy sync only, swarm_stack, which takes no projectId or pre-deploy script"`
-		Mode            string   `json:"mode" required:"false" doc:"deploy (default) applies the repository to the project, backup commits the project to it, bidirectional does both; ignored on update"`
-		BackupDirectory string   `json:"backupDirectory,omitempty" doc:"Repository directory for the project files, not the root; required for backup and bidirectional syncs only, ignored on update"`
+		TargetType      string   `json:"targetType" required:"false" doc:"What the sync deploys: project (default) or, for deploy/discover syncs, swarm_stack (no projectId or pre-deploy script)"`
+		Mode            string   `json:"mode" required:"false" enum:",deploy,backup,bidirectional,discover" doc:"deploy (default), backup, bidirectional, or discover (auto-discovery); ignored on update"`
+		BackupDirectory string   `json:"backupDirectory,omitempty" doc:"Repository directory for the project files, . for the root; required for backup and bidirectional syncs only, ignored on update"`
+		DiscoverPath    string   `json:"discoverPath,omitempty" doc:"Repository directory to scan for compose files; empty scans the repository root; discover syncs only"`
 		CommitMessage   string   `json:"commitMessage,omitempty" maxLength:"200" doc:"Pushed commit subject; {project} and {user} are replaced; empty uses the default; backup and bidirectional syncs only"`
-		BackupState     string   `json:"backupState,omitempty" readOnly:"true"`
+		BackupState     string   `json:"backupState,omitempty" readOnly:"true" enum:"never,pending,backing_up,backed_up,paused,failed,needs_attention"`
 		RedeployPolicy  string   `json:"redeployPolicy,omitempty" enum:",running,always,never" doc:"running (default); never: files only; always: even if stopped, manual/webhook even if unchanged"`
 		BackupPaths     []string `json:"backupPaths,omitempty" doc:"Project-relative files and directories included in the sync; backup and bidirectional syncs only"`
+		DiscoverInclude []string `json:"discoverInclude,omitempty" doc:"Relative path or glob patterns to include during discovery; discover syncs only"`
+		DiscoverExclude []string `json:"discoverExclude,omitempty" doc:"Relative path or glob patterns to exclude during discovery; discover syncs only"`
 
 		PreDeployTimeoutSec int `json:"preDeployTimeoutSec" required:"false" doc:"Pre-deploy script timeout in seconds, default 60; at least 1 and at most the lifecycleMaxTimeoutSec setting"`
 
@@ -117,6 +122,7 @@ type (
 		PullImageAfterSync bool `json:"pullImageAfterSync" required:"false" doc:"Pull the project images after a sync that changed files when no redeploy follows"`
 
 		RedeployAfterSync bool `json:"redeployAfterSync" required:"false" doc:"Shorthand for redeployPolicy \"always\" when redeployPolicy is omitted"`
+		DiscoverPrune     bool `json:"discoverPrune,omitempty" required:"false" doc:"Destroy managed projects or swarm stacks when their compose file is removed from the repository; discover syncs only"`
 		BackupOnSave      bool `json:"backupOnSave" required:"false" doc:"Run the sync when project files are saved in Arcane; defaults to true, backup and bidirectional syncs only"`
 		BackupPending     bool `json:"backupPending" readOnly:"true"`
 	}
@@ -128,6 +134,7 @@ type (
 		DeploySyncs        int `json:"deploySyncs"`
 		BackupSyncs        int `json:"backupSyncs"`
 		BidirectionalSyncs int `json:"bidirectionalSyncs"`
+		DiscoverSyncs      int `json:"discoverSyncs"`
 	}
 
 	GitOpsPreDeployConfigRequest struct {
@@ -156,7 +163,7 @@ type (
 	FileTreeNode struct {
 		Name     string           `json:"name"`
 		Path     string           `json:"path"`
-		Type     FileTreeNodeType `json:"type"`
+		Type     FileTreeNodeType `json:"type" enum:"file,directory"`
 		Children []FileTreeNode   `json:"children,omitempty"`
 
 		Size int64 `json:"size,omitempty"`
@@ -250,11 +257,11 @@ type (
 
 	GitOpsBackupFileChange struct {
 		Path   string `json:"path"`
-		Change string `json:"change"`
+		Change string `json:"change" enum:"added,modified,removed"`
 	}
 
 	GitOpsBackupPreview struct {
-		State        string                   `json:"state"`
+		State        string                   `json:"state" enum:"conflict,destination_occupied,clean,changes"`
 		RemoteCommit string                   `json:"remoteCommit,omitempty"`
 		Changes      []GitOpsBackupFileChange `json:"changes"`
 		Conflicts    []GitOpsBackupFileChange `json:"conflicts"`
@@ -292,6 +299,7 @@ const (
 	GitOpsSyncModeDeploy                                    = "deploy"
 	GitOpsSyncModeBackup                                    = "backup"
 	GitOpsSyncModeBidirectional                             = "bidirectional"
+	GitOpsSyncModeDiscover                                  = "discover"
 	GitOpsRedeployPolicyRunning                             = "running"
 	GitOpsRedeployPolicyAlways                              = "always"
 	GitOpsRedeployPolicyNever                               = "never"

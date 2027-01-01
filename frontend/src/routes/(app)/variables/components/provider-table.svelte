@@ -1,4 +1,7 @@
 <script lang="ts">
+	import type { Environment, Provider } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
 	import EnabledStatusCell from '#lib/components/arcane-table/cells/enabled-status-cell.svelte';
@@ -10,15 +13,11 @@
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { ApiKeyIcon, ClockIcon, EditIcon, GlobeIcon, RefreshIcon, VariableIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Environment } from '#lib/types/environment.js';
-	import type { Provider } from '#lib/types/provider.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { hasAnyPermission } from '#lib/utils/auth.js';
-	import { formatDateTime } from '#lib/utils/formatting.js';
 
 	import InjectedBadge from './injected-badge.svelte';
 	import ProviderIcon from './provider-icon.svelte';
@@ -144,7 +143,11 @@
 	<div class="flex flex-col">
 		<span class="text-sm tabular-nums">{item.lastKeyCount}</span>
 		{#if item.lastSkippedKeyCount > 0}
-			<span class="text-xs text-muted-foreground">{m.count_keys_skipped({ count: item.lastSkippedKeyCount })}</span>
+			<span class="text-xs text-muted-foreground">
+				{item.lastSkippedKeyCount === 1
+					? m.count_keys_skipped_one()
+					: m.count_keys_skipped({ count: item.lastSkippedKeyCount })}
+			</span>
 		{/if}
 	</div>
 {/snippet}
@@ -202,8 +205,8 @@
 			},
 			{
 				label: m.last_fetched(),
-				getValue: (item: Provider) =>
-					item.lastFetchedAt ? formatDateTime(item.lastFetchedAt) || item.lastFetchedAt : m.common_never(),
+				getValue: (item: Provider) => item.lastFetchedAt ?? '',
+				type: 'date' as const,
 				icon: ClockIcon,
 				iconVariant: 'gray' as const,
 				show: mobileFieldVisibility['lastFetchedAt'] ?? true

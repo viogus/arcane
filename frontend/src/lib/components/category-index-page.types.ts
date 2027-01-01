@@ -1,12 +1,5 @@
+import type { SettingMetadata } from '@getarcaneapp/types';
 import type { Component } from 'svelte';
-
-export interface CategoryMatchingItem {
-	key: string;
-	label: string;
-	type: string;
-	keywords?: string[];
-	description?: string;
-}
 
 export interface NormalizedCategory {
 	id: string;
@@ -14,7 +7,7 @@ export interface NormalizedCategory {
 	description: string;
 	icon: Component;
 	href: string;
-	matchingItems?: CategoryMatchingItem[];
+	matchingItems?: SettingMetadata[];
 }
 
 export interface CategoryGroup {

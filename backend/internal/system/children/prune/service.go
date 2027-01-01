@@ -593,7 +593,7 @@ func (s *Service) GetDiskUsage(ctx context.Context) (types.SystemDiskUsage, erro
 	if err != nil {
 		return types.SystemDiskUsage{}, err
 	}
-	images, err := s.selectPruneImages(req, usage, nil)
+	images, err := s.selectPruneImages(ctx, req, usage, nil)
 	if err != nil {
 		return types.SystemDiskUsage{}, err
 	}
@@ -669,7 +669,7 @@ func (s *Service) preparePrunePlan(ctx context.Context, req types.PruneAllReques
 		return prunePlan{}, err
 	}
 	selectedContainers, imageRefs, volumeRefs := pruneSelectedReferences(containers, usage)
-	images, err := s.selectPruneImages(req, usage, imageRefs)
+	images, err := s.selectPruneImages(ctx, req, usage, imageRefs)
 	if err != nil {
 		return prunePlan{}, err
 	}
@@ -723,7 +723,7 @@ func (s *Service) selectPruneContainers(req types.PruneAllRequest, usage mobyCli
 	return resources, nil
 }
 
-func (s *Service) selectPruneImages(req types.PruneAllRequest, usage mobyClient.DiskUsageResult, imageRefs map[string]int) ([]pruneResource, error) {
+func (s *Service) selectPruneImages(ctx context.Context, req types.PruneAllRequest, usage mobyClient.DiskUsageResult, imageRefs map[string]int) ([]pruneResource, error) {
 	if req.Images == nil || req.Images.Mode == types.PruneImageModeNone {
 		return nil, nil
 	}
@@ -733,7 +733,7 @@ func (s *Service) selectPruneImages(req types.PruneAllRequest, usage mobyClient.
 	}
 	var resources []pruneResource
 	for _, item := range usage.Images.Items {
-		if item.Containers > int64(imageRefs[item.ID]) || imageInternal.IsHelperImage(item.RepoTags) ||
+		if item.Containers > int64(imageRefs[item.ID]) || s.dockerService.KeepsOnPrune(ctx, item.RepoTags) ||
 			(req.Images.Mode == types.PruneImageModeDangling && len(item.RepoTags) > 0) ||
 			(!until.IsZero() && !time.Unix(item.Created, 0).Before(until)) {
 			continue
@@ -742,7 +742,7 @@ func (s *Service) selectPruneImages(req types.PruneAllRequest, usage mobyClient.
 			Kind:  "image",
 			ID:    item.ID,
 			Size:  kit.Ternary(item.SharedSize >= 0, item.Size-item.SharedSize, 0),
-			Names: slices.Clone(item.RepoTags),
+			Names: slices.DeleteFunc(slices.Concat(item.RepoTags, item.RepoDigests), func(ref string) bool { return ref == "<none>@<none>" }),
 		})
 	}
 	return resources, nil
@@ -1164,13 +1164,16 @@ func (s *Service) pruneResourceEligible(ctx context.Context, plan prunePlan, res
 		if inspectErr != nil {
 			return resource.Size, false, false, inspectErr
 		}
-		users, usersErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, cli *mobyClient.Client) ([]string, error) {
-			return docker.GetContainersUsingVolume(ctx, cli, resource.ID)
+		users, usersErr := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, cli *mobyClient.Client) (mobyClient.ContainerListResult, error) {
+			return cli.ContainerList(ctx, mobyClient.ContainerListOptions{
+				All:     true,
+				Filters: make(mobyClient.Filters).Add("volume", resource.ID),
+			})
 		})
 		if usersErr != nil {
 			return resource.Size, false, true, usersErr
 		}
-		return resource.Size, len(users) == 0 && !strings.EqualFold(inspected.Volume.Labels[selfcontainer.InternalResourceLabel], "true") &&
+		return resource.Size, len(docker.FilterContainersUsingVolume(users.Items, resource.ID)) == 0 && !strings.EqualFold(inspected.Volume.Labels[selfcontainer.InternalResourceLabel], "true") &&
 			!s.volumeService.BackupVolumeMatcher(ctx)(inspected.Volume.Name), true, nil
 	default:
 		return resource.Size, false, false, nil

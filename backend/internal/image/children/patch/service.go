@@ -10,14 +10,17 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
+	"github.com/docker/cli/cli/config/configfile"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -28,7 +31,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
-	"gorm.io/gorm"
 
 	mobyClient "github.com/moby/moby/client"
 
@@ -104,14 +106,16 @@ var (
 	scheduledPatchUser = types.Actor{Username: "System"}
 	// errPatchInterrupted fails a patch cut off mid-run; its record keeps the message so it never reruns.
 	errPatchInterrupted = errors.New("image patch was interrupted before its result was recorded; start a new patch")
+	errPatchStarted     = errors.New("image patch was already started")
 	// registryTransport traces platform-manifest lookups; ggcr adds its retry wrappers on top.
-	registryTransport = otelhttp.NewTransport(remote.DefaultTransport)
+	registryTransport = registry.GuardedTransport{Inner: otelhttp.NewTransport(remote.DefaultTransport)}
 )
 
 func NewService(p ServiceParams) *Service {
 	// Copa logs through the global logrus logger; route it into slog so its
 	// output follows Arcane's log format.
 	logging.InstallLogrusBridge()
+	registry.GuardDefaultTransport()
 
 	return &Service{
 		db:                   p.DB,
@@ -137,7 +141,7 @@ func (s *Service) PatchImage(ctx context.Context, envID, imageID string, opts ty
 		return nil, err
 	}
 	go func() { _ = run() }()
-	return new(record.ToDto()), nil
+	return new(patchToDTO(*record)), nil
 }
 
 // PatchTarget patches one scanned image and waits for the result. recordID keys
@@ -145,8 +149,11 @@ func (s *Service) PatchImage(ctx context.Context, envID, imageID string, opts ty
 func (s *Service) PatchTarget(ctx context.Context, target Target, recordID string, scan *types.VulnerabilityScanResult) (*types.PatchRecord, error) {
 	clean := false
 	if scan != nil {
-		var saved vulnerabilityInternal.VulnerabilityScanRecord
-		if err := s.db.WithContext(ctx).Where("id = ? AND status = ?", scan.ImageID, vulnerabilityInternal.ScanStatusCompleted).First(&saved).Error; err != nil {
+		saved, err := s.db.GetVulnerabilityScanState(ctx, scan.ImageID)
+		if err == nil && saved.Status != string(types.VulnerabilityScanStatusCompleted) {
+			err = sql.ErrNoRows
+		}
+		if err != nil {
 			return nil, fmt.Errorf("load upstream scan: %w", err)
 		}
 		if saved.FixableCount == nil || saved.ScanTime.Sub(scan.ScanTime).Abs() >= time.Millisecond {
@@ -157,10 +164,11 @@ func (s *Service) PatchTarget(ctx context.Context, target Target, recordID strin
 	output := kit.FromPtr(target.Previous).PatchedRef
 	tag := output[strings.LastIndex(output, ":")+1:]
 	record, run, err := s.startPatch(ctx, types.LocalDockerEnvironmentID, target.ImageID, patchRequest{
-		PatchOptions: types.PatchOptions{ScanID: target.ImageID, PatchedTag: tag},
-		source:       target.ImageName,
-		stage:        target.Refresh || target.Deploy,
-		clean:        clean,
+		ScanID:     target.ImageID,
+		PatchedTag: tag,
+		source:     target.ImageName,
+		stage:      target.Refresh || target.Deploy,
+		clean:      clean,
 	}, scheduledPatchUser, recordID)
 	if err != nil {
 		return nil, err
@@ -169,11 +177,51 @@ func (s *Service) PatchTarget(ctx context.Context, target Target, recordID strin
 		if runErr := run(); runErr != nil {
 			return nil, runErr
 		}
-		if err = s.db.WithContext(ctx).Where("id = ? AND status = ?", recordID, types.PatchStatusCompleted).First(record).Error; err != nil {
-			return nil, fmt.Errorf("load completed patch: %w", err)
+		completed, loadErr := s.db.GetImagePatch(ctx, recordID)
+		if loadErr == nil && completed.Status != string(types.PatchStatusCompleted) {
+			loadErr = sql.ErrNoRows
+		}
+		if loadErr != nil {
+			return nil, fmt.Errorf("load completed patch: %w", loadErr)
+		}
+		return new(patchToDTO(completed)), nil
+	}
+	return new(patchToDTO(*record)), nil
+}
+
+func (s *Service) loadPatchRecord(ctx context.Context, recordID string) (database.ImagePatch, error) {
+	if recordID == "" {
+		return database.ImagePatch{}, nil
+	}
+	existing, err := s.db.GetImagePatch(ctx, recordID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return database.ImagePatch{}, fmt.Errorf("failed to load image patch record: %w", err)
+	}
+	// A record still patching was cut off mid-run, so whether Copacetic already replaced its tag is unknown.
+	// Its failure keeps that message, so no later delivery runs the patch again either.
+	if existing.Status == string(types.PatchStatusPatching) {
+		if err = s.db.InTx(ctx, func(tx *database.Queries) error {
+			var loadErr error
+			existing, loadErr = tx.GetImagePatchForUpdate(ctx, recordID)
+			if loadErr != nil || existing.Status != string(types.PatchStatusPatching) {
+				return loadErr
+			}
+			return tx.FinishImagePatch(ctx, database.FinishImagePatchParams{ //exhaustruct:enforce
+				ID:              recordID,
+				Status:          string(types.PatchStatusFailed),
+				Error:           new(errPatchInterrupted.Error()),
+				PackagesUpdated: nil,
+				DurationMs:      new(int64(0)),
+				UpdatedAt:       new(time.Now().UTC()),
+			})
+		}); err != nil {
+			return database.ImagePatch{}, fmt.Errorf("failed to load image patch record: %w", err)
 		}
 	}
-	return new(record.ToDto()), nil
+	if existing.Status == string(types.PatchStatusPatching) || (existing.Status == string(types.PatchStatusFailed) && kit.FromPtr(existing.Error) == errPatchInterrupted.Error()) {
+		return database.ImagePatch{}, errPatchInterrupted
+	}
+	return existing, nil
 }
 
 // startPatch validates an image, records its patch as running, and returns the
@@ -184,24 +232,16 @@ func (s *Service) startPatch(
 	opts patchRequest,
 	user types.Actor,
 	recordID string,
-) (*ImagePatchRecord, func() error, error) {
+) (*database.ImagePatch, func() error, error) {
 	if envcontext.IsDockerHostTarget(ctx) {
 		return nil, nil, common.Classify(common.ErrBadRequest, errors.New("image patching is not supported for Docker host environments"))
 	}
-	var existing ImagePatchRecord
-	if recordID != "" {
-		if err := s.db.WithContext(ctx).Where("id = ?", recordID).Limit(1).Find(&existing).Error; err != nil {
-			return nil, nil, fmt.Errorf("failed to load image patch record: %w", err)
-		}
-		if existing.Status == string(types.PatchStatusCompleted) {
-			return &existing, nil, nil
-		}
-		// A record still patching was cut off mid-run, so whether Copacetic already replaced its tag is unknown.
-		// Its failure keeps that message, so no later delivery runs the patch again either.
-		if existing.Status == string(types.PatchStatusPatching) || kit.FromPtr(existing.Error) == errPatchInterrupted.Error() {
-			s.finishPatchRecord(ctx, &existing, types.PatchStatusFailed, errPatchInterrupted.Error(), nil, 0)
-			return nil, nil, errPatchInterrupted
-		}
+	existing, err := s.loadPatchRecord(ctx, recordID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if existing.Status == string(types.PatchStatusCompleted) {
+		return &existing, nil, nil
 	}
 
 	if storeErr := s.requireContainerdImageStore(ctx); storeErr != nil {
@@ -230,9 +270,9 @@ func (s *Service) startPatch(
 	if opts.ScanID != "" && opts.ScanID != imageInspect.ID {
 		return nil, nil, common.ErrPatchScanImageMismatch
 	}
-	var report vulnerabilityInternal.VulnerabilityReportRecord
+	var report string
 	if opts.ScanID != "" && !opts.clean {
-		if reportErr := s.db.WithContext(ctx).First(&report, "image_id = ?", opts.ScanID).Error; reportErr != nil || report.Data == "" {
+		if report, err = s.db.GetVulnerabilityReport(ctx, opts.ScanID); err != nil || report == "" {
 			return nil, nil, common.ErrPatchScanReportUnavailable
 		}
 	}
@@ -261,12 +301,9 @@ func (s *Service) startPatch(
 		originalDigest = ref.RegistryHost + "/" + ref.Repository + "@" + digests[0]
 	}
 
-	// Copa reads registry credentials from the docker config; refresh it before any registry lookups.
-	s.writeRegistryAuthConfig(ctx)
-
 	// Unless the all-platforms setting is on, pin update-all patches to this image's platform manifest so copa
 	// patches one platform and keeps the plain patched tag. Report-mode patches are always single-platform.
-	copaImageRef := func() string {
+	resolveCopaImageRef := func(ctx context.Context) string {
 		if opts.stage {
 			return originalDigest
 		}
@@ -278,7 +315,7 @@ func (s *Service) startPatch(
 			}), imageRef)
 		}
 		return imageRef
-	}()
+	}
 
 	// Each attempt gets its own activity, since a finished activity never reopens.
 	started, startErr := s.activityService.StartActivity(ctx, activityInternal.StartActivityRequest{
@@ -297,24 +334,41 @@ func (s *Service) startPatch(
 	activityID := kit.Ternary(startErr == nil, kit.FromPtr(started).ID, "")
 	runCtx := s.activityService.Track(ctx, activityID)
 
-	record, saveErr := func() (*ImagePatchRecord, error) {
+	now := time.Now().UTC()
+	record, saveErr := func() (*database.ImagePatch, error) {
 		if existing.ID == "" {
-			created := &ImagePatchRecord{
-				ID:              recordID,
+			created := &database.ImagePatch{
+				ID:              cmp.Or(recordID, uuid.New().String()),
 				EnvironmentID:   envID,
 				OriginalImageID: imageInspect.ID,
 				OriginalRef:     imageRef,
-				OriginalDigest:  originalDigest,
+				OriginalDigest:  &originalDigest,
 				PatchedRef:      patchedRef,
 				Mode:            string(mode),
 				Status:          string(types.PatchStatusPatching),
 				ActivityID:      kit.NonZeroPtr(activityID),
+				CreatedAt:       now,
+				UpdatedAt:       &now,
 			}
-			return created, s.db.WithContext(ctx).Create(created).Error
+			saved, createErr := s.db.CreateImagePatch(ctx, database.CreateImagePatchParams{ //exhaustruct:enforce
+				ID:              created.ID,
+				EnvironmentID:   created.EnvironmentID,
+				OriginalImageID: created.OriginalImageID,
+				OriginalRef:     created.OriginalRef,
+				OriginalDigest:  created.OriginalDigest,
+				PatchedRef:      created.PatchedRef,
+				Mode:            created.Mode,
+				ActivityID:      created.ActivityID,
+				CreatedAt:       created.CreatedAt,
+			})
+			if createErr == nil && saved == 0 {
+				createErr = errPatchStarted
+			}
+			return created, createErr
 		}
 		// A retried record runs again under this attempt's activity, without the earlier attempt's error.
-		retried := &ImagePatchRecord{ //exhaustruct:enforce
-			BaseModel:       existing.BaseModel,
+		retried := &database.ImagePatch{ //exhaustruct:enforce
+			ID:              existing.ID,
 			EnvironmentID:   existing.EnvironmentID,
 			OriginalImageID: existing.OriginalImageID,
 			OriginalRef:     existing.OriginalRef,
@@ -327,8 +381,19 @@ func (s *Service) startPatch(
 			Error:           nil,
 			ActivityID:      kit.NonZeroPtr(activityID),
 			DurationMs:      existing.DurationMs,
+			CreatedAt:       existing.CreatedAt,
+			UpdatedAt:       &now,
 		}
-		return retried, s.db.WithContext(ctx).Model(retried).Select("status", "error", "activity_id").Updates(retried).Error
+		saved, retryErr := s.db.RetryImagePatch(ctx, database.RetryImagePatchParams{ //exhaustruct:enforce
+			ID:               retried.ID,
+			ActivityID:       retried.ActivityID,
+			UpdatedAt:        retried.UpdatedAt,
+			InterruptedError: new(errPatchInterrupted.Error()),
+		})
+		if retryErr == nil && saved == 0 {
+			retryErr = errPatchStarted
+		}
+		return retried, retryErr
 	}()
 	if saveErr != nil {
 		// No worker will run, so settle the activity and release its cancel registration here.
@@ -337,8 +402,10 @@ func (s *Service) startPatch(
 		return nil, nil, saveErr
 	}
 
-	slog.InfoContext(ctx, "image patch queued", "environmentId", envID, "imageRef", imageRef, "patchedRef", patchedRef, "mode", mode, "patchTarget", copaImageRef)
-	return record, func() error { return s.runPatch(runCtx, record, opts, []byte(report.Data), copaImageRef, activityID) }, nil
+	slog.InfoContext(ctx, "image patch queued", "environmentId", envID, "imageRef", imageRef, "patchedRef", patchedRef, "mode", mode)
+	return record, func() error {
+		return s.runPatch(runCtx, record, opts, []byte(report), resolveCopaImageRef, activityID)
+	}, nil
 }
 
 func withDockerHostEnv(dockerHost string) (func(), error) {
@@ -359,7 +426,14 @@ func withDockerHostEnv(dockerHost string) (func(), error) {
 }
 
 // runPatch executes one recorded patch with Copacetic and settles its record and activity.
-func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts patchRequest, reportData []byte, copaImageRef, activityID string) (runErr error) {
+func (s *Service) runPatch(
+	ctx context.Context,
+	record *database.ImagePatch,
+	opts patchRequest,
+	reportData []byte,
+	resolveCopaImageRef func(context.Context) string,
+	activityID string,
+) (runErr error) {
 	ctx, span := otel.Tracer(logging.InstrumentationName).Start(ctx, "image.patch", trace.WithAttributes(
 		attribute.String("arcane.environment.id", record.EnvironmentID),
 		attribute.String("arcane.image.patch_id", record.ID),
@@ -370,7 +444,7 @@ func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts p
 	))
 	defer func() { logging.EndSpan(span, runErr) }()
 	fail := func(err error, durationMs int64) error {
-		s.finishPatchRecord(ctx, record, types.PatchStatusFailed, err.Error(), nil, durationMs)
+		_ = s.finishPatchRecord(ctx, record, types.PatchStatusFailed, err.Error(), nil, durationMs)
 		s.completePatchActivity(ctx, activityID, false, err.Error())
 		return err
 	}
@@ -399,6 +473,14 @@ func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts p
 		return fail(fmt.Errorf("failed to set DOCKER_HOST for image patching: %w", err), 0)
 	}
 	defer restoreDockerHost()
+	restoreRegistryAuth, err := s.loadRegistryAuth(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to prepare registry credentials for image patching", "error", err)
+	} else {
+		defer restoreRegistryAuth()
+	}
+	copaImageRef := resolveCopaImageRef(ctx)
+	slog.InfoContext(ctx, "image patch started", "imageRef", record.OriginalRef, "patchedRef", record.PatchedRef, "patchTarget", copaImageRef)
 
 	// Copa consumes the scan report as a file; materialize the stored report
 	// into a temp file for the duration of the run.
@@ -467,7 +549,7 @@ func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts p
 		if opts.clean {
 			return s.tag(ctx, record.OriginalImageID, output)
 		}
-		return copacetic.Patch(ctx, &copacetic.Options{
+		return copacetic.Patch(s.allowPlainHTTP(ctx, copaImageRef), &copacetic.Options{
 			Image:       copaImageRef,
 			Report:      reportPath,
 			PatchedTag:  output[strings.LastIndex(output, ":")+1:],
@@ -509,7 +591,11 @@ func (s *Service) runPatch(ctx context.Context, record *ImagePatchRecord, opts p
 		s.verifyPatchedImage(ctx, record, activityID)
 	}
 
-	s.finishPatchRecord(ctx, record, types.PatchStatusCompleted, "", opts.packagesUpdated(ctx, vexOutputPath), durationMs)
+	if finishErr := s.finishPatchRecord(ctx, record, types.PatchStatusCompleted, "", opts.packagesUpdated(ctx, vexOutputPath), durationMs); finishErr != nil {
+		finishErr = fmt.Errorf("image was patched, but its result could not be saved: %w", finishErr)
+		s.completePatchActivity(ctx, activityID, false, finishErr.Error())
+		return finishErr
+	}
 	slog.InfoContext(ctx, "image patch completed", "environmentId", record.EnvironmentID, "imageRef", record.OriginalRef, "patchedRef", record.PatchedRef, "durationMs", durationMs)
 	s.completePatchActivity(ctx, activityID, true, "")
 	return nil
@@ -538,7 +624,7 @@ func (opts patchRequest) packagesUpdated(ctx context.Context, path string) *int 
 
 // verifyPatchedImage warns when the expected tag is missing (copa may arch-suffix
 // multi-platform tags) and otherwise re-scans it to show whether the patch worked.
-func (s *Service) verifyPatchedImage(ctx context.Context, record *ImagePatchRecord, activityID string) {
+func (s *Service) verifyPatchedImage(ctx context.Context, record *database.ImagePatch, activityID string) {
 	if patchedInspect, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutImage, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		if common.HasDotSegment(record.PatchedRef) {
 			return mobyClient.ImageInspectResult{}, common.ErrDotSegmentReference
@@ -553,6 +639,15 @@ func (s *Service) verifyPatchedImage(ctx context.Context, record *ImagePatchReco
 			slog.WarnContext(ctx, "failed to start verification scan of patched image", "patchedRef", record.PatchedRef, "error", scanErr)
 		}
 	}
+}
+
+func (s *Service) allowPlainHTTP(ctx context.Context, imageRef string) context.Context {
+	ref, err := name.ParseReference(imageRef)
+	if err != nil {
+		return registry.AllowPlainHTTP(ctx, false)
+	}
+	auth, err := authn.DefaultKeychain.Resolve(ref.Context())
+	return registry.AllowPlainHTTP(ctx, (err == nil && auth == authn.Anonymous) || s.registryService.IsInsecureHost(ctx, ref.Context().RegistryStr()))
 }
 
 // platformPinnedRef resolves a tag reference to the manifest digest of
@@ -582,7 +677,7 @@ func (s *Service) platformPinnedRef(ctx context.Context, imageRef string, target
 			deadline, hasDeadline := ctx.Deadline()
 			budget := kit.Ternary(hasDeadline, time.Until(deadline), timeouts.DefaultRegistry)
 			mirrorCtx, cancel := context.WithTimeout(ctx, budget/time.Duration(len(endpoints)-i))
-			mirrorDesc, getErr := remote.Get(mirrorRef, remote.WithContext(mirrorCtx), remote.WithTransport(registryTransport))
+			mirrorDesc, getErr := remote.Get(mirrorRef, remote.WithContext(registry.AllowPlainHTTP(mirrorCtx, true)), remote.WithTransport(registryTransport))
 			cancel()
 			if getErr == nil {
 				desc = mirrorDesc
@@ -596,7 +691,7 @@ func (s *Service) platformPinnedRef(ctx context.Context, imageRef string, target
 		}
 	}
 	if desc == nil {
-		desc, err = remote.Get(ref, remote.WithContext(ctx), remote.WithTransport(registryTransport), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+		desc, err = remote.Get(ref, remote.WithContext(s.allowPlainHTTP(ctx, imageRef)), remote.WithTransport(registryTransport), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 		if err != nil {
 			return ""
 		}
@@ -645,97 +740,80 @@ func resolvePatchedRef(imageRef, patchedTag, suffix string) (string, error) {
 	return localName + ":" + tag, nil
 }
 
-// writeRegistryAuthConfig merges Arcane's registry credentials into the
-// docker config file copa reads for BuildKit registry auth. It only touches the
-// config when DOCKER_CONFIG is set, i.e. the deployment (normally Arcane's own
-// startup) owns that directory — a user's ~/.docker/config.json is never modified.
-func (s *Service) writeRegistryAuthConfig(ctx context.Context) {
+func (s *Service) loadRegistryAuth(ctx context.Context) (func(), error) {
+	previous := os.Getenv(configfile.DockerEnvConfigKey)
 	configDir := strings.TrimSpace(os.Getenv("DOCKER_CONFIG"))
 	if configDir == "" {
-		return
+		return func() {}, nil
 	}
 
 	authConfigs, err := s.registryService.GetAllRegistryAuthConfigs(ctx)
 	if err != nil {
-		slog.WarnContext(ctx, "failed to load registry credentials for image patching", "error", err)
-		return
+		return nil, fmt.Errorf("load registry credentials: %w", err)
+	}
+	if dockerHub, ok := authConfigs[name.DefaultRegistry]; ok {
+		authConfigs[authn.DefaultAuthKey] = dockerHub
 	}
 	arcaneConfig, err := vuln.BuildDockerConfigJSON(authConfigs)
-	if err != nil || len(arcaneConfig) == 0 {
-		return
+	if err != nil {
+		return nil, fmt.Errorf("encode registry credentials: %w", err)
+	}
+	if len(arcaneConfig) == 0 {
+		return func() {}, nil
 	}
 
-	var arcane struct {
+	var merged struct {
 		Auths map[string]jsontext.Value `json:"auths"`
 	}
-	if unmarshalErr := json.Unmarshal(arcaneConfig, &arcane); unmarshalErr != nil {
-		return
+	for _, config := range []string{string(arcaneConfig), previous} {
+		if strings.TrimSpace(config) == "" {
+			continue
+		}
+		if decodeErr := json.Unmarshal([]byte(config), &merged); decodeErr != nil {
+			return nil, fmt.Errorf("decode registry credentials: %w", decodeErr)
+		}
+	}
+	payload, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("encode registry credentials: %w", err)
 	}
 
 	if mkdirAllErr := (acfs.Root{Path: filepath.Dir(configDir)}).MkdirAll(ctx, "/"+filepath.Base(configDir), 0o700); mkdirAllErr != nil {
-		slog.WarnContext(ctx, "failed to create docker config directory for image patching", "path", configDir, "error", mkdirAllErr)
-		return
+		return nil, fmt.Errorf("create docker config directory: %w", mkdirAllErr)
+	}
+	writeErr := (acfs.Root{Path: configDir}).Write(ctx, "/config.json", []byte("{}"), acfs.WriteOptions{Mode: 0o600, Exclusive: true})
+	if writeErr != nil && !errors.Is(writeErr, acfs.ErrAlreadyExists) {
+		return nil, fmt.Errorf("create docker config: %w", writeErr)
 	}
 
-	merged := map[string]jsontext.Value{}
-	if existing, readFileErr := (acfs.Root{Path: configDir}).ReadFile(ctx, "/config.json"); readFileErr == nil {
-		if decodeExistingConfigErr := json.Unmarshal(existing, &merged); decodeExistingConfigErr != nil {
-			slog.WarnContext(ctx, "existing docker config is not valid JSON; leaving it untouched", "path", configDir, "error", decodeExistingConfigErr)
-			return
-		}
+	if setErr := os.Setenv(configfile.DockerEnvConfigKey, string(payload)); setErr != nil {
+		return nil, fmt.Errorf("set registry credentials: %w", setErr)
 	}
-
-	auths := map[string]jsontext.Value{}
-	if raw, ok := merged["auths"]; ok {
-		if decodeAuthConfigErr := json.Unmarshal(raw, &auths); decodeAuthConfigErr != nil {
-			auths = map[string]jsontext.Value{}
-		}
-	}
-	maps.Copy(auths, arcane.Auths)
-	authsRaw, err := json.Marshal(auths)
-	if err != nil {
-		return
-	}
-	merged["auths"] = authsRaw
-
-	payload, err := json.Marshal(merged)
-	if err != nil {
-		return
-	}
-	if writeErr := (acfs.Root{Path: configDir}).Write(ctx, "/config.json", payload, acfs.WriteOptions{Mode: 0o600}); writeErr != nil {
-		slog.WarnContext(ctx, "failed to write docker config for image patching", "path", configDir, "error", writeErr)
-	}
+	return func() { _ = os.Setenv(configfile.DockerEnvConfigKey, previous) }, nil
 }
 
-func (s *Service) finishPatchRecord(ctx context.Context, record *ImagePatchRecord, status types.PatchStatus, errMessage string, packagesUpdated *int, durationMs int64) {
-	updates := map[string]any{
-		"status":      string(status),
-		"duration_ms": durationMs,
-	}
-	if errMessage != "" {
-		updates["error"] = errMessage
-	}
-	if packagesUpdated != nil {
-		updates["packages_updated"] = *packagesUpdated
-	}
+func (s *Service) finishPatchRecord(ctx context.Context, record *database.ImagePatch, status types.PatchStatus, errMessage string, packagesUpdated *int, durationMs int64) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := s.db.WithContext(writeCtx).
-		Model(&ImagePatchRecord{}).
-		Where("id = ?", record.ID).
-		Updates(updates).Error; err != nil {
+	if err := s.db.FinishImagePatch(writeCtx, database.FinishImagePatchParams{ //exhaustruct:enforce
+		ID:              record.ID,
+		Status:          string(status),
+		Error:           kit.NonZeroPtr(errMessage),
+		PackagesUpdated: packagesUpdated,
+		DurationMs:      &durationMs,
+		UpdatedAt:       new(time.Now().UTC()),
+	}); err != nil {
 		slog.WarnContext(ctx, "failed to update image patch record", "error", err, "patchId", record.ID)
+		return err
 	}
+	return nil
 }
 
 func (s *Service) RecoverInterruptedPatches(ctx context.Context) error {
-	if err := s.db.WithContext(ctx).
-		Model(&ImagePatchRecord{}).
-		Where("status = ?", string(types.PatchStatusPatching)).
-		Updates(map[string]any{
-			"status": string(types.PatchStatusFailed),
-			"error":  errPatchInterrupted.Error(),
-		}).Error; err != nil {
+	if err := s.db.FailInterruptedImagePatches(ctx, database.FailInterruptedImagePatchesParams{
+		Error:     new(errPatchInterrupted.Error()),
+		UpdatedAt: new(time.Now().UTC()),
+	}); err != nil {
 		return fmt.Errorf("failed to fail interrupted image patches: %w", err)
 	}
 	return nil
@@ -748,53 +826,53 @@ func (s *Service) PruneHistory(ctx context.Context, retentionDays int) (int64, e
 	if retentionDays <= 0 {
 		return 0, nil
 	}
-	result := s.db.WithContext(ctx).
-		Where("status IN ?", []string{string(types.PatchStatusCompleted), string(types.PatchStatusFailed)}).
-		Where("COALESCE(updated_at, created_at) < ?", time.Now().Add(-time.Duration(retentionDays)*24*time.Hour)).
-		Where(`EXISTS (SELECT 1 FROM image_patches newer WHERE newer.environment_id = image_patches.environment_id
-			AND newer.original_image_id = image_patches.original_image_id
-			AND (newer.created_at > image_patches.created_at OR (newer.created_at = image_patches.created_at AND newer.id < image_patches.id)))`).
-		Where(`(image_patches.status <> @completed OR (EXISTS (SELECT 1 FROM image_patches newer WHERE newer.environment_id = image_patches.environment_id
-			AND newer.patched_ref = image_patches.patched_ref AND newer.status = @completed
-			AND (newer.created_at > image_patches.created_at OR (newer.created_at = image_patches.created_at AND newer.id < image_patches.id)))
-			AND EXISTS (SELECT 1 FROM image_patches newer WHERE newer.environment_id = image_patches.environment_id
-			AND newer.original_image_id = image_patches.original_image_id AND newer.status = @completed
-			AND (newer.created_at > image_patches.created_at OR (newer.created_at = image_patches.created_at AND newer.id < image_patches.id)))))`,
-			sql.Named("completed", string(types.PatchStatusCompleted))).
-		Delete(&ImagePatchRecord{})
-	if result.Error != nil {
-		return 0, fmt.Errorf("failed to prune image patch history: %w", result.Error)
+	deleted, err := s.db.DeleteImagePatchesBefore(ctx, new(time.Now().UTC().Add(-time.Duration(retentionDays)*24*time.Hour)))
+	if err != nil {
+		return 0, fmt.Errorf("failed to prune image patch history: %w", err)
 	}
-	return result.RowsAffected, nil
+	return deleted, nil
 }
 
 // ListPatches returns the paginated patch history for an environment.
 func (s *Service) ListPatches(ctx context.Context, envID string, params pagination.QueryParams) ([]types.PatchRecord, pagination.Response, error) {
-	var records []ImagePatchRecord
-	q := s.db.WithContext(ctx).Model(&ImagePatchRecord{}).Where("environment_id = ?", envID)
-
+	var search *string
 	if term := strings.TrimSpace(params.Search); term != "" {
-		searchPattern := "%" + term + "%"
-		q = q.Where("original_ref LIKE ? OR patched_ref LIKE ?", searchPattern, searchPattern)
+		search = new("%" + term + "%")
 	}
-	q = pagination.ApplyFilter(q, "status", params.Filters["status"])
+	statuses := pagination.FilterValues(params.Filters["status"])
 
-	paginationResp, err := pagination.PaginateAndSortDB(pagination.QueryParams{ //exhaustruct:enforce
-		SearchQuery: params.SearchQuery,
-		SortParams: pagination.SortParams{ //exhaustruct:enforce
-			Sort:  cmp.Or(params.Sort, "createdAt"),
-			Order: params.Order,
-		},
-		Params:  params.Params,
-		Filters: params.Filters,
-	}, q, &records)
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		var err error
+		if totalItems, err = s.db.CountImagePatches(ctx, database.CountImagePatchesParams{ //exhaustruct:enforce
+			EnvironmentID: envID,
+			Search:        search,
+			Statuses:      statuses,
+		}); err != nil {
+			return nil, pagination.Response{}, fmt.Errorf("failed to paginate image patches: %w", err)
+		}
+	}
+
+	sort := cmp.Or(params.Sort, "createdAt")
+	sort = strings.ToLower(sort[:1]) + sort[1:]
+	offset, limit := params.OffsetLimit()
+	records, err := s.db.ListImagePatches(ctx, database.ListImagePatchesParams{ //exhaustruct:enforce
+		EnvironmentID: envID,
+		Search:        search,
+		Statuses:      statuses,
+		SortDesc:      kit.Ternary(params.Order == pagination.SortDesc, sort, ""),
+		SortAsc:       kit.Ternary(params.Order == pagination.SortDesc, "", sort),
+		PageSize:      kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart:     int64(offset),
+	})
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to paginate image patches: %w", err)
 	}
+	records, paginationResp := pagination.Page(params.Params, records, totalItems)
 
 	dtos := make([]types.PatchRecord, 0, len(records))
-	for i := range records {
-		dtos = append(dtos, records[i].ToDto())
+	for _, record := range records {
+		dtos = append(dtos, patchToDTO(record))
 	}
 	return dtos, paginationResp, nil
 }
@@ -802,18 +880,14 @@ func (s *Service) ListPatches(ctx context.Context, envID string, params paginati
 // PatchedRefs returns every name a completed patch output can be scanned under
 // (normalized and familiar), used to keep patch outputs from being patched again.
 func (s *Service) PatchedRefs(ctx context.Context, envID string) (map[string]struct{}, error) {
-	var outputs []string
-	if err := s.db.WithContext(ctx).
-		Model(&ImagePatchRecord{}).
-		Where("environment_id = ? AND status = ?", envID, string(types.PatchStatusCompleted)).
-		Distinct().
-		Pluck("patched_ref", &outputs).Error; err != nil {
+	outputs, err := s.db.ListCompletedPatchRefs(ctx, envID)
+	if err != nil {
 		return nil, fmt.Errorf("failed to list patched image refs: %w", err)
 	}
 	set := make(map[string]struct{}, len(outputs)*2)
 	for _, ref := range outputs {
 		set[ref] = struct{}{}
-		if named, err := reference.ParseNormalizedNamed(ref); err == nil {
+		if named, parseErr := reference.ParseNormalizedNamed(ref); parseErr == nil {
 			set[reference.FamiliarString(named)] = struct{}{}
 		}
 	}
@@ -842,32 +916,15 @@ func (s *Service) AggregatePatchTargets(ctx context.Context, params pagination.Q
 	return result, nil
 }
 
-// A refreshed tag can leave older scan records behind until image cleanup.
-func (s *Service) currentSourceScans(ctx context.Context) *gorm.DB {
-	latest := s.db.Model(&vulnerabilityInternal.VulnerabilityScanRecord{}).
-		Select("id, ROW_NUMBER() OVER (PARTITION BY image_name ORDER BY scan_time DESC, id DESC) AS position")
-	return s.db.WithContext(ctx).Model(&vulnerabilityInternal.VulnerabilityScanRecord{}).
-		Where("id IN (?)", s.db.Table("(?) AS ranked", latest).Select("id").Where("position = 1")).
-		Where("status = ?", vulnerabilityInternal.ScanStatusCompleted).
-		Where("id IN (?)", s.db.Model(&vulnerabilityInternal.VulnerabilityReportRecord{}).Select("image_id")).
-		Where("image_name NOT LIKE 'sha256:%' AND image_name NOT LIKE '%<none>%' AND image_name <> id").
-		Where("image_name NOT LIKE '%:arcane-stage-%' AND image_name NOT LIKE 'arcane-rollback:%' AND image_name NOT LIKE '%:arcane-rollback-%'")
-}
-
 func (s *Service) hasDockerHostEnvironments(ctx context.Context) bool {
 	if s.db == nil {
 		return false
 	}
-	var exists int
-	if err := s.db.WithContext(ctx).
-		Table("environments").
-		Select("1").
-		Where("docker_host IS NOT NULL AND docker_host <> ''").
-		Limit(1).
-		Take(&exists).Error; err != nil {
-		return false
+	has, err := s.db.HasDockerHostEnvironments(ctx)
+	if err != nil {
+		return true
 	}
-	return exists == 1
+	return has
 }
 
 // ListPatchTargets returns scanned images with their fixable-vulnerability
@@ -887,16 +944,8 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 	}
 	excludedNames := slices.Collect(maps.Keys(patchedRefs))
 
-	// Only list images that are actionable (fixable vulnerabilities) or carry
-	// patch history, scoped to images present on the target daemon.
-	patchedImageIDs := s.db.Model(&ImagePatchRecord{}).
-		Distinct().
-		Select("original_image_id").
-		Where("environment_id = ?", envID)
-	q := s.currentSourceScans(ctx).Select("id", "image_name", "fixable_count", "total_count", "scan_time").
-		Where("(fixable_count > 0 OR id IN (?))", patchedImageIDs)
-	images, listErr := s.dockerService.ListImages(ctx)
-	if listErr != nil {
+	var daemonImageIDs database.IDs
+	if images, listErr := s.dockerService.ListImages(ctx); listErr != nil {
 		if s.hasDockerHostEnvironments(ctx) {
 			return []types.PatchTarget{}, pagination.Response{}, nil
 		}
@@ -904,30 +953,46 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 		if len(images) == 0 {
 			return []types.PatchTarget{}, pagination.Response{}, nil
 		}
-		daemonImageIDs := make([]string, 0, len(images))
+		daemonImageIDs = make(database.IDs, 0, len(images))
 		for i := range images {
 			daemonImageIDs = append(daemonImageIDs, images[i].ID)
 		}
-		q = q.Where("id IN ?", daemonImageIDs)
 	}
-	if len(excludedNames) > 0 {
-		q = q.Where("image_name NOT IN ?", excludedNames)
-	}
-	q = pagination.ApplyLikeSearch(q, params.Search, "image_name LIKE ?")
 
-	var scans []vulnerabilityInternal.VulnerabilityScanRecord
-	paginationResp, err := pagination.PaginateAndSortDB(pagination.QueryParams{ //exhaustruct:enforce
-		SearchQuery: params.SearchQuery,
-		SortParams: pagination.SortParams{ //exhaustruct:enforce
-			Sort:  cmp.Or(params.Sort, "scanTime"),
-			Order: params.Order,
-		},
-		Params:  params.Params,
-		Filters: params.Filters,
-	}, q, &scans)
+	var search *string
+	if term := strings.TrimSpace(params.Search); term != "" {
+		search = new("%" + term + "%")
+	}
+
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		if totalItems, err = s.db.CountPatchTargets(ctx, database.CountPatchTargetsParams{ //exhaustruct:enforce
+			EnvironmentID:  envID,
+			ExcludedNames:  excludedNames,
+			DaemonImageIds: daemonImageIDs,
+			Search:         search,
+		}); err != nil {
+			return nil, pagination.Response{}, fmt.Errorf("failed to list patch targets: %w", err)
+		}
+	}
+
+	sort := cmp.Or(params.Sort, "scanTime")
+	sort = strings.ToLower(sort[:1]) + sort[1:]
+	offset, limit := params.OffsetLimit()
+	scans, err := s.db.ListPatchTargets(ctx, database.ListPatchTargetsParams{ //exhaustruct:enforce
+		EnvironmentID:  envID,
+		ExcludedNames:  excludedNames,
+		DaemonImageIds: daemonImageIDs,
+		Search:         search,
+		SortDesc:       kit.Ternary(params.Order == pagination.SortDesc, sort, ""),
+		SortAsc:        kit.Ternary(params.Order == pagination.SortDesc, "", sort),
+		PageSize:       kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart:      int64(offset),
+	})
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to list patch targets: %w", err)
 	}
+	scans, paginationResp := pagination.Page(params.Params, scans, totalItems)
 
 	if len(scans) == 0 {
 		return []types.PatchTarget{}, paginationResp, nil
@@ -961,24 +1026,41 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 		return nil, pagination.Response{}, err
 	}
 
+	images, imagesErr := s.dockerService.ListImages(ctx)
+	if imagesErr != nil {
+		slog.WarnContext(ctx, "failed to check for removed patched images", "error", imagesErr)
+	}
+	var localTags []string
+	for _, image := range images {
+		for _, tag := range image.RepoTags {
+			localTags = append(localTags, refs.NormalizeImageUpdateRef(tag)+"-")
+		}
+	}
+
 	targets := make([]types.PatchTarget, 0, len(scans))
 	for i := range scans {
 		scan := &scans[i]
+		latest := kit.FromPtr(lastPatchByImageID[scan.ID])
+		patchedTag := refs.NormalizeImageUpdateRef(latest.PatchedRef) + "-"
+		patchExists := slices.ContainsFunc(localTags, func(tag string) bool {
+			return strings.HasPrefix(tag, patchedTag)
+		})
 		targets = append(targets, types.PatchTarget{
 			ImageID:      scan.ID,
 			ImageRef:     scan.ImageName,
 			FixableCount: kit.FromPtr(scan.FixableCount),
 			TotalCount:   scan.TotalCount,
-			ScanTime:     scan.ScanTime,
+			ScanTime:     kit.FromPtr(scan.CompletedAt),
 			LocalOnly:    localOnly[i],
 			LastPatch: func() *types.PatchRecord {
 				lastPatch, ok := lastPatchByImageID[scan.ID]
 				if !ok {
 					return nil
 				}
-				return new(lastPatch.ToDto())
+				return new(patchToDTO(*lastPatch))
 			}(),
 			LastPatchScan: lastPatchScanByImageID[scan.ID],
+			PatchRemoved:  imagesErr == nil && latest.Status == string(types.PatchStatusCompleted) && !patchExists,
 		})
 	}
 
@@ -988,15 +1070,12 @@ func (s *Service) ListPatchTargets(ctx context.Context, envID string, params pag
 // latestPatchesByImage loads the most recent patch run per original
 // image in two batched queries, plus the scan of each completed patch's output
 // image so the original's row can show whether the patch worked.
-func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageIDs []string) (map[string]*ImagePatchRecord, map[string]*types.PatchScanSummary, error) {
-	var patchRows []ImagePatchRecord
-	latest := s.db.Model(&ImagePatchRecord{}).
-		Select("*, ROW_NUMBER() OVER (PARTITION BY original_image_id ORDER BY created_at DESC, id) AS position").
-		Where("environment_id = ? AND original_image_id IN ?", envID, imageIDs)
-	if err := s.db.WithContext(ctx).Table("(?) AS history", latest).Where("position = 1").Find(&patchRows).Error; err != nil {
+func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageIDs []string) (map[string]*database.ImagePatch, map[string]*types.PatchScanSummary, error) {
+	patchRows, err := s.db.ListLatestPatchesByImage(ctx, database.ListLatestPatchesByImageParams{EnvironmentID: envID, ImageIds: imageIDs})
+	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load latest image patches: %w", err)
 	}
-	lastPatchByImageID := make(map[string]*ImagePatchRecord, len(imageIDs))
+	lastPatchByImageID := make(map[string]*database.ImagePatch, len(imageIDs))
 	patchedNamesByImageID := make(map[string][]string, len(imageIDs))
 	var patchedNames []string
 	for i := range patchRows {
@@ -1006,7 +1085,7 @@ func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageI
 			continue
 		}
 		names := []string{row.PatchedRef}
-		if named, err := reference.ParseNormalizedNamed(row.PatchedRef); err == nil {
+		if named, parseErr := reference.ParseNormalizedNamed(row.PatchedRef); parseErr == nil {
 			names = append(names, reference.FamiliarString(named))
 		}
 		patchedNamesByImageID[row.OriginalImageID] = names
@@ -1017,22 +1096,18 @@ func (s *Service) latestPatchesByImage(ctx context.Context, envID string, imageI
 	if len(patchedNames) == 0 {
 		return lastPatchByImageID, lastPatchScanByImageID, nil
 	}
-	var patchScans []vulnerabilityInternal.VulnerabilityScanRecord
-	if err := s.db.WithContext(ctx).
-		Select("image_name", "status", "fixable_count", "total_count", "scan_time").
-		Where("image_name IN ?", patchedNames).
-		Order("scan_time DESC").
-		Find(&patchScans).Error; err != nil {
+	patchScans, err := s.db.ListScansByImageName(ctx, patchedNames)
+	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load patched image scans: %w", err)
 	}
-	latestScanByName := make(map[string]*vulnerabilityInternal.VulnerabilityScanRecord, len(patchScans))
+	latestScanByName := make(map[string]*database.ListScansByImageNameRow, len(patchScans))
 	for i := range patchScans {
 		if _, seen := latestScanByName[patchScans[i].ImageName]; !seen {
 			latestScanByName[patchScans[i].ImageName] = &patchScans[i]
 		}
 	}
 	for imageID, names := range patchedNamesByImageID {
-		var latest *vulnerabilityInternal.VulnerabilityScanRecord
+		var latest *database.ListScansByImageNameRow
 		for _, name := range names {
 			if candidate, ok := latestScanByName[name]; ok && (latest == nil || candidate.ScanTime.After(latest.ScanTime)) {
 				latest = candidate
@@ -1059,17 +1134,9 @@ func (s *Service) Targets(ctx context.Context, envID string) ([]Target, error) {
 	if storeErr := s.requireContainerdImageStore(ctx); storeErr != nil {
 		return nil, storeErr
 	}
-	recentPatch := s.db.Model(&ImagePatchRecord{}).
-		Select("1").
-		Where("environment_id = ? AND original_image_id = vulnerability_scans.id", envID).
-		Where("status IN ? AND created_at >= vulnerability_scans.scan_time", []types.PatchStatus{types.PatchStatusCompleted, types.PatchStatusPatching})
-	var scans []struct{ ID, ImageName string }
-	if scansErr := s.currentSourceScans(ctx).
-		Select("id", "image_name").
-		Where("fixable_count > 0").
-		Where("NOT EXISTS (?)", recentPatch).
-		Find(&scans).Error; scansErr != nil {
-		return nil, fmt.Errorf("failed to list vulnerability scans: %w", scansErr)
+	scans, err := s.db.ListScansToPatch(ctx, envID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list vulnerability scans: %w", err)
 	}
 	patchedRefs, err := s.PatchedRefs(ctx, envID)
 	if err != nil {

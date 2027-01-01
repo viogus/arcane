@@ -1,9 +1,10 @@
 <script lang="ts">
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
+	import type { Environment } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+
 	import { DownloadIcon, ResetIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Environment, EnvironmentStatus } from '#lib/types/environment.js';
 	import { formatDateTimeShort } from '#lib/utils/formatting.js';
 
 	import AgentHostDetails from './agent-host-details.svelte';
@@ -17,7 +18,7 @@
 		onGenerateEnrollmentToken
 	}: {
 		environment: Environment;
-		currentStatus: EnvironmentStatus;
+		currentStatus: Environment['status'];
 		showMTLSDownloads: boolean;
 		isGeneratingToken: boolean;
 		onGenerateEnrollmentToken: () => void;
@@ -62,6 +63,13 @@
 							</div>
 							{#if cert.commonName}
 								<div class="mt-1 font-mono text-xs break-all text-muted-foreground select-all">{cert.commonName}</div>
+							{/if}
+							{#if cert.daysRemaining !== undefined}
+								<div class="font-medium">
+									{cert.daysRemaining === 1
+										? m.environments_agent_mtls_certificate_days_remaining_one()
+										: m.environments_agent_mtls_certificate_days_remaining({ count: cert.daysRemaining })}
+								</div>
 							{/if}
 						</div>
 						{#if cert.expiresAt}

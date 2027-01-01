@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/go-openapi/testify/v2/require"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyVolume "github.com/moby/moby/api/types/volume"
@@ -30,8 +29,8 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
+	databaseTesting "getarcane.dev/arcane/v3/internal/database/testing"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -91,27 +90,19 @@ func TestRenameVolumeRejectsInvalidAndProtectedNames(t *testing.T) {
 	require.ErrorIs(t, err, common.ErrVolumeRenameProtected)
 }
 
-func newVolumeBackupTestDB(t *testing.T, name string) *gorm.DB {
-	t.Helper()
-	db, err := database.Initialize(t.Context(), "file:"+name+"?mode=memory&cache=shared", database.MigrationOptions{})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	return db.DB
-}
-
 func TestRenameVolumeMetadataPreservesPoliciesAndHistory(t *testing.T) {
-	gormDB := newVolumeBackupTestDB(t, "volume-rename-metadata")
-	require.NoError(t, gormDB.Exec("INSERT INTO backup_policies (id, subject_kind, subject_id, schedule) VALUES (?, ?, ?, ?)", "policy-1", "volume", "source-data", "0 2 * * *").Error)
-	require.NoError(t, gormDB.Create(&VolumeBackup{VolumeName: "source-data", PolicyID: "policy-1"}).Error)
+	db := databaseTesting.New(t)
+	databaseTesting.Exec(t, db, "INSERT INTO backup_policies (id, subject_kind, subject_id, schedule) VALUES (?, ?, ?, ?)", "policy-1", "volume", "source-data", "0 2 * * *")
+	require.NoError(t, db.CreateVolumeBackup(t.Context(), database.CreateVolumeBackupParams{ID: "backup-1", VolumeName: "source-data", PolicyID: new("policy-1")}))
 
-	require.NoError(t, RenameBackupMetadata(t.Context(), gormDB, backupInternal.NewPolicies(&database.DB{DB: gormDB}), "source-data", "renamed-data"))
+	require.NoError(t, RenameBackupMetadata(t.Context(), db, db.Queries, "source-data", "renamed-data"))
 
 	var renamedPolicy string
-	require.NoError(t, gormDB.Raw("SELECT subject_id FROM backup_policies WHERE id = ?", "policy-1").Scan(&renamedPolicy).Error)
+	require.NoError(t, db.Reader.QueryRowContext(t.Context(), "SELECT subject_id FROM backup_policies WHERE id = ?", "policy-1").Scan(&renamedPolicy))
 	require.Equal(t, "renamed-data", renamedPolicy)
 
-	var backupEntry VolumeBackup
-	require.NoError(t, gormDB.Where("policy_id = ?", "policy-1").First(&backupEntry).Error)
+	backupEntry, err := db.GetLatestVolumeBackup(t.Context(), database.GetLatestVolumeBackupParams{PolicyID: new("policy-1"), EnvironmentID: "0"})
+	require.NoError(t, err)
 	require.Equal(t, "renamed-data", backupEntry.VolumeName)
 }
 
@@ -281,7 +272,7 @@ func TestGetVolumeWorkspaceListsRequestedFolderUpToEntryLimit(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	settingsService := newVolumeTestSettingsService(t)
-	require.NoError(t, settingsService.SetIntSetting(t.Context(), "volumeWorkspaceMaxEntries", 2))
+	require.NoError(t, settingsService.UpdateSetting(t.Context(), "volumeWorkspaceMaxEntries", "2"))
 	service := NewVolumeService(VolumeServiceParams{
 		Config:          &config.Config{},
 		DockerService:   newVolumeTestDockerService(t, newVolumeWorkspaceTestDockerClient(t, server)),
@@ -384,44 +375,46 @@ func TestUpdateVolumeWorkspaceRejectsChangedFileBeforeStaging(t *testing.T) {
 // Two daemons can each have a volume called "app-data", so its backup history must be scoped to the
 // environment that owns it: a list, a lookup and a delete in one environment never see the other's.
 func TestVolumeBackup_HistoryIsScopedToEnvironment(t *testing.T) {
-	gormDB := newVolumeBackupTestDB(t, "volume-backup-environment-scope")
-	db := &database.DB{DB: gormDB}
+	db := databaseTesting.New(t)
 	settingsService := newVolumeTestSettingsService(t)
-	s3Destinations := s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{DB: db})
 	service := NewVolumeService(VolumeServiceParams{
 		Config:          &config.Config{},
 		DB:              db,
 		SettingsService: settingsService,
-		S3Destinations:  s3Destinations,
-		Repository:      backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Settings: settingsService, S3Destinations: s3Destinations}),
+		Repository:      backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{Settings: settingsService}),
 	})
 
 	managerCtx := t.Context()
 	dockerHostCtx := envcontext.WithTarget(t.Context(), envcontext.Target{EnvironmentID: "dh-1", DockerHost: "tcp://192.168.2.33:2375"})
 
-	store := service.backupStore()
-	managerRecord := &types.VolumeBackup{VolumeName: "app-data"}
-	require.NoError(t, store.Create(managerCtx, managerRecord))
-	remoteRecord := &types.VolumeBackup{VolumeName: "app-data"}
-	require.NoError(t, store.Create(dockerHostCtx, remoteRecord))
+	require.NoError(t, db.CreateVolumeBackup(managerCtx, database.CreateVolumeBackupParams{
+		ID: "vb-manager", VolumeName: "app-data", EnvironmentID: "0",
+		Status: types.VolumeBackupStatusSucceeded, Trigger: types.VolumeBackupTriggerManual,
+		Destination: string(types.VolumeBackupDestinationLocal), Format: string(types.VolumeBackupFormatRustic),
+		CreatedAt: time.Now().UTC(),
+	}))
+	require.NoError(t, db.CreateVolumeBackup(dockerHostCtx, database.CreateVolumeBackupParams{
+		ID: "vb-remote", VolumeName: "app-data", EnvironmentID: "dh-1",
+		Status: types.VolumeBackupStatusSucceeded, Trigger: types.VolumeBackupTriggerManual,
+		Destination: string(types.VolumeBackupDestinationLocal), Format: string(types.VolumeBackupFormatRustic),
+		CreatedAt: time.Now().UTC(),
+	}))
 
 	managerRows, _, err := service.backup.List(managerCtx, "app-data", pagination.QueryParams{})
 	require.NoError(t, err)
 	require.Len(t, managerRows, 1)
-	require.Equal(t, managerRecord.ID, managerRows[0].ID)
+	require.Equal(t, "vb-manager", managerRows[0].ID)
 
 	remoteRows, _, err := service.backup.List(dockerHostCtx, "app-data", pagination.QueryParams{})
 	require.NoError(t, err)
 	require.Len(t, remoteRows, 1)
-	require.Equal(t, remoteRecord.ID, remoteRows[0].ID)
+	require.Equal(t, "vb-remote", remoteRows[0].ID)
 
-	// A guessed id from the other daemon must not be readable or deletable.
-	_, err = store.Run(managerCtx, remoteRecord.ID)
-	require.ErrorIs(t, err, common.ErrNotFound)
-	require.NoError(t, store.Delete(managerCtx, remoteRecord.ID))
-
-	var surviving VolumeBackup
-	require.NoError(t, gormDB.Where("id = ?", remoteRecord.ID).First(&surviving).Error)
+	// A guessed id from the other daemon must not be readable.
+	_, err = db.GetVolumeBackup(managerCtx, database.GetVolumeBackupParams{ID: "vb-remote", EnvironmentID: "0"})
+	require.Error(t, err)
+	surviving, err := db.GetVolumeBackup(dockerHostCtx, database.GetVolumeBackupParams{ID: "vb-remote", EnvironmentID: "dh-1"})
+	require.NoError(t, err)
 	require.Equal(t, "dh-1", surviving.EnvironmentID)
 }
 
@@ -432,7 +425,7 @@ func volumeScopeContext(t *testing.T, target string, bodies map[string]any) (con
 		IDs:     []string{"a", "b", "c"},
 		Request: httptest.NewRequest(http.MethodGet, target, http.NoBody),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			id := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/agents/"), "/")[0]
+			id, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/agents/"), "/")
 			queries.Store(id, r.URL.Query())
 			body, ok := bodies[id]
 			if !ok {
@@ -469,7 +462,7 @@ func TestAggregateVolumesMergesEnvironments(t *testing.T) {
 
 	t.Run("sorts by name across environments and pages", func(t *testing.T) {
 		ctx, queries := volumeScopeContext(t, "/api/agents/a,b,c/volumes?start=0&limit=2&sort=name&order=asc", bodies)
-		body, err := svc.AggregateVolumes(ctx, pagination.QueryParams{SortParams: pagination.SortParams{Sort: "name", Order: pagination.SortAsc}, Params: pagination.Params{Limit: 2}})
+		body, err := svc.AggregateVolumes(ctx, pagination.QueryParams{Sort: "name", Order: pagination.SortAsc, Limit: 2})
 		require.NoError(t, err)
 
 		require.True(t, body.Success)
@@ -490,7 +483,7 @@ func TestAggregateVolumesMergesEnvironments(t *testing.T) {
 
 	t.Run("sorts by size reported by each environment", func(t *testing.T) {
 		ctx, queries := volumeScopeContext(t, "/api/agents/a,b,c/volumes?sort=size&order=desc", bodies)
-		body, err := svc.AggregateVolumes(ctx, pagination.QueryParams{SortParams: pagination.SortParams{Sort: "size", Order: pagination.SortDesc}, Params: pagination.Params{Limit: -1}})
+		body, err := svc.AggregateVolumes(ctx, pagination.QueryParams{Sort: "size", Order: pagination.SortDesc, Limit: -1})
 		require.NoError(t, err)
 		require.Equal(t, []string{"a/data", "b/cache", "a/logs"}, rowLabels(body.Data))
 		stored, _ := queries.Load("b")

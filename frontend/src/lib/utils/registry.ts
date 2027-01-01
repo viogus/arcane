@@ -1,5 +1,6 @@
+import type { ContainerRegistry } from '@getarcaneapp/types';
+
 import { m } from '#lib/paraglide/messages.js';
-import type { ContainerRegistry } from '#lib/types/containerregistry.js';
 
 type RegistryIdentity = Pick<ContainerRegistry, 'url' | 'host' | 'registryType'>;
 
@@ -32,8 +33,10 @@ function arcaneRegistryHost(registry: string): string {
 	return registry === 'docker.io' ? 'docker.io' : 'ghcr.io';
 }
 
-export function arcaneToolsImage(registry: string, version: string): string {
-	return `${arcaneRegistryHost(registry)}/getarcaneapp/tools:${version}`;
+export type HelperImage = 'tools' | 'rustic';
+
+export function arcaneHelperImage(image: HelperImage, registry: string, version: string): string {
+	return `${arcaneRegistryHost(registry)}/getarcaneapp/${image}:${version}`;
 }
 
 export function arcaneTrivyDbImages(registry: string): string[] {

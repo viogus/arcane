@@ -1,15 +1,13 @@
 <script lang="ts">
+	import type { Environment, OidcRoleMapping, OidcRoleMappingBody, Role } from '@getarcaneapp/types';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
 
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import RoleScopeSelects from '#lib/components/sheets/role-scope-selects.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Environment } from '#lib/types/environment.js';
-	import type { OidcRoleMapping, Role } from '#lib/types/role.js';
-	import type { OidcRoleMappingWritable } from '#lib/types/ui/role.js';
 	import { GLOBAL_ENVIRONMENT_OPTION_ID } from '#lib/utils/options.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
@@ -19,7 +17,7 @@
 		roles: Role[];
 		environments: Environment[];
 		isLoading: boolean;
-		onSubmit: (data: Required<Pick<OidcRoleMapping, OidcRoleMappingWritable>>) => void;
+		onSubmit: (data: Required<Pick<OidcRoleMapping, keyof OidcRoleMappingBody>>) => void;
 	};
 
 	let { open = $bindable(false), mappingToEdit, roles, environments, isLoading, onSubmit }: Props = $props();
@@ -59,7 +57,9 @@
 <ResponsiveDialog.Root
 	bind:open
 	variant="sheet"
-	title={isEditMode ? m.oidc_mappings_edit_title() : m.oidc_mappings_create_title()}
+	title={
+		isEditMode ? m.oidc_mappings_edit_title() : m.common_create_button({ resource: m.resource_oidc_mapping_cap() })
+	}
 	description={m.oidc_mappings_subtitle()}
 	contentClass="sm:max-w-125"
 >

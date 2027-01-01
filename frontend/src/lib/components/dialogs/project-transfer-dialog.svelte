@@ -17,29 +17,29 @@
 </script>
 
 <script lang="ts">
+	import type {
+		Project,
+		ProjectTransferCheck,
+		ProjectTransferPreflight,
+		ProjectTransferRequest,
+		ProjectTransferResource
+	} from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import LabeledSwitch from '#lib/components/form/labeled-switch.svelte';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { AlertIcon, CopyIcon, FolderMoveIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { projectService } from '#lib/services/project-service.js';
 	import { activityStore } from '#lib/stores/activity.store.svelte.js';
-	import type {
-		Project,
-		ProjectTransferCheck,
-		ProjectTransferMode,
-		ProjectTransferPreflight,
-		ProjectTransferResource
-	} from '#lib/types/project.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { createProjectNameSchema } from '#lib/utils/compose-flow.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -54,7 +54,7 @@
 		environmentId: string;
 	} = $props();
 
-	let mode = $state<ProjectTransferMode>('copy');
+	let mode = $state<ProjectTransferRequest['mode']>('copy');
 	let targetEnvironmentId = $state('');
 	let nameOverride = $state<string | null>(null);
 	let includeVolumesOverride = $state<boolean | null>(null);

@@ -46,17 +46,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module }}-
-
-      - name: Download modules
-        run: just deps install go
+          cache: true
+          cache-dependency-path: |
+            ${{ matrix.module }}/go.sum
+            just/test.just
 
       - name: Run unit tests
         uses: depot/tests-run-action@b4e1f0643e9f2f2f2c7173864f787163ae36e81e # v1.0.1
@@ -71,10 +64,6 @@ jobs:
           split-key: ${{ matrix.module }}
           command: GO_TEST_PACKAGES="$(cat)" just test ${{ matrix.module }}
           report-path: ${{ matrix.module }}/test-results/junit.xml
-
-      - name: Lint protobuf definitions
-        if: matrix.module == 'backend' && matrix.shard == 0
-        run: just lint proto
 
       - name: Upload coverage artifact
         if: always()
@@ -109,14 +98,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module.name }}/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-
+          cache: true
+          cache-dependency-path: |
+            ${{ matrix.module.name }}/go.sum
+            .golangci.yml
 
       - name: Run Golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
@@ -125,6 +110,40 @@ jobs:
           args: ${{ matrix.module.args }}
           working-directory: ${{ matrix.module.name }}
           only-new-issues: false
+
+  go-checks:
+    name: ${{ matrix.check.name }}
+    runs-on:
+      size: 2x8
+      image: g7r5wqb57k.registry.depot.dev/ci:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - name: Proto Linter
+            recipe: lint proto
+            cache: just/lint.just
+          - name: Frontend Types Check
+            recipe: generate types --check
+            cache: '*/go.sum'
+          - name: Windows Build
+            recipe: build single windows lint windows
+            cache: backend/go.sum
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          github-server-url: https://g7r5wqb57k.code.depot.dev
+          token: ${{ env.DEPOT_TOKEN }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: ${{ matrix.check.cache }}
+
+      - name: Run check
+        run: just ${{ matrix.check.recipe }}
 
   frontend-linter:
     name: Frontend Linter
@@ -145,7 +164,7 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
@@ -207,7 +226,7 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
@@ -219,7 +238,7 @@ jobs:
           configure-docker: true
 
       - name: Install E2E test dependencies
-        run: vp -C tests install
+        run: vp -C packages/tests install
 
       - name: Ensure test images are available
         retry: 2
@@ -228,7 +247,7 @@ jobs:
           export DOCKER_CONFIG="$(mktemp -d)"
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$DEPOT_TOKEN" | docker login g7r5wqb57k.registry.depot.dev --username x-token --password-stdin
-          version="$(vp -C tests exec node -p 'require("playwright/package.json").version')"
+          version="$(vp -C packages/tests exec node -p 'require("playwright/package.json").version')"
           for image in public.ecr.aws/nginx/nginx:stable-alpine public.ecr.aws/docker/library/busybox:1.37 getarcaneapp/tools:latest "$PLAYWRIGHT_DOCKER_IMAGE_REPOSITORY:v$version-noble"; do
             if ! docker image inspect "$image" > /dev/null 2>&1; then
               docker pull "$image"
@@ -239,7 +258,7 @@ jobs:
 
       - name: Run Playwright E2E tests
         timeout-minutes: 35
-        run: mkdir -p tests/.report && vp -C tests test run ${{ matrix.database.test_projects }}
+        run: mkdir -p packages/tests/.report && vp -C packages/tests test run ${{ matrix.database.test_projects }}
         env:
           COMPOSE_FILE: ${{ matrix.database.compose_file }}
           E2E_BASE_URL: http://localhost:${{ matrix.database.port }}
@@ -251,10 +270,10 @@ jobs:
         with:
           name: playwright-report-${{ matrix.database.name }}
           path: |
-            tests/.report
-            !tests/.report/auth/**
-            !tests/.report/bin/**
-            !tests/.report/cli/**
+            packages/tests/.report
+            !packages/tests/.report/auth/**
+            !packages/tests/.report/bin/**
+            !packages/tests/.report/cli/**
           include-hidden-files: true
           retention-days: 15
 
@@ -262,7 +281,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: depot/test-report-action@2ad5779840a9c63e884fa26f11d019768a27a941 # v1.0.1
         with:
-          path: tests/.report/*.xml
+          path: packages/tests/.report/*.xml
 
   cli-e2e-tests:
     name: CLI E2E Tests
@@ -288,7 +307,7 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
@@ -298,14 +317,8 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: cli/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-
+          cache: true
+          cache-dependency-path: cli/go.sum
 
       - name: Set up Depot CLI
         uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
@@ -313,10 +326,10 @@ jobs:
           configure-docker: true
 
       - name: Install Playwright test dependencies
-        run: vp -C tests install
+        run: vp -C packages/tests install
 
       - name: Run CLI E2E tests
-        run: mkdir -p tests/.report && vp -C tests test run --project=cli
+        run: mkdir -p packages/tests/.report && vp -C packages/tests test run --project=cli
         env:
           COMPOSE_FILE: setup/compose.yaml
           E2E_BASE_URL: http://localhost:3000
@@ -330,10 +343,10 @@ jobs:
         with:
           name: playwright-report-cli
           path: |
-            tests/.report
-            !tests/.report/auth/**
-            !tests/.report/bin/**
-            !tests/.report/cli/**
+            packages/tests/.report
+            !packages/tests/.report/auth/**
+            !packages/tests/.report/bin/**
+            !packages/tests/.report/cli/**
           include-hidden-files: true
           retention-days: 15
 
@@ -341,4 +354,4 @@ jobs:
         if: ${{ !cancelled() }}
         uses: depot/test-report-action@2ad5779840a9c63e884fa26f11d019768a27a941 # v1.0.1
         with:
-          path: tests/.report/*.xml
+          path: packages/tests/.report/*.xml

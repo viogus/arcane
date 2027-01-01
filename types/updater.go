@@ -6,7 +6,7 @@ import (
 
 type (
 	AutoUpdateRecord struct {
-		CreatedAt        time.Time      `json:"createdAt" sortable:"true"`
+		CreatedAt        time.Time      `json:"createdAt"`
 		StartTime        time.Time      `json:"startTime"`
 		UpdatedAt        *time.Time     `json:"updatedAt,omitempty"`
 		EndTime          *time.Time     `json:"endTime,omitempty"`
@@ -40,8 +40,8 @@ type (
 		Details         map[string]any    `json:"details,omitempty"`
 		ResourceID      string            `json:"resourceId"`
 		ResourceName    string            `json:"resourceName,omitempty"`
-		ResourceType    string            `json:"resourceType"`
-		Status          string            `json:"status"`
+		ResourceType    string            `json:"resourceType" enum:"project,container,image"`
+		Status          string            `json:"status" enum:"failed,up_to_date,skipped,updated,checked,update_available,restarted,blocked"`
 		Error           string            `json:"error,omitempty"`
 		UpdateAvailable bool              `json:"updateAvailable,omitempty"`
 		UpdateApplied   bool              `json:"updateApplied,omitempty"`

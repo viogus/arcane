@@ -1,8 +1,8 @@
+import type { SystemBackupPolicy } from '@getarcaneapp/types';
 import { z } from 'zod/v4';
 
 import { m } from '#lib/paraglide/messages.js';
 import { LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
-import type { SystemBackupPolicy, SystemVolumeSelectionMode } from '#lib/types/backup.js';
 
 // Arcane generates every recovery key in this format, and the backend rejects anything else.
 const requiredRecoveryKey = z
@@ -18,7 +18,7 @@ export function recoveryKeySchema({ optional }: { optional: boolean }) {
 	return optional ? optionalRecoveryKey : requiredRecoveryKey;
 }
 
-export function selectionIncludesLocal(mode?: SystemVolumeSelectionMode, ids?: string[]): boolean {
+export function selectionIncludesLocal(mode?: SystemBackupPolicy['selectionMode'], ids?: string[]): boolean {
 	const list = ids ?? [];
 	if (mode === 'allowlist') return list.includes(LOCAL_DOCKER_ENVIRONMENT_ID);
 	if (mode === 'blocklist') return !list.includes(LOCAL_DOCKER_ENVIRONMENT_ID);
@@ -33,7 +33,7 @@ interface BackupActionContext {
 }
 
 export function backupActionSchema({ recoveryKeyStored, remote, localDockerDisabled, policies }: BackupActionContext) {
-	const s3DestinationId = z.string().min(1, { error: () => m.volume_backup_s3_destination_required() });
+	const s3DestinationId = z.string().min(1, { error: () => m.volume_backup_remote_destination_required() });
 
 	return z.discriminatedUnion('action', [
 		z
@@ -52,7 +52,7 @@ export function backupActionSchema({ recoveryKeyStored, remote, localDockerDisab
 
 				const custom = data.backupConfiguration === 'custom';
 				if (custom && data.destination !== 'local' && !data.s3DestinationId) {
-					addIssue('s3DestinationId', m.volume_backup_s3_destination_required());
+					addIssue('s3DestinationId', m.volume_backup_remote_destination_required());
 				}
 				if (!localDockerDisabled) return;
 				if (data.backupType === 'volume') {

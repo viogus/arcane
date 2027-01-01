@@ -1,30 +1,29 @@
 <script lang="ts">
-	import { createQuery, hashKey } from '@tanstack/svelte-query';
-	import { untrack } from 'svelte';
-	import { z } from 'zod/v4';
-
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import SwitchWithLabel from '#lib/components/form/labeled-switch.svelte';
-	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
-	import EnvironmentScopeSelect from '#lib/components/sheets/environment-scope-select.svelte';
-	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
-	import { Textarea } from '#lib/components/ui/textarea/index.js';
-	import * as m from '#lib/paraglide/messages.js';
-	import { providerPresetsQuery } from '#lib/query/providers.js';
-	import { providerService } from '#lib/services/provider-service.js';
-	import type { Environment } from '#lib/types/environment.js';
 	import type {
+		Environment,
 		Provider,
 		ProviderDefinition,
 		ProviderField,
 		ProviderInput,
-		ProviderTestResult,
-		ProviderUpdate
-	} from '#lib/types/provider.js';
+		ProviderTestResult
+	} from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
+	import { Textarea } from '@getarcaneapp/ui/textarea';
+	import { createQuery, hashKey } from '@tanstack/svelte-query';
+	import { untrack } from 'svelte';
+	import { z } from 'zod/v4';
+
+	import SwitchWithLabel from '#lib/components/form/labeled-switch.svelte';
+	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
+	import EnvironmentScopeSelect from '#lib/components/sheets/environment-scope-select.svelte';
+	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
+	import * as m from '#lib/paraglide/messages.js';
+	import { providerPresetsQuery } from '#lib/query/providers.js';
+	import { providerService } from '#lib/services/provider-service.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
@@ -32,9 +31,10 @@
 
 	type ProviderFormPayload =
 		| { mode: 'create'; provider: ProviderInput }
-		| { mode: 'edit'; id: string; provider: ProviderUpdate };
+		| { mode: 'edit'; id: string; provider: ProviderInput };
 
 	const CUSTOM = '__custom';
+	const CUSTOM_TEMPLATE = 'generic-http-json';
 
 	let {
 		open = $bindable(false),
@@ -129,6 +129,7 @@
 	let customDefinition = $state.raw<ProviderDefinition | null>(null);
 	let definitionError = $state<string | null>(null);
 	let validating = $state(false);
+	let definitionStale = false;
 	let validationRun = 0;
 	let testRun = 0;
 	let testing = $state(false);
@@ -151,11 +152,10 @@
 		{ value: CUSTOM, label: m.custom_definition(), description: m.custom_definition_description() }
 	]);
 
+	const savedCustomDefinition = $derived(providerToEdit && !providerToEdit.presetId ? providerToEdit.definition : null);
+
 	const activeDefinition = $derived.by(() => {
-		if (choice === CUSTOM) {
-			if (customDefinition) return customDefinition;
-			return providerToEdit && !providerToEdit.presetId && customYaml.trim() === '' ? providerToEdit.definition : null;
-		}
+		if (choice === CUSTOM) return customDefinition ?? savedCustomDefinition;
 		const preset = presets.find((entry) => entry.definition.id === choice);
 		if (preset) return preset.definition;
 		return providerToEdit?.presetId === choice ? providerToEdit.definition : null;
@@ -172,8 +172,7 @@
 	const dropsSavedCredentials = $derived.by(() => {
 		if (!providerToEdit) return false;
 		if (choice !== (providerToEdit.presetId || CUSTOM)) return true;
-		if (choice === CUSTOM && customYaml.trim() !== '') {
-			if (!customDefinition) return true;
+		if (choice === CUSTOM && customDefinition) {
 			if (definitionHash(customDefinition) !== definitionHash(providerToEdit.definition)) return true;
 		}
 		if (inputChanged('baseUrl')) return true;
@@ -199,6 +198,7 @@
 		const run = ++validationRun;
 		if (customYaml.trim() === '') {
 			validating = false;
+			definitionStale = false;
 			customDefinition = null;
 			definitionError = null;
 			return null;
@@ -208,32 +208,34 @@
 		if (run !== validationRun) return null;
 		validating = false;
 		if (result.error) {
-			customDefinition = null;
 			definitionError = extractApiErrorMessage(result.error);
 			return null;
 		}
+		definitionStale = false;
 		customDefinition = result.data;
 		definitionError = null;
 		return result.data;
 	}
 
 	function handleChoiceChange(value: string) {
-		const previous = presets.find((entry) => entry.definition.id === choice);
 		pickedChoice = value;
 		formInputs.inputs.error = null;
 		formInputs.credentials.error = null;
 		definitionError = null;
 		resetTest();
-		if (value === CUSTOM && customYaml.trim() === '' && previous) {
-			customYaml = previous.source;
-			void validateCustomDefinition();
+		if (value === CUSTOM && customYaml.trim() === '' && !savedCustomDefinition) {
+			const templateId = providerToEdit?.presetId ?? CUSTOM_TEMPLATE;
+			const template = presets.find((entry) => entry.definition.id === templateId);
+			if (!template) return;
+			customYaml = template.source;
+			customDefinition = template.definition;
 		}
 	}
 
 	function handleYamlInput() {
 		validationRun += 1;
 		validating = false;
-		customDefinition = null;
+		definitionStale = true;
 		definitionError = null;
 	}
 
@@ -253,7 +255,7 @@
 		return Object.entries(field.when).every(([key, expected]) => effectiveInputValue(definition, key) === expected);
 	}
 
-	function buildInput(definition: ProviderDefinition, data: ProviderForm): ProviderInput {
+	function buildInput(definition: ProviderDefinition, data: ProviderForm) {
 		const inputs: Record<string, string> = {};
 		for (const field of definition.inputs) {
 			const value = data.inputs[field.key];
@@ -279,12 +281,13 @@
 			enabled: data.enabled,
 			allEnvironments,
 			environmentIds: allEnvironments ? [] : data.environmentIds
-		};
+		} satisfies ProviderInput;
 	}
 
 	async function resolveDefinition(): Promise<ProviderDefinition | null> {
-		if (choice === CUSTOM && customYaml.trim() !== '' && !customDefinition) {
-			return validateCustomDefinition();
+		if (choice === CUSTOM && definitionStale) {
+			const definition = await validateCustomDefinition();
+			if (customYaml.trim() !== '') return definition;
 		}
 		if (!activeDefinition) {
 			definitionError = m.common_field_required({ field: m.definition() });
@@ -299,7 +302,7 @@
 		if (!definition || run !== testRun) return;
 		testing = true;
 		const result = await tryCatch(
-			providerService.test({ ...buildInput(definition, form.data()), id: providerToEdit?.id })
+			providerService.test({ ...buildInput(definition, form.data()), id: providerToEdit?.id ?? '' })
 		);
 		if (run !== testRun) return;
 		testing = false;
@@ -326,7 +329,7 @@
 		}
 
 		const { definition: yaml, credentials, presetId, ...rest } = input;
-		const provider: ProviderUpdate = changedFields(providerToEdit, rest);
+		const provider: ProviderInput = changedFields(providerToEdit, rest);
 		if (presetId !== (providerToEdit.presetId ?? '')) provider.presetId = presetId;
 		if (yaml.trim() !== '') provider.definition = yaml;
 		if (Object.keys(credentials).length > 0) provider.credentials = credentials;
@@ -337,7 +340,7 @@
 <ResponsiveDialog.Root
 	bind:open
 	variant="sheet"
-	title={isEditMode ? m.edit_provider() : m.create_provider()}
+	title={isEditMode ? m.edit_provider() : m.common_add_button({ resource: m.provider() })}
 	description={isEditMode ? (providerToEdit?.name ?? '') : m.provider_form_description()}
 	contentClass="sm:max-w-xl"
 >
@@ -470,7 +473,9 @@
 				<p class="text-sm whitespace-pre-wrap text-destructive">{testError}</p>
 			{:else if testResult}
 				<div class="rounded-md border border-border/50">
-					<p class="px-3 py-2 text-sm font-medium">{m.count_keys_found({ count: testResult.keyCount })}</p>
+					<p class="px-3 py-2 text-sm font-medium">
+						{testResult.keyCount === 1 ? m.count_keys_found_one() : m.count_keys_found({ count: testResult.keyCount })}
+					</p>
 					{#if testResult.keys.length > 0}
 						<div class="flex max-h-48 flex-wrap gap-1 overflow-y-auto border-t border-border/50 px-3 py-2">
 							{#each testResult.keys as key (key)}
@@ -480,7 +485,9 @@
 					{/if}
 					{#if testResult.skippedKeyCount > 0}
 						<p class="border-t border-border/50 px-3 py-2 text-xs text-muted-foreground">
-							{m.count_keys_skipped({ count: testResult.skippedKeyCount })}
+							{testResult.skippedKeyCount === 1
+								? m.count_keys_skipped_one()
+								: m.count_keys_skipped({ count: testResult.skippedKeyCount })}
 						</p>
 					{/if}
 				</div>
@@ -496,7 +503,7 @@
 			submitDisabled={isLoading || validating}
 			submitLoading={isLoading}
 			onSubmit={handleSubmit}
-			submitLabel={isEditMode ? m.common_save_changes() : m.common_add_button({ resource: m.provider() })}
+			submitLabel={isEditMode ? m.common_save_changes() : m.common_add()}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

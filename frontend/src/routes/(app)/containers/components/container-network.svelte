@@ -1,21 +1,21 @@
 <script lang="ts">
 	import { refreshAll } from '$app/navigation';
+	import type { ContainerDetails } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Input } from '@getarcaneapp/ui/input';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import { PortBadge } from '#lib/components/badges/index.js';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import SearchableSelect from '#lib/components/form/searchable-select.svelte';
 	import { DetailCard, KeyValueCard, KeyValueGrid } from '#lib/components/resource-detail/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
 	import { NetworksIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { networkListForEnvironmentQuery } from '#lib/query/networks.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { networkService } from '#lib/services/network-service.js';
-	import type { ContainerDetails } from '#lib/types/container.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { getCustomHostname } from '#lib/utils/docker.js';
@@ -181,14 +181,14 @@
 					<KeyValueGrid>
 						{#each
 							[
-								{ label: m.containers_ip_address(), value: rawNetworkConfig.ipAddress || m.common_na() },
-								{ label: m.common_gateway(), value: rawNetworkConfig.gateway || m.common_na() },
-								{ label: m.containers_mac_address(), value: rawNetworkConfig.macAddress || m.common_na() },
+								{ label: m.containers_ip_address(), value: rawNetworkConfig.ipAddress || '—' },
+								{ label: m.common_gateway(), value: rawNetworkConfig.gateway || '—' },
+								{ label: m.containers_mac_address(), value: rawNetworkConfig.macAddress || '—' },
 								{
 									label: m.common_subnet(),
 									value: rawNetworkConfig.ipPrefixLen
 										? `${rawNetworkConfig.ipAddress}/${rawNetworkConfig.ipPrefixLen}`
-										: m.common_na()
+										: '—'
 								}
 							] as field (field.label)
 						}
@@ -202,7 +202,7 @@
 									: rawNetworkConfig.globalIPv6Address}
 							</KeyValueCard>
 							<KeyValueCard label={m.ipv6_gateway()} valueTitle={m.common_click_to_select()}>
-								{rawNetworkConfig.ipv6Gateway || m.common_na()}
+								{rawNetworkConfig.ipv6Gateway || '—'}
 							</KeyValueCard>
 						{/if}
 
@@ -247,7 +247,7 @@
 						<h3 class="text-sm font-semibold">{m.network_connect()}</h3>
 						<p class="mt-1 text-xs text-muted-foreground">{m.network_live_change_note()}</p>
 					</div>
-					<div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+					<div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
 						<SearchableSelect
 							items={connectableNetworks}
 							bind:value={connectForm.inputs.network.value}
@@ -261,7 +261,7 @@
 							bind:value={connectForm.inputs.aliases.value}
 							disabled={connectPending}
 							mono
-							class="flex-1"
+							class="flex-1 sm:min-w-36"
 							title={m.aliases_note()}
 						/>
 						<Input
@@ -271,7 +271,7 @@
 							aria-invalid={!!connectForm.inputs.ipv4Address.error}
 							disabled={connectPending}
 							mono
-							class="flex-1"
+							class="flex-1 sm:min-w-36"
 						/>
 						<ArcaneButton
 							action="base"

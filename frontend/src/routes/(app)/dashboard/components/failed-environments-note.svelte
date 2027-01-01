@@ -1,6 +1,7 @@
 <script lang="ts">
+	import type { EnvironmentFailure } from '@getarcaneapp/types';
+
 	import { m } from '#lib/paraglide/messages.js';
-	import type { EnvironmentFailure } from '#lib/utils/environments.js';
 
 	let { failedEnvironments }: { failedEnvironments: EnvironmentFailure[] } = $props();
 </script>

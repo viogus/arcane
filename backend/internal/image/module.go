@@ -48,14 +48,17 @@ type (
 
 func New(p Params) *Module {
 	return &Module{
-		service:             p.Service,
-		docker:              p.DockerService,
-		imageUpdate:         p.ImageUpdate,
-		settings:            p.SettingsService,
-		build:               p.BuildService,
-		activity:            p.ActivityService,
-		upload:              p.UploadService,
-		attestationsHandler: attestations.NewHandler(attestations.NewService(p.Service.dockerService, p.Service.registryService.GetRegistryAuthForImage), p.Service.CheckImageAccess),
+		service:     p.Service,
+		docker:      p.DockerService,
+		imageUpdate: p.ImageUpdate,
+		settings:    p.SettingsService,
+		build:       p.BuildService,
+		activity:    p.ActivityService,
+		upload:      p.UploadService,
+		attestationsHandler: attestations.NewHandler(
+			attestations.NewService(p.Service.dockerService, p.Service.registryService.GetRegistryAuthForImage, p.Service.registryService.AllowPlainHTTPForImage),
+			p.Service.CheckImageAccess,
+		),
 	}
 }
 
@@ -141,6 +144,16 @@ func RegisterImages(
 		Tags:        []string{"Images"},
 		Security:    handlerutil.DefaultOperationSecurity(),
 	}, authz.PermImagesTag, h.TagImage)
+
+	middleware.RegisterWithPermission(api, huma.Operation{
+		OperationID: "untag-image",
+		Method:      http.MethodDelete,
+		Path:        "/agents/{id}/images/{name}/tag",
+		Summary:     "Untag image",
+		Description: "Remove one repository tag from an image. The last tag cannot be removed",
+		Tags:        []string{"Images"},
+		Security:    handlerutil.DefaultOperationSecurity(),
+	}, authz.PermImagesTag, h.UntagImage)
 
 	middleware.RegisterWithPermission(api, huma.Operation{
 		OperationID: "get-image-history",

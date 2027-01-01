@@ -1,17 +1,17 @@
-<script lang="ts" generics="TPolicy extends BackupPolicy, TUpdate extends { id: string } = UpdateBackupPolicy">
+<script lang="ts" generics="TPolicy extends BackupPolicy, TUpdate extends { id?: string } = UpdateBackupPolicy">
+	import type { RemoteDestination, UpdateBackupPolicy } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { untrack, type Snippet } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import BackupPolicyFields from '#lib/components/backup-policy-fields.svelte';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
 	import * as m from '#lib/paraglide/messages.js';
-	import { s3DestinationAllQuery } from '#lib/query/backups.js';
-	import type { UpdateBackupPolicy, S3Destination } from '#lib/types/backup.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
+	import { remoteDestinationAllQuery } from '#lib/query/backups.js';
 	import type { BackupPolicy, BackupPolicyForm } from '#lib/types/ui/backup.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { extractApiErrorField, extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import {
@@ -26,7 +26,6 @@
 		idPrefix,
 		policies,
 		policyId,
-		addTitle,
 		description,
 		enabledDescription,
 		enabledError = null,
@@ -50,7 +49,6 @@
 		idPrefix: string;
 		policies: TPolicy[];
 		policyId?: string;
-		addTitle: string;
 		description: string;
 		enabledDescription: string;
 		enabledError?: string | null;
@@ -60,7 +58,7 @@
 		stopContainersDescription?: string;
 		retentionDescription?: string;
 		defaultStopContainers?: boolean;
-		destinations?: S3Destination[];
+		destinations?: RemoteDestination[];
 		beforeFields?: Snippet;
 		afterFields?: Snippet;
 		policyPayload?: (policy: TPolicy) => TUpdate;
@@ -76,7 +74,7 @@
 	const canListDestinations = $derived(hasPermission('s3-destinations:list', GLOBAL_SCOPE));
 	const destinationsAccessible = $derived(destinations !== undefined || canListDestinations);
 	const destinationsQuery = createQuery(() => ({
-		...s3DestinationAllQuery(),
+		...remoteDestinationAllQuery(),
 		enabled: !destinations && canListDestinations
 	}));
 	const loadedDestinations = $derived(destinationsQuery.data ?? []);
@@ -120,7 +118,7 @@
 			const addDestinationIssue = (message: string) =>
 				ctx.addIssue({ code: 'custom', path: ['s3DestinationId'], message });
 			if (!data.s3DestinationId) {
-				addDestinationIssue(m.volume_backup_s3_destination_required());
+				addDestinationIssue(m.volume_backup_remote_destination_required());
 				return;
 			}
 			// A destination that could not be enumerated is retained as configured.
@@ -203,7 +201,7 @@
 
 <ResponsiveDialog
 	bind:open
-	title={policyId ? m.jobs_edit_schedule() : addTitle}
+	title={policyId ? m.jobs_edit_schedule() : m.system_backups_add_schedule()}
 	{description}
 	contentClass={contentClass === 'sm:max-w-190' ? 'sm:max-w-190' : 'sm:max-w-180'}
 >
@@ -244,6 +242,12 @@
 			/>
 		{/if}
 		<ArcaneButton action="cancel" onclick={() => (open = false)} />
-		<ArcaneButton action="save" onclick={savePolicies} loading={saving} disabled={saving || deleting || !canSave} />
+		<ArcaneButton
+			action={policyId ? 'save' : 'create'}
+			customLabel={policyId ? m.common_save_changes() : undefined}
+			onclick={savePolicies}
+			loading={saving}
+			disabled={saving || deleting || !canSave}
+		/>
 	{/snippet}
 </ResponsiveDialog>

@@ -14,8 +14,6 @@ import (
 
 	"github.com/go-openapi/testify/v2/assert"
 	"github.com/go-openapi/testify/v2/require"
-	"github.com/libtnb/sqlite"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyEvents "github.com/moby/moby/api/types/events"
@@ -26,7 +24,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
-	"getarcane.dev/arcane/v3/internal/database"
+	databaseTesting "getarcane.dev/arcane/v3/internal/database/testing"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/types/v3"
@@ -346,15 +344,31 @@ func TestCountImageUsage_UsesContainerImageIDs(t *testing.T) {
 	assert.Equal(t, int64(128), counts.TotalSize)
 }
 
+func TestVisibleImages_HidesBuildLayersAndInternalImages(t *testing.T) {
+	images := []mobyImage.Summary{
+		{ID: "sha256:layer", RepoTags: []string{"<none>:<none>"}},
+		{ID: "sha256:base", RepoTags: []string{"base:1"}},
+		{ID: "sha256:app", RepoTags: []string{"app:1"}, ParentID: "sha256:layer"},
+		{ID: "sha256:other", RepoTags: []string{"other:1"}, ParentID: "sha256:base"},
+		{ID: "sha256:dangling"},
+		{ID: "sha256:tools", RepoTags: []string{"ghcr.io/getarcaneapp/tools:latest"}},
+	}
+	ids := func(images []mobyImage.Summary) []string {
+		var ids []string
+		for _, img := range images {
+			ids = append(ids, img.ID)
+		}
+		return ids
+	}
+
+	assert.Equal(t, []string{"sha256:base", "sha256:app", "sha256:other", "sha256:dangling"}, ids(VisibleImages(images, false)))
+	assert.Equal(t, []string{"sha256:base", "sha256:app", "sha256:other", "sha256:dangling", "sha256:tools"}, ids(VisibleImages(images, true)))
+	assert.Len(t, images, 6)
+}
+
 func newDockerClientServiceForTest(t *testing.T, host string) *DockerClientService {
 	t.Helper()
-	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := gdb.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, gdb.AutoMigrate(&settingsInternal.SettingVariable{}))
-	db := &database.DB{DB: gdb}
+	db := databaseTesting.New(t)
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     db,

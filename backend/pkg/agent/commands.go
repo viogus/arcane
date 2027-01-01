@@ -16,6 +16,7 @@ var (
 		{Method: http.MethodGet, PathPattern: "/api/swarm/identity", CommandName: "swarm.node_identity"},
 		{Method: http.MethodPost, PathPattern: "/api/registries/sync", CommandName: "container_registry.sync"},
 		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/registries/tools/versions", CommandName: "container_registry.tools_versions"},
+		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/registries/rustic/versions", CommandName: "container_registry.rustic_versions"},
 		{Method: http.MethodPost, PathPattern: "/api/git/repositories/sync", CommandName: "git_repository.sync"},
 		{Method: http.MethodPost, PathPattern: "/api/backups/s3/sync", CommandName: "s3_destination.sync"},
 		{Method: http.MethodGet, PathPattern: "/api/backups/s3/{id}/usage", CommandName: "s3_destination.in_use"},
@@ -67,6 +68,7 @@ var (
 		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/images/{imageId}/attestations", CommandName: "image.attestations"},
 		{Method: http.MethodGet, PathPattern: "/api/agents/{id}/images/{imageId}/export", CommandName: "image.export"},
 		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/images/{imageId}/tag", CommandName: "image.tag"},
+		{Method: http.MethodDelete, PathPattern: "/api/agents/{id}/images/{imageId}/tag", CommandName: "image.untag"},
 		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/images/{imageId}/patch", CommandName: "image.patch"},
 
 		{Method: http.MethodPost, PathPattern: "/api/agents/{id}/uploads/{kind}", CommandName: "upload.session.create"},
@@ -330,6 +332,7 @@ var (
 		{PathPattern: "/api/agents/{id}/ws/containers/{containerId}/logs", CommandName: "container.logs.stream", Stream: true},
 		{PathPattern: "/api/agents/{id}/ws/containers/{containerId}/stats", CommandName: "container.stats.stream", Stream: true},
 		{PathPattern: "/api/agents/{id}/ws/containers/{containerId}/terminal", CommandName: "container.exec.stream", Stream: true},
+		{PathPattern: "/api/agents/{id}/ws/containers/{containerId}/exec", CommandName: "container.command.stream", Stream: true},
 		{PathPattern: "/api/agents/{id}/ws/containers/{containerId}/attach", CommandName: "container.attach.stream", Stream: true},
 		{PathPattern: "/api/agents/{id}/ws/swarm/services/{serviceId}/logs", CommandName: "swarm.service.logs.stream", Stream: true},
 		{PathPattern: "/api/agents/{id}/ws/system/stats", CommandName: "system.stats.stream", Stream: true},

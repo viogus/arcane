@@ -1,6 +1,7 @@
 package container
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json/v2"
@@ -9,16 +10,18 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/netip"
 	"net/url"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/compose-spec/compose-go/v2/format"
 	"github.com/containerd/errdefs"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/docker/compose/v5/pkg/api"
@@ -61,7 +64,9 @@ import (
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/podman"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/providers"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -103,10 +108,12 @@ type (
 	containerNameContextKey struct{}
 
 	ExecOptions struct {
-		Shell string
-		User  string
-		Cols  uint
-		Rows  uint
+		Shell   string
+		User    string
+		Command []string
+		Cols    uint
+		Rows    uint
+		TTY     bool
 	}
 
 	TerminalSession struct {
@@ -115,6 +122,7 @@ type (
 		hijackedResp mobyClient.HijackedResponse
 		dockerClient *mobyClient.Client
 		containerID  string
+		hangup       string
 		closeOnce    sync.Once
 		tty          bool
 	}
@@ -166,7 +174,8 @@ type (
 )
 
 const (
-	AutoShell = "auto"
+	AutoShell        = "auto"
+	execStartFailure = "OCI runtime exec failed"
 
 	containerGroupByProject = "project"
 	containerNoProjectGroup = "No Project"
@@ -221,7 +230,7 @@ func buildCleanNetworkingConfig(containerInspect mobyContainer.InspectResponse, 
 		}
 
 		endpointsConfig[networkName] = &mobyNetwork.EndpointSettings{ //exhaustruct:enforce
-			IPAMConfig:          nil,
+			IPAMConfig:          endpoint.IPAMConfig,
 			Links:               endpoint.Links,
 			Aliases:             endpoint.Aliases,
 			DriverOpts:          endpoint.DriverOpts,
@@ -246,6 +255,28 @@ func buildCleanNetworkingConfig(containerInspect mobyContainer.InspectResponse, 
 	return &mobyNetwork.NetworkingConfig{
 		EndpointsConfig: endpointsConfig,
 	}
+}
+
+func (s *ContainerService) inspectForRecreate(ctx context.Context, containerID string) (mobyClient.ContainerInspectResult, error) {
+	return s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
+		inspected, err := compat.ContainerInspectWithCompatibility(ctx, dockerClient, containerID, mobyClient.ContainerInspectOptions{})
+		if err != nil || !kit.FromPtr(inspected.Container.State).Running {
+			return inspected, err
+		}
+		for name, endpoint := range kit.FromPtr(inspected.Container.NetworkSettings).Networks {
+			if kit.FromPtr(endpoint).IPAMConfig == nil {
+				continue
+			}
+			network, networkErr := compat.NetworkInspectWithCompatibility(ctx, dockerClient, name, mobyClient.NetworkInspectOptions{})
+			if networkErr != nil {
+				return inspected, fmt.Errorf("inspect network %s: %w", name, networkErr)
+			}
+			if network.Network.Scope == "swarm" {
+				endpoint.IPAMConfig = nil
+			}
+		}
+		return inspected, nil
+	})
 }
 
 func (s *ContainerService) pullRedeployImage(
@@ -388,7 +419,7 @@ func (s *ContainerService) restoreContainerAfterRedeployFailure(
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*s.dockerService.CallTimeout(dockerInternal.TimeoutContainer))
 	defer cancel()
 
-	s.eventService.MarkDockerExpectation("container", containerID, containerName)
+	s.eventService.Correlation.MarkExpectation("container", containerID, containerName)
 	if wasRunning {
 		if _, startErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerStartResult, error) {
 			return dockerClient.ContainerStart(ctx, containerID, mobyClient.ContainerStartOptions{})
@@ -500,7 +531,7 @@ func (s *ContainerService) runContainerLifecycleAction(ctx context.Context, cont
 	}
 	defer unlock()
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerID, "")()
+	defer s.eventService.Correlation.BeginResourceWindow("container", containerID, "")()
 	err = cfg.runContainerAction(ctx)
 	if err != nil {
 		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
@@ -700,9 +731,7 @@ func (s *ContainerService) RedeployContainer(ctx context.Context, containerID st
 	}
 	defer unlock()
 
-	containerJSON, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
-		return compat.ContainerInspectWithCompatibility(ctx, dockerClient, containerID, mobyClient.ContainerInspectOptions{})
-	})
+	containerJSON, err := s.inspectForRecreate(ctx, containerID)
 	if err != nil {
 		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
 			Type:          eventInternal.EventTypeContainerError,
@@ -755,7 +784,7 @@ func (s *ContainerService) RedeployContainer(ctx context.Context, containerID st
 		ContainerID:        containerInfo.ID,
 		CurrentContainerID: currentContainerID,
 	}) {
-		err = errors.New("arcane cannot redeploy itself; use the system upgrade flow (Settings -> Updates) instead")
+		err = common.ErrSelfRedeployBlocked
 		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
 			Type:          eventInternal.EventTypeContainerError,
 			ResourceType:  "container",
@@ -906,18 +935,23 @@ func (s *ContainerService) recreateContainer(
 	var err error
 	restoreHostConfig := kit.FromPtr(containerInfo.HostConfig)
 	restoreHostConfig.NetworkMode = selfcontainer.AttachedNetworkMode(restoreHostConfig.NetworkMode, kit.FromPtr(containerInfo.NetworkSettings).Networks)
-	restoreHostConfig.Binds, restoreHostConfig.Mounts, err = docker.PreserveVolumeMounts(ctx, restoreHostConfig.Binds, restoreHostConfig.Mounts, containerInfo.Mounts)
+	restoreHostConfig.Binds, restoreHostConfig.Mounts, err = volumes.PreserveMounts(ctx, volumes.PreserveMountsOptions{
+		Platform:    containerInfo.Platform,
+		Binds:       restoreHostConfig.Binds,
+		Mounts:      restoreHostConfig.Mounts,
+		MountPoints: containerInfo.Mounts,
+	})
 	if err != nil {
 		return "", fmt.Errorf("preserve volumes of container %s: %w", containerName, err)
 	}
 	createHostConfig := kit.FromPtr(newHostConfig)
 	createHostConfig.NetworkMode = selfcontainer.AttachedNetworkMode(createHostConfig.NetworkMode, kit.FromPtr(networkingConfig).EndpointsConfig)
-	createHostConfig.Binds, createHostConfig.Mounts, err = docker.PreserveVolumeMounts(
-		ctx,
-		createHostConfig.Binds,
-		createHostConfig.Mounts,
-		retainedVolumeMountPoints(kit.FromPtr(containerInfo.HostConfig), createHostConfig, containerInfo.Mounts),
-	)
+	createHostConfig.Binds, createHostConfig.Mounts, err = volumes.PreserveMounts(ctx, volumes.PreserveMountsOptions{
+		Platform:    containerInfo.Platform,
+		Binds:       createHostConfig.Binds,
+		Mounts:      createHostConfig.Mounts,
+		MountPoints: retainedVolumeMountPoints(containerInfo.Platform, kit.FromPtr(containerInfo.HostConfig), createHostConfig, containerInfo.Mounts),
+	})
 	if err != nil {
 		return "", fmt.Errorf("preserve volumes of container %s: %w", containerName, err)
 	}
@@ -937,7 +971,7 @@ func (s *ContainerService) recreateContainer(
 		)
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerInfo.ID, containerName)()
+	defer s.eventService.Correlation.BeginResourceWindow("container", containerInfo.ID, containerName)()
 	backupName := fmt.Sprintf("%s%s%d", cmp.Or(containerName, "arcane-redeploy-"+containerInfo.ID[:min(12, len(containerInfo.ID))]), redeployBackupInfix, time.Now().Unix())
 
 	// Stopping the original made the daemon delete it, so rebuild it from the inspected config.
@@ -948,7 +982,7 @@ func (s *ContainerService) recreateContainer(
 			originalConfig.Hostname = "" // keep: copying Docker's 24-field container.Config to clear one field is unreadable
 		}
 
-		defer s.eventService.BeginDockerResourceSuppressionWindow("container", "", containerName)()
+		defer s.eventService.Correlation.BeginResourceWindow("container", "", containerName)()
 		restoreResp, restoreCreateErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerCreateResult, error) {
 			return compat.ContainerCreateWithCompatibility(ctx, dockerClient, compat.CreateRequest{
 				Options: mobyClient.ContainerCreateOptions{
@@ -977,7 +1011,7 @@ func (s *ContainerService) recreateContainer(
 			return fmt.Errorf("failed to recreate original auto-remove container: %w", restoreCreateErr)
 		}
 
-		defer s.eventService.BeginDockerResourceSuppressionWindow("container", restoreResp.ID, containerName)()
+		defer s.eventService.Correlation.BeginResourceWindow("container", restoreResp.ID, containerName)()
 		if _, restoreStartErr := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerStartResult, error) {
 			return dockerClient.ContainerStart(ctx, restoreResp.ID, mobyClient.ContainerStartOptions{})
 		}); restoreStartErr != nil {
@@ -1006,7 +1040,7 @@ func (s *ContainerService) recreateContainer(
 		return nil
 	}
 
-	s.eventService.MarkDockerExpectation("container", containerInfo.ID, containerName)
+	s.eventService.Correlation.MarkExpectation("container", containerInfo.ID, containerName)
 	if containerName != "" {
 		if renameErr := s.renameToRedeployBackup(ctx, containerInfo.ID, containerName, backupName, newName, user); renameErr != nil {
 			return "", renameErr
@@ -1036,7 +1070,7 @@ func (s *ContainerService) recreateContainer(
 		newConfig.Hostname = "" // keep: copying Docker's 24-field container.Config to clear one field is unreadable
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", "", newName)()
+	defer s.eventService.Correlation.BeginResourceWindow("container", "", newName)()
 	createResp, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerCreateResult, error) {
 		return compat.ContainerCreateWithCompatibility(ctx, dockerClient, compat.CreateRequest{
 			Options: mobyClient.ContainerCreateOptions{
@@ -1067,7 +1101,7 @@ func (s *ContainerService) recreateContainer(
 		return "", fmt.Errorf("failed to recreate container: %w", err)
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", createResp.ID, newName)()
+	defer s.eventService.Correlation.BeginResourceWindow("container", createResp.ID, newName)()
 
 	if stopAfterCreate {
 		if containerStopErr := s.stopContainer(ctx, containerInfo.ID); containerStopErr != nil {
@@ -1114,7 +1148,7 @@ func (s *ContainerService) recreateContainer(
 			// is rebuilt from its inspected config; a failed restore joins the start error.
 			rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), 2*s.dockerService.CallTimeout(dockerInternal.TimeoutContainer))
 			defer cancelRollback()
-			s.eventService.MarkDockerExpectation("container", createResp.ID, containerName)
+			s.eventService.Correlation.MarkExpectation("container", createResp.ID, containerName)
 			_, removeErr := s.dockerService.Call(rollbackCtx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
 				return dockerClient.ContainerRemove(ctx, createResp.ID, mobyClient.ContainerRemoveOptions{Force: true})
 			})
@@ -1217,23 +1251,31 @@ func healthConfigFromCreate(hc *types.ContainerHealthcheckCreate) *mobyContainer
 	}
 }
 
-func retainedVolumeMountPoints(original, updated mobyContainer.HostConfig, mountPoints []mobyContainer.MountPoint) []mobyContainer.MountPoint {
+func retainedVolumeMountPoints(platform string, original, updated mobyContainer.HostConfig, mountPoints []mobyContainer.MountPoint) []mobyContainer.MountPoint {
 	specAt := func(hc mobyContainer.HostConfig, destination string) (bool, bool) {
-		if i := slices.IndexFunc(hc.Mounts, func(m mobyMount.Mount) bool { return path.Clean(m.Target) == destination }); i >= 0 {
+		if i := slices.IndexFunc(hc.Mounts, func(m mobyMount.Mount) bool { return volumes.SamePath(platform, m.Target, destination) }); i >= 0 {
 			return true, hc.Mounts[i].Type == mobyMount.TypeVolume && hc.Mounts[i].Source == ""
 		}
 		for _, bind := range hc.Binds {
 			parts := strings.SplitN(bind, ":", 3)
-			if path.Clean(parts[min(1, len(parts)-1)]) == destination {
-				return true, len(parts) == 1
+			target, anonymous := parts[min(1, len(parts)-1)], len(parts) == 1
+			if strings.EqualFold(platform, "windows") {
+				spec, err := format.ParseVolume(bind)
+				if err != nil {
+					continue
+				}
+				target, anonymous = spec.Target, spec.Source == ""
+			}
+			if volumes.SamePath(platform, target, destination) {
+				return true, anonymous
 			}
 		}
 		return false, false
 	}
 
 	return slices.DeleteFunc(slices.Clone(mountPoints), func(mp mobyContainer.MountPoint) bool {
-		inOriginal, _ := specAt(original, path.Clean(mp.Destination))
-		inUpdated, anonymous := specAt(updated, path.Clean(mp.Destination))
+		inOriginal, _ := specAt(original, mp.Destination)
+		inUpdated, anonymous := specAt(updated, mp.Destination)
 		return kit.Ternary(inUpdated, !anonymous, inOriginal)
 	})
 }
@@ -1451,9 +1493,7 @@ func (s *ContainerService) EditContainer(ctx context.Context, containerID string
 	}
 	defer unlock()
 
-	containerJSON, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerInspectResult, error) {
-		return compat.ContainerInspectWithCompatibility(ctx, dockerClient, containerID, mobyClient.ContainerInspectOptions{})
-	})
+	containerJSON, err := s.inspectForRecreate(ctx, containerID)
 	if err != nil {
 		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
 			Type:          eventInternal.EventTypeContainerError,
@@ -1491,7 +1531,7 @@ func (s *ContainerService) EditContainer(ctx context.Context, containerID string
 		ContainerID:        containerInfo.ID,
 		CurrentContainerID: currentContainerID,
 	}) {
-		err = errors.New("arcane cannot edit itself; use the system upgrade flow (Settings -> Updates) instead")
+		err = errors.New("arcane cannot edit itself; use the Updates page instead")
 		s.eventService.LogErrorEvent(ctx, eventInternal.ResourceEvent{
 			Type:          eventInternal.EventTypeContainerError,
 			ResourceType:  "container",
@@ -1704,10 +1744,16 @@ func (s *ContainerService) GetContainerDetails(ctx context.Context, id string) (
 }
 
 func (s *ContainerService) GetContainerProcesses(ctx context.Context, containerID string) (types.ContainerProcesses, error) {
+	// Windows containers reject any arguments to top.
+	info, inspectErr := s.GetContainerByReference(ctx, containerID)
+	if inspectErr != nil {
+		return types.ContainerProcesses{}, common.ClassifyDockerError(inspectErr)
+	}
+	psArgsAttempts := kit.Ternary(strings.EqualFold(info.Platform, "windows"), [][]string{nil}, containerProcessesPsArgs)
 	result, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerTopResult, error) {
 		var result mobyClient.ContainerTopResult
 		var err error
-		for _, args := range containerProcessesPsArgs {
+		for _, args := range psArgsAttempts {
 			result, err = dockerClient.ContainerTop(ctx, containerID, mobyClient.ContainerTopOptions{Arguments: args})
 			if err == nil || errdefs.IsNotFound(err) || errdefs.IsConflict(err) || ctx.Err() != nil {
 				break
@@ -1779,7 +1825,7 @@ func (s *ContainerService) DeleteContainer(ctx context.Context, containerID stri
 		return guardErr
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", containerID, "")()
+	defer s.eventService.Correlation.BeginResourceWindow("container", containerID, "")()
 	_, err = s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerRemoveResult, error) {
 		return dockerClient.ContainerRemove(ctx, containerID, mobyClient.ContainerRemoveOptions{
 			Force:         opts.Force,
@@ -1887,7 +1933,7 @@ func (s *ContainerService) CreateContainer(
 		}
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", "", containerName)()
+	defer s.eventService.Correlation.BeginResourceWindow("container", "", containerName)()
 	resp, err := s.dockerService.Call(ctx, dockerInternal.TimeoutContainer, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ContainerCreateResult, error) {
 		return compat.ContainerCreateWithCompatibility(ctx, dockerClient, compat.CreateRequest{Options: mobyClient.ContainerCreateOptions{
 			Config:           config,
@@ -1913,7 +1959,7 @@ func (s *ContainerService) CreateContainer(
 		return nil, fmt.Errorf("failed to create container: %w", err)
 	}
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("container", resp.ID, containerName)()
+	defer s.eventService.Correlation.BeginResourceWindow("container", resp.ID, containerName)()
 	if logErr := s.eventService.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 		Type:          eventInternal.EventTypeContainerCreate,
 		ResourceType:  "container",
@@ -2047,18 +2093,21 @@ func (s *ContainerService) TotalContainerResources(ctx context.Context) (cpuPerc
 
 func (s *ContainerService) CheckContainerAccess(ctx context.Context, envID, perm, containerID string) error {
 	ps, _ := middleware.PermissionsFromContext(ctx)
-	if ps.Allows(perm, envID) {
+	if ps.IsGlobalAdmin() {
 		return nil
 	}
 	inspected, err := s.GetContainerByReference(ctx, containerID)
 	if err != nil {
+		if ps.Allows(perm, envID) {
+			return handlerutil.APIError(common.ClassifyDockerError(err))
+		}
 		return huma.Error403Forbidden("permission denied: " + perm)
 	}
 	allowedCompose, _, err := middleware.AllowedComposeProjects(ctx, s.db, s.dockerService.ListContainers, envID, perm)
 	if err != nil {
 		return err
 	}
-	if !inspectedContainerPermitted(ps, envID, perm, inspected, allowedCompose) {
+	if kit.FromPtr(inspected.Config).Labels[providers.ContainerLabel] == "true" || !inspectedContainerPermitted(ps, envID, perm, inspected, allowedCompose) {
 		return huma.Error403Forbidden("permission denied: " + perm)
 	}
 	return nil
@@ -2099,12 +2148,11 @@ func (s *ContainerService) ListContainersPaginated(
 
 	dockerContainers = FilterExcludedContainers(dockerContainers, includeInternal, includeHidden)
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
-	if allowedCompose, unrestricted, permErr := middleware.AllowedComposeProjects(ctx, s.db, s.dockerService.ListContainers, envID, authz.PermContainersList); permErr != nil {
+	if allowedCompose, _, permErr := middleware.AllowedComposeProjects(ctx, s.db, s.dockerService.ListContainers, envID, authz.PermContainersList); permErr != nil {
 		return ContainerListResult{}, permErr
-	} else if !unrestricted {
-		ps, _ := middleware.PermissionsFromContext(ctx)
+	} else if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
 		dockerContainers = slices.DeleteFunc(slices.Clone(dockerContainers), func(dc mobyContainer.Summary) bool {
-			return !middleware.ContainerPermitted(ps, middleware.ContainerAccessInput{
+			return dc.Labels[providers.ContainerLabel] == "true" || !middleware.ContainerPermitted(ps, middleware.ContainerAccessInput{
 				EnvID:          envID,
 				Permission:     authz.PermContainersList,
 				ContainerID:    dc.ID,
@@ -2131,7 +2179,8 @@ func (s *ContainerService) ListContainersPaginated(
 		result := config.SearchOrderAndPaginate(items, pagination.QueryParams{
 			SearchQuery: params.SearchQuery,
 			SortParams:  params.SortParams,
-			Params:      pagination.Params{Limit: -1, SkipCount: params.SkipCount},
+			Limit:       -1,
+			SkipCount:   params.SkipCount,
 			Filters:     params.Filters,
 		})
 		groups, paginationResp := paginateContainerProjectGroups(result, params)
@@ -2283,8 +2332,9 @@ func (s *ContainerService) AggregateContainerCounts(ctx context.Context) (types.
 
 func (s *ContainerService) AggregateContainers(ctx context.Context, params pagination.QueryParams, groupBy string) (ContainerPaginatedResponse, error) {
 	environmentLimit := -1
-	if groupBy != containerGroupByProject && params.Limit > 0 && params.Sort != "" && params.Sort != "environment" {
-		environmentLimit = params.Start + params.Limit
+	start := max(params.Start, 0)
+	if groupBy != containerGroupByProject && params.Limit > 0 && params.Sort != "environment" && start <= math.MaxInt32-params.Limit {
+		environmentLimit = start + params.Limit
 	}
 	collection, err := httpx.CollectEnvironments[ContainerPaginatedResponse](ctx, url.Values{"start": {"0"}, "limit": {strconv.Itoa(environmentLimit)}, "groupBy": nil})
 	if err != nil {
@@ -2328,7 +2378,8 @@ func (s *ContainerService) AggregateContainers(ctx context.Context, params pagin
 	data, resp := pagination.MergeEnvironmentPages(s.buildContainerPaginationConfig(), pages, pagination.QueryParams{
 		SearchQuery: params.SearchQuery,
 		SortParams:  params.SortParams,
-		Params:      pagination.Params{Limit: -1, SkipCount: params.SkipCount},
+		Limit:       -1,
+		SkipCount:   params.SkipCount,
 		Filters:     params.Filters,
 	})
 	groups, groupedResp := paginateContainerProjectGroups(pagination.FilterResult[types.ContainerSummary]{
@@ -2717,15 +2768,32 @@ func (s *ContainerService) CalculateStatusCounts(items []types.ContainerSummary)
 	}
 }
 
-func (s *ContainerService) CreateExec(ctx context.Context, containerID string, opts ExecOptions) (string, error) {
+func (s *ContainerService) StartExec(ctx context.Context, containerID string, opts ExecOptions) (*TerminalSession, error) {
 	dockerClient, err := s.dockerService.GetClient(ctx)
 	if err != nil {
-		return "", fmt.Errorf("failed to connect to Docker: %w", err)
+		return nil, fmt.Errorf("failed to connect to Docker: %w", err)
 	}
 
-	cmd := []string{cmp.Or(opts.Shell, "/bin/sh")}
-	if opts.Shell == AutoShell {
-		cmd = []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
+	shell := strings.TrimSpace(opts.Shell)
+	info, err := s.GetContainerByReference(ctx, containerID)
+	if err != nil {
+		return nil, err
+	}
+	cmd := func() []string {
+		switch {
+		case strings.EqualFold(info.Platform, "windows"):
+			if shell == "" || shell == AutoShell || strings.HasPrefix(shell, "/") || strings.EqualFold(shell, "sh") || strings.EqualFold(shell, "bash") {
+				return []string{"cmd.exe"}
+			}
+			return []string{shell}
+		case shell == AutoShell:
+			return []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
+		default:
+			return []string{cmp.Or(shell, "/bin/sh")}
+		}
+	}()
+	if len(opts.Command) > 0 {
+		cmd = opts.Command
 	}
 
 	execResp, err := dockerClient.ExecCreate(ctx, containerID, mobyClient.ExecCreateOptions{
@@ -2733,7 +2801,7 @@ func (s *ContainerService) CreateExec(ctx context.Context, containerID string, o
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
-		TTY:          true,
+		TTY:          opts.TTY,
 		ConsoleSize: mobyClient.ConsoleSize{
 			Height: opts.Rows,
 			Width:  opts.Cols,
@@ -2741,10 +2809,24 @@ func (s *ContainerService) CreateExec(ctx context.Context, containerID string, o
 		Cmd: cmd,
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to create exec: %w", err)
+		return nil, fmt.Errorf("failed to create exec: %w", err)
+	}
+	execAttach, err := dockerClient.ExecAttach(ctx, execResp.ID, mobyClient.ExecAttachOptions{
+		TTY: opts.TTY,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to attach to exec: %w", err)
 	}
 
-	return execResp.ID, nil
+	return &TerminalSession{
+		ExecID:       execResp.ID,
+		Stdin:        execAttach.Conn,
+		tty:          opts.TTY,
+		hangup:       kit.Ternary(opts.TTY, "\x03\x04"+kit.Ternary(len(opts.Command) == 0, "exit\n", ""), ""),
+		containerID:  containerID,
+		hijackedResp: execAttach.HijackedResponse,
+		dockerClient: dockerClient,
+	}, nil
 }
 
 func (s *ContainerService) AttachContainer(ctx context.Context, containerID string) (*TerminalSession, error) {
@@ -2792,20 +2874,62 @@ func (s *ContainerService) ResizeTerminal(ctx context.Context, session *Terminal
 	return err
 }
 
-func (e *TerminalSession) CopyOutput(dst io.Writer) error {
+func (e *TerminalSession) CopyOutput(stdout, stderr io.Writer) error {
 	if !e.tty {
-		_, err := mobyStdCopy.StdCopy(dst, dst, e.hijackedResp.Reader)
+		_, err := mobyStdCopy.StdCopy(stdout, stderr, e.hijackedResp.Reader)
 		return err
 	}
-	_, err := io.Copy(dst, e.hijackedResp.Reader)
+	_, err := io.Copy(stdout, e.hijackedResp.Reader)
 	return err
+}
+
+func (e *TerminalSession) CloseInput() error {
+	return e.hijackedResp.CloseWrite()
+}
+
+func (e *TerminalSession) Wait(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	_, _ = e.hijackedResp.Reader.Peek(1)
+	inspect, err := e.dockerClient.ExecInspect(ctx, e.ExecID, mobyClient.ExecInspectOptions{})
+	if err != nil {
+		return 1, fmt.Errorf("inspect exec %s: %w", e.ExecID, err)
+	}
+	if !inspect.Running && inspect.PID == 0 && (inspect.ExitCode == 126 || inspect.ExitCode == 127) {
+		head, _ := e.hijackedResp.Reader.Peek(len(execStartFailure) + 8)
+		if bytes.Contains(head, []byte(execStartFailure)) {
+			var message strings.Builder
+			if copyErr := e.CopyOutput(&message, &message); copyErr != nil {
+				return inspect.ExitCode, copyErr
+			}
+			return inspect.ExitCode, errors.New(strings.TrimSpace(message.String()))
+		}
+	}
+	copyErr := e.CopyOutput(stdout, stderr)
+	if copyErr != nil && (!errors.Is(copyErr, syscall.ECONNRESET) || e.hijackedResp.Conn.LocalAddr().Network() != "unix") {
+		return 1, copyErr
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		inspect, err = e.dockerClient.ExecInspect(ctx, e.ExecID, mobyClient.ExecInspectOptions{})
+		if err != nil {
+			return 1, fmt.Errorf("inspect exec %s: %w", e.ExecID, err)
+		}
+		if !inspect.Running {
+			return inspect.ExitCode, nil
+		}
+		select {
+		case <-ctx.Done():
+			return 1, ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (e *TerminalSession) Close(ctx context.Context) error {
 	var closeErr error
 	e.closeOnce.Do(func() {
 		// Never send shell cleanup input to the container's main process.
-		if e.ExecID == "" {
+		if e.hangup == "" {
 			e.hijackedResp.Close()
 			return
 		}
@@ -2813,8 +2937,7 @@ func (e *TerminalSession) Close(ctx context.Context) error {
 
 		deadline, _ := ctx.Deadline()
 		_ = e.hijackedResp.Conn.SetWriteDeadline(deadline)
-		_, _ = e.hijackedResp.Conn.Write([]byte{0x03, 0x04})
-		_, _ = e.hijackedResp.Conn.Write([]byte("exit\n"))
+		_, _ = e.hijackedResp.Conn.Write([]byte(e.hangup))
 		e.hijackedResp.Close()
 
 		pollCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -2840,29 +2963,6 @@ func (e *TerminalSession) Close(ctx context.Context) error {
 	})
 
 	return closeErr
-}
-
-func (s *ContainerService) AttachExec(ctx context.Context, containerID, execID string) (*TerminalSession, error) {
-	dockerClient, err := s.dockerService.GetClient(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to Docker: %w", err)
-	}
-
-	execAttach, err := dockerClient.ExecAttach(ctx, execID, mobyClient.ExecAttachOptions{
-		TTY: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to attach to exec: %w", err)
-	}
-
-	return &TerminalSession{
-		ExecID:       execID,
-		Stdin:        execAttach.Conn,
-		tty:          true,
-		containerID:  containerID,
-		hijackedResp: execAttach.HijackedResponse,
-		dockerClient: dockerClient,
-	}, nil
 }
 
 func (d *demuxedLogs) Close() error {

@@ -1,4 +1,7 @@
 <script lang="ts">
+	import type { Settings, User } from '@getarcaneapp/types';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Switch } from '@getarcaneapp/ui/switch';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { type ComponentProps, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -8,8 +11,6 @@
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
 	import UserFormSheet from '#lib/components/sheets/user-form-sheet.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { SettingsPageLayout } from '#lib/layouts/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
@@ -18,8 +19,6 @@
 	import { userService } from '#lib/services/user-service.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
-	import type { Settings } from '#lib/types/settings.js';
-	import type { User } from '#lib/types/user.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { ResourceListPageState } from '#lib/utils/resource-list-page.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';

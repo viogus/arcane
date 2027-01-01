@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +40,8 @@ type (
 		batched bool
 	}
 )
+
+const serviceLogTaskDetail = "com.docker.swarm.task.id="
 
 func (h *WebSocketHandler) getOrCreateLogStream(key string, create func(onEmpty func(*wsLogStream)) *wsLogStream) *wsLogStream {
 	h.logStreamsMu.Lock()
@@ -138,7 +141,7 @@ func broadcastLogStreamError(ctx context.Context, label, resourceID, format stri
 	errorPrefix := "Failed to stream " + label + " logs: "
 
 	if format == "json" {
-		msg := ws.LogMessage{
+		msg := types.LogMessage{
 			Seq:       ls.seq.Add(1),
 			Level:     "error",
 			Message:   errorPrefix + err.Error(),
@@ -190,9 +193,9 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 			"project",
 			params,
 			streamLogs,
-			func(line string) ws.LogMessage {
+			func(line string) types.LogMessage {
 				level, service, message, timestamp := ws.NormalizeProjectLine(line)
-				return ws.LogMessage{
+				return types.LogMessage{
 					Level:     level,
 					Message:   message,
 					Service:   service,
@@ -209,9 +212,9 @@ func (h *WebSocketHandler) ProjectLogs(c *echo.Context) error {
 	return nil
 }
 
-func normalizeContainerLogMessage(line string) ws.LogMessage {
+func normalizeContainerLogMessage(line string) types.LogMessage {
 	level, message, timestamp := ws.NormalizeContainerLine(line)
-	return ws.LogMessage{
+	return types.LogMessage{
 		Level:     level,
 		Message:   message,
 		Timestamp: timestamp,
@@ -223,7 +226,7 @@ func (h *WebSocketHandler) startLogHub(
 	key, resourceID, label string,
 	params logStreamParams,
 	stream func(context.Context, string, chan<- string, types.LogStreamOptions) error,
-	normalizeJSON func(string) ws.LogMessage,
+	normalizeJSON func(string) types.LogMessage,
 	normalizeText func(string) string,
 	onEmptyHook func(*wsLogStream),
 ) *wsLogStream {
@@ -300,13 +303,13 @@ func startLogForwarders(
 	ls *wsLogStream,
 	lines <-chan string,
 	params logStreamParams,
-	normalizeJSON func(string) ws.LogMessage,
+	normalizeJSON func(string) types.LogMessage,
 	normalizeText func(string) string,
 ) {
 	if params.format == "json" {
-		messages := mapLogLines(ctx, lines, func(line string) ws.LogMessage {
+		messages := mapLogLines(ctx, lines, func(line string) types.LogMessage {
 			message := normalizeJSON(line)
-			return ws.LogMessage{
+			return types.LogMessage{
 				Seq:         ls.seq.Add(1),
 				Level:       message.Level,
 				Message:     message.Message,
@@ -363,7 +366,7 @@ func (h *WebSocketHandler) ContainerLogs(c *echo.Context) error {
 		return err
 	}
 	if accessErr := h.containerService.CheckContainerAccess(c.Request().Context(), c.Param("id"), authz.PermContainersLogs, containerID); accessErr != nil {
-		return c.JSON(http.StatusForbidden, map[string]any{"success": false, "error": "permission denied: " + authz.PermContainersLogs})
+		return writeAccessError(c, accessErr)
 	}
 
 	streamLogs := h.containerLogStreamer
@@ -388,6 +391,42 @@ func (h *WebSocketHandler) ContainerLogs(c *echo.Context) error {
 	return nil
 }
 
+func (h *WebSocketHandler) serviceLogNormalizers(serviceID string) (func(string) types.LogMessage, func(string) string) {
+	names := map[string]string{}
+	normalizeJSON := func(line string) types.LogMessage {
+		message := normalizeContainerLogMessage(line)
+		details, text, _ := strings.Cut(message.Message, " ")
+		_, taskID, found := strings.Cut(details, serviceLogTaskDetail)
+		if !found {
+			return message
+		}
+		taskID, _, _ = strings.Cut(taskID, ",")
+		if _, known := names[taskID]; !known {
+			names[taskID] = taskID[:min(len(taskID), 12)]
+			taskNames, err := h.swarmService.ServiceTaskNames(h.ctx, serviceID)
+			if err != nil {
+				slog.DebugContext(h.ctx, "Could not read the task names of a service", "serviceId", serviceID, "error", err)
+			}
+			maps.Copy(names, taskNames)
+		}
+		return types.LogMessage{
+			Level:     message.Level,
+			Message:   text,
+			Service:   names[taskID],
+			Timestamp: message.Timestamp,
+		}
+	}
+	normalizeText := func(line string) string {
+		details, _, _ := strings.Cut(normalizeContainerLogMessage(line).Message, " ")
+		if !strings.Contains(details, serviceLogTaskDetail) {
+			return line
+		}
+		before, after, _ := strings.Cut(line, details)
+		return before + strings.TrimPrefix(after, " ")
+	}
+	return normalizeJSON, normalizeText
+}
+
 func (h *WebSocketHandler) ServiceLogs(c *echo.Context) error {
 	serviceID, ok, err := requireWSParam(c, "serviceId", "Service ID")
 	if !ok {
@@ -395,6 +434,7 @@ func (h *WebSocketHandler) ServiceLogs(c *echo.Context) error {
 	}
 
 	params := parseLogStreamParams(c)
+	normalizeJSON, normalizeText := h.serviceLogNormalizers(serviceID)
 	h.serveLogStream(c, types.WSKindServiceLogs, serviceID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
 			c.Request().Context(),
@@ -403,8 +443,8 @@ func (h *WebSocketHandler) ServiceLogs(c *echo.Context) error {
 			"service",
 			params,
 			h.swarmService.StreamServiceLogs,
-			normalizeContainerLogMessage,
-			nil,
+			normalizeJSON,
+			normalizeText,
 			onEmpty,
 		)
 	})

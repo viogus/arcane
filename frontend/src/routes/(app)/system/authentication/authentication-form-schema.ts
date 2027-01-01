@@ -1,7 +1,7 @@
+import type { Settings } from '@getarcaneapp/types';
 import { z } from 'zod/v4';
 
 import { m } from '#lib/paraglide/messages.js';
-import type { SettingKey, Settings } from '#lib/types/settings.js';
 
 const httpUrl = z.url({ protocol: /^https?$/ });
 const ldapUrl = z.url({ protocol: /^(ldaps?|ldapi|cldap)$/ });
@@ -31,6 +31,7 @@ const authenticationFields = z.object({
 	oidcIssuerUrl: z.string().trim(),
 	oidcScopes: z.string().trim(),
 	oidcGroupsClaim: z.string().trim(),
+	oidcPictureClaim: z.string().trim(),
 	oidcProviderName: z.string().trim(),
 	oidcProviderLogoUrl: z.string().trim(),
 	ldapEnabled: z.boolean(),
@@ -60,7 +61,7 @@ export type AuthenticationFormValues = z.infer<typeof authenticationFields>;
 
 interface SavedSettings {
 	values: () => Settings;
-	isLocked: (key: SettingKey) => boolean;
+	isLocked: (key: keyof Settings) => boolean;
 }
 
 export function authenticationFormSchema(saved: SavedSettings) {

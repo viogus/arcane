@@ -2,6 +2,7 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import type { GitOpsSync, GitOpsSyncBody, GitOpsSyncCounts, ImportGitOpsSyncRequest } from '@getarcaneapp/types';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -14,8 +15,6 @@
 	import { gitOpsSyncListQuery } from '#lib/query/gitops.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { gitOpsSyncService } from '#lib/services/gitops-sync-service.js';
-	import type { GitOpsSync, GitOpsSyncCounts, GitOpsSyncMode, ImportGitOpsSyncRequest } from '#lib/types/gitops.js';
-	import type { GitOpsSyncCreate, GitOpsSyncUpdate } from '#lib/types/ui/gitops.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { destinationEnvironmentId, hasShownPermission, readableEnvironments } from '#lib/utils/environments.js';
 	import { ResourceListPageState, scopedQueryOptions } from '#lib/utils/resource-list-page.svelte.js';
@@ -52,14 +51,14 @@
 			target,
 			environmentId
 		}: {
-			sync: GitOpsSyncCreate | GitOpsSyncUpdate;
+			sync: GitOpsSyncBody;
 			target: GitOpsSync | null;
 			environmentId: string;
 		}) => {
 			if (target) {
-				return gitOpsSyncService.updateSync(target.environmentId, target.id, sync as GitOpsSyncUpdate);
+				return gitOpsSyncService.updateSync(target.environmentId, target.id, sync);
 			}
-			return gitOpsSyncService.createSync(environmentId, sync as GitOpsSyncCreate);
+			return gitOpsSyncService.createSync(environmentId, sync);
 		},
 		onSuccess: async (_result, { target }) => {
 			if (target) {
@@ -84,7 +83,11 @@
 			gitOpsSyncService.importSyncs(environmentId, syncs),
 		onSuccess: async (response) => {
 			if (response.failedCount === 0) {
-				toast.success(m.git_sync_import_success({ count: response.successCount }));
+				toast.success(
+					response.successCount === 1
+						? m.git_sync_import_success_one()
+						: m.git_sync_import_success({ count: response.successCount })
+				);
 				isImportDialogOpen = false;
 			} else {
 				if (response.successCount > 0) {
@@ -95,7 +98,11 @@
 						})
 					);
 				} else {
-					toast.error(m.git_sync_import_failed_count({ count: response.failedCount }));
+					toast.error(
+						response.failedCount === 1
+							? m.git_sync_import_failed_count_one()
+							: m.git_sync_import_failed_count({ count: response.failedCount })
+					);
 				}
 
 				response.errors?.slice(0, 3).forEach((err) => toast.error(err));
@@ -114,16 +121,19 @@
 		successfulSyncs: 0,
 		deploySyncs: 0,
 		backupSyncs: 0,
-		bidirectionalSyncs: 0
+		bidirectionalSyncs: 0,
+		discoverSyncs: 0
 	};
 	const syncCounts = $derived(resourcesReady ? (syncs.counts ?? syncCountsFallback) : syncCountsFallback);
 
 	let dialogTargetType = $state<string | undefined>(undefined);
-	let dialogMode = $state<GitOpsSyncMode | undefined>(undefined);
+	let dialogMode = $state<NonNullable<GitOpsSync['mode']> | undefined>(undefined);
 	let dialogProjectId = $state<string | undefined>(undefined);
 
-	function parseSyncMode(value: string | null): GitOpsSyncMode | undefined {
-		return value === 'deploy' || value === 'backup' || value === 'bidirectional' ? value : undefined;
+	function parseSyncMode(value: string | null): NonNullable<GitOpsSync['mode']> | undefined {
+		return value === 'deploy' || value === 'backup' || value === 'bidirectional' || value === 'discover'
+			? value
+			: undefined;
 	}
 
 	afterNavigate(() => {
@@ -154,7 +164,11 @@
 		});
 	});
 
-	function openCreateSyncDialog(targetType?: string | Event, mode?: GitOpsSyncMode, projectId?: string) {
+	function openCreateSyncDialog(
+		targetType?: string | Event,
+		mode?: NonNullable<GitOpsSync['mode']>,
+		projectId?: string
+	) {
 		syncToEdit = null;
 		dialogTargetType = typeof targetType === 'string' ? targetType : undefined;
 		dialogMode = mode;
@@ -164,6 +178,11 @@
 	}
 
 	function openEditSyncDialog(sync: GitOpsSync) {
+		// A discovered sync takes its settings from its discovery sync.
+		if (sync.parentSyncId) {
+			void openEditSyncDialogById(sync.environmentId, sync.parentSyncId);
+			return;
+		}
 		syncToEdit = sync;
 		dialogTargetType = undefined;
 		dialogMode = undefined;
@@ -187,13 +206,7 @@
 		});
 	}
 
-	function handleSyncDialogSubmit({
-		sync,
-		isEditMode
-	}: {
-		sync: GitOpsSyncCreate | GitOpsSyncUpdate;
-		isEditMode: boolean;
-	}) {
+	function handleSyncDialogSubmit({ sync, isEditMode }: { sync: GitOpsSyncBody; isEditMode: boolean }) {
 		saveSyncMutation.mutate({
 			sync,
 			target: isEditMode && syncToEdit?.id ? syncToEdit : null,
@@ -213,7 +226,7 @@
 					id: 'create',
 					action: 'create',
 					placement: 'primary',
-					label: m.common_add_button({ resource: m.resource_sync_cap() }),
+					label: m.git_sync_add_title(),
 					onclick: () => {
 						pickedEnvironmentId = '';
 						openCreateSyncDialog();

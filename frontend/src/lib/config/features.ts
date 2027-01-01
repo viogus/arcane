@@ -1,4 +1,4 @@
-import type { FeatureDefinition } from '#lib/types/features.js';
+import type { FeatureDisabledError, Settings } from '@getarcaneapp/types';
 
 export const featureDefinitions = [
 	{
@@ -26,4 +26,8 @@ export const featureDefinitions = [
 		settingKey: 'metricsEnabled',
 		defaultEnabled: true
 	}
-] as const satisfies readonly FeatureDefinition[];
+] as const satisfies readonly {
+	id: FeatureDisabledError['feature'];
+	settingKey: keyof Settings;
+	defaultEnabled: boolean;
+}[];

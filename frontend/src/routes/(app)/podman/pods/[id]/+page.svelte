@@ -1,6 +1,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { PodmanPodActionAction } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 
 	import ActionButtonGroup from '#lib/components/action-button-group/action-button-group.svelte';
@@ -8,9 +12,6 @@
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import { InspectJsonCard } from '#lib/components/resource-detail/index.js';
 	import ResourceNotFound from '#lib/components/resource-not-found.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import {
 		AlertIcon,
@@ -26,7 +27,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { podmanPodQuery } from '#lib/query/podman.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
-	import type { PodmanPodAction } from '#lib/types/ui/podman.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { podmanStateVariant } from '#lib/utils/podman.js';
@@ -37,7 +37,7 @@
 	import PodProcesses from '../components/pod-processes.svelte';
 	import PodResources from '../components/pod-resources.svelte';
 	import PodStats from '../components/pod-stats.svelte';
-	import { confirmRemovePod, podActionLabels, podActionPermissions, runPodAction } from '../pod-actions';
+	import { availablePodActions, confirmRemovePod, podActionLabels, runPodAction } from '../pod-actions';
 
 	let { data } = $props();
 
@@ -51,41 +51,43 @@
 	const pod = $derived(podQuery.data ?? data.pod);
 	const isRunning = $derived(pod.state.toLowerCase() === 'running');
 
-	let pendingAction = $state<PodmanPodAction | null>(null);
+	const primaryActions: PodmanPodActionAction[] = ['stop', 'unpause', 'start'];
+	let pendingAction = $state<PodmanPodActionAction | null>(null);
 
 	async function refresh() {
 		await queryClient.invalidateQueries({ queryKey: queryKeys.podman.environment(envId) });
 	}
 
-	function lifecycleButton(action: PodmanPodAction, placement: 'primary' | 'secondary' | 'menu'): ActionButton[] {
-		if (!hasPermission(podActionPermissions[action], envId)) return [];
-		return [
-			{
-				id: action,
-				action,
-				group: 'lifecycle',
-				placement,
-				label: podActionLabels[action](),
-				loading: pendingAction === action,
-				disabled: pendingAction !== null,
-				onclick: () =>
-					runPodAction(
-						{ ...pod, environmentId: envId },
-						action,
-						refresh,
-						(loading) => (pendingAction = loading ? action : null)
-					)
-			}
-		];
+	function lifecycleButton(action: PodmanPodActionAction, placement: 'primary' | 'secondary' | 'menu'): ActionButton {
+		return {
+			id: action,
+			action,
+			group: 'lifecycle',
+			placement,
+			label: podActionLabels[action](),
+			loading: pendingAction === action,
+			disabled: pendingAction !== null,
+			onclick: () =>
+				runPodAction(
+					{ ...pod, environmentId: envId },
+					action,
+					refresh,
+					(loading) => (pendingAction = loading ? action : null)
+				)
+		};
 	}
 
 	const actions: ActionButton[] = $derived.by(() => {
-		const buttons = [
-			...(isRunning ? lifecycleButton('stop', 'primary') : lifecycleButton('start', 'primary')),
-			...lifecycleButton('restart', 'secondary'),
-			...(pod.state.toLowerCase() === 'paused' ? lifecycleButton('unpause', 'menu') : lifecycleButton('pause', 'menu')),
-			...lifecycleButton('kill', 'menu')
-		];
+		const available = availablePodActions(
+			pod.state,
+			(pod.containers ?? []).map((container) => container.state),
+			envId
+		);
+		const primary = primaryActions.find((action) => available.includes(action));
+		const buttons = available.map((action) => {
+			if (action === primary) return lifecycleButton(action, 'primary');
+			return lifecycleButton(action, action === 'restart' ? 'secondary' : 'menu');
+		});
 		if (hasPermission('podman-pods:delete', envId)) {
 			buttons.push({
 				id: 'remove',
@@ -124,12 +126,9 @@
 	>
 		{#snippet headerInfo()}
 			<div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-				<div class="flex min-h-9 min-w-0 items-center">
+				<div class="flex min-h-9 min-w-0 items-center @max-xl:flex-wrap">
 					<EnvironmentDestinationSelect value={envId} variant="prefix" readonly />
-					<h1
-						class="max-w-40 min-w-0 truncate text-sm font-semibold sm:max-w-56 md:max-w-72 lg:max-w-88"
-						title={pod.name}
-					>
+					<h1 class="min-w-0 truncate text-sm font-semibold sm:max-w-56 md:max-w-72 lg:max-w-88" title={pod.name}>
 						{pod.name}
 					</h1>
 				</div>

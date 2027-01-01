@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/database"
 )
 
 func TestNormalizeDockerHost(t *testing.T) {
@@ -44,31 +45,31 @@ func TestNormalizeDockerHost(t *testing.T) {
 
 func TestValidateEnvironmentTargetInternal(t *testing.T) {
 	t.Run("docker host environment needs no API URL", func(t *testing.T) {
-		env := &Environment{Name: "dh", DockerHost: new(" tcp://192.168.2.33:2375 ")}
+		env := &database.Environment{Name: "dh", DockerHost: new(" tcp://192.168.2.33:2375 ")}
 		require.NoError(t, validateEnvironmentTargetInternal(env))
 		assert.Equal(t, "tcp://192.168.2.33:2375", env.DockerHostURL())
 		assert.True(t, env.IsDockerHost())
 	})
 
 	t.Run("docker host environment rejects an API URL", func(t *testing.T) {
-		env := &Environment{Name: "dh", ApiUrl: "http://agent:3553", DockerHost: new("tcp://192.168.2.33:2375")}
+		env := &database.Environment{Name: "dh", ApiURL: "http://agent:3553", DockerHost: new("tcp://192.168.2.33:2375")}
 		require.Error(t, validateEnvironmentTargetInternal(env))
 	})
 
 	t.Run("docker host environment rejects an agent token", func(t *testing.T) {
-		env := &Environment{Name: "dh", AccessToken: new("arc_token"), DockerHost: new("tcp://192.168.2.33:2375")}
+		env := &database.Environment{Name: "dh", AccessToken: new("arc_token"), DockerHost: new("tcp://192.168.2.33:2375")}
 		require.Error(t, validateEnvironmentTargetInternal(env))
 	})
 
 	t.Run("agent environment needs no explicit API URL", func(t *testing.T) {
 		// Create generates an agent endpoint when the caller omits one.
-		require.NoError(t, validateEnvironmentTargetInternal(&Environment{Name: "agent"}))
-		require.NoError(t, validateEnvironmentTargetInternal(&Environment{Name: "agent", ApiUrl: "http://agent:3553"}))
+		require.NoError(t, validateEnvironmentTargetInternal(&database.Environment{Name: "agent"}))
+		require.NoError(t, validateEnvironmentTargetInternal(&database.Environment{Name: "agent", ApiURL: "http://agent:3553"}))
 	})
 }
 
 func TestApplyDockerHostUpdateInternal(t *testing.T) {
-	agentEnv := &Environment{ApiUrl: "http://agent:3553", AccessToken: new("arc_token"), ApiKeyID: new("key-1")}
+	agentEnv := &database.Environment{ApiURL: "http://agent:3553", AccessToken: new("arc_token"), ApiKeyID: new("key-1")}
 
 	t.Run("switching to a docker host unbinds the agent", func(t *testing.T) {
 		updates := map[string]any{"docker_host": " tcp://192.168.2.33:2375 "}
@@ -91,7 +92,7 @@ func TestApplyDockerHostUpdateInternal(t *testing.T) {
 	})
 
 	t.Run("a docker host environment rejects agent bindings", func(t *testing.T) {
-		dockerHostEnv := &Environment{DockerHost: new("tcp://192.168.2.33:2375")}
+		dockerHostEnv := &database.Environment{DockerHost: new("tcp://192.168.2.33:2375")}
 		require.Error(t, applyDockerHostUpdateInternal(map[string]any{"api_url": "http://agent:3553"}, dockerHostEnv))
 		require.Error(t, applyDockerHostUpdateInternal(map[string]any{"access_token": "arc_token"}, dockerHostEnv))
 		// Blanking the API URL is a no-op for a docker-host environment: the daemon is its target.
@@ -99,7 +100,7 @@ func TestApplyDockerHostUpdateInternal(t *testing.T) {
 	})
 
 	t.Run("clearing the docker host returns to the agent flow", func(t *testing.T) {
-		dockerHostEnv := &Environment{DockerHost: new("tcp://192.168.2.33:2375")}
+		dockerHostEnv := &database.Environment{DockerHost: new("tcp://192.168.2.33:2375")}
 		updates := map[string]any{"docker_host": "", "api_url": "http://agent:3553"}
 		require.NoError(t, applyDockerHostUpdateInternal(updates, dockerHostEnv))
 		assert.Empty(t, updates["docker_host"])

@@ -1,5 +1,6 @@
 import { resolve } from '$app/paths';
 import type { ResolvedPathname } from '$app/types';
+import type { DashboardWidgetConfig } from '@getarcaneapp/types';
 
 import {
 	ContainersIcon,
@@ -10,7 +11,6 @@ import {
 	type IconType
 } from '#lib/icons/index.js';
 import { m } from '#lib/paraglide/messages.js';
-import type { DashboardResourceKind } from '#lib/types/user.js';
 
 export type ResourceFilterKey = 'status' | 'updates' | 'inUse' | 'label';
 
@@ -25,7 +25,7 @@ export interface ResourceKindDefinition {
 	statuses: ResourceOption[];
 }
 
-export const RESOURCE_KINDS: Record<DashboardResourceKind, ResourceKindDefinition> = {
+export const RESOURCE_KINDS: Record<NonNullable<DashboardWidgetConfig['resourceKind']>, ResourceKindDefinition> = {
 	containers: {
 		label: m.containers,
 		icon: ContainersIcon,
@@ -85,7 +85,7 @@ export const RESOURCE_KINDS: Record<DashboardResourceKind, ResourceKindDefinitio
 	}
 };
 
-export const RESOURCE_KIND_KEYS = Object.keys(RESOURCE_KINDS) as DashboardResourceKind[];
+export const RESOURCE_KIND_KEYS = Object.keys(RESOURCE_KINDS) as NonNullable<DashboardWidgetConfig['resourceKind']>[];
 
 export const DEFAULT_RESOURCE_LIMIT = 5;
 

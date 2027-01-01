@@ -1,6 +1,7 @@
 package policies
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -17,6 +19,7 @@ import (
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
@@ -33,13 +36,15 @@ type (
 	}
 
 	GetVolumeBackupPolicyInput struct {
+		handlerutil.VolumeInput
+
 		EnvironmentID string `path:"id" doc:"Environment ID"`
-		VolumeName    string `path:"volumeName" doc:"Volume name"`
 	}
 
 	UpdateVolumeBackupPolicyInput struct {
+		handlerutil.VolumeInput
+
 		EnvironmentID string                           `path:"id" doc:"Environment ID"`
-		VolumeName    string                           `path:"volumeName" doc:"Volume name"`
 		Body          types.UpdateVolumeBackupPolicies `doc:"Scheduled volume backup policies"`
 	}
 )
@@ -113,16 +118,16 @@ func (h *Handler) UpdateBackupPolicy(ctx context.Context, input *UpdateVolumeBac
 		},
 	}, func(activityCtx context.Context) error {
 		if isRemoteAgent {
-			hasS3 := slices.ContainsFunc(input.Body.Policies, func(policy types.UpdateBackupPolicy) bool {
-				return policy.S3Enabled
-			})
 			h.environmentService.RemoteTransport.ForgetSyncState(input.EnvironmentID)
-			if syncErr := h.environmentService.SyncS3DestinationsToEnvironment(activityCtx, input.EnvironmentID); syncErr != nil {
-				if hasS3 {
+			if syncErr := h.environmentService.SyncRemoteDestinationsToEnvironment(activityCtx, input.EnvironmentID); syncErr != nil {
+				refusal, answered := errors.AsType[*agent.StatusError](syncErr)
+				if slices.ContainsFunc(input.Body.Policies, func(policy types.UpdateBackupPolicy) bool {
+					return policy.S3Enabled && (!answered || refusal.StatusCode != http.StatusConflict || bytes.Contains(refusal.Body, []byte(strings.TrimSpace(policy.S3DestinationID))))
+				}) {
 					errorStatus = http.StatusBadGateway
-					return fmt.Errorf("failed to synchronize S3 destinations to environment: %w", syncErr)
+					return fmt.Errorf("failed to synchronize remote destinations to environment: %w", syncErr)
 				}
-				slog.WarnContext(activityCtx, "S3 destination sync failed before local-only volume backup policy write", "environmentId", input.EnvironmentID, "error", syncErr)
+				slog.WarnContext(activityCtx, "remote destination sync failed before a volume backup policy write that does not need it", "environmentId", input.EnvironmentID, "error", syncErr)
 			}
 			remotePath := fmt.Sprintf("/api/agents/0/volumes/%s/backups/policy", url.PathEscape(input.VolumeName))
 			remoteResponse, proxyErr = handlerutil.RemoteJSONProxy(
@@ -147,7 +152,7 @@ func (h *Handler) UpdateBackupPolicy(ctx context.Context, input *UpdateVolumeBac
 		if errorStatus == http.StatusBadGateway {
 			return nil, huma.NewError(errorStatus, err.Error())
 		}
-		if errors.Is(err, common.ErrValidation) {
+		if errors.Is(err, common.ErrValidation) || errors.Is(err, common.ErrConflict) {
 			return nil, handlerutil.APIError(err)
 		}
 		return nil, huma.Error400BadRequest(err.Error())

@@ -9,8 +9,6 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
-	kit "kit.getarcane.app"
-
 	authInternal "getarcane.dev/arcane/v3/internal/auth"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
@@ -211,7 +209,7 @@ func (h *OidcHandler) HandleOidcCallback(ctx context.Context, input *HandleOidcC
 		return nil, huma.Error400BadRequest("OIDC callback failed: " + err.Error())
 	}
 
-	// Reconcile the provider identity first, then require passkey MFA before
+	// Reconcile the provider identity first, then require MFA before
 	// creating a session for accounts that enabled it.
 	meta := handlerutil.SessionMetaFromContext(ctx, input.UserAgent)
 	userModel, isNewUser, err := h.authService.PrepareOidcLogin(ctx, *userInfo, tokenResp)
@@ -225,11 +223,12 @@ func (h *OidcHandler) HandleOidcCallback(ctx context.Context, input *HandleOidcC
 		}
 		return nil, huma.Error500InternalServerError("Authentication failed")
 	}
+	h.oidcService.SyncAvatar(ctx, userModel.ID, userInfo.Extra)
 
 	clearStateCookie := cookie.BuildClearOidcStateCookieString(cookie.SecureCookieFromContext(ctx))
 	setCookies := []string{clearStateCookie}
-	if userModel.PasskeyMFAEnabled {
-		challenge, beginMFAAuthenticationErr := h.passkeyService.BeginMFAAuthentication(ctx, userModel.ID, meta, sessionInternal.UserSessionSourceOidc)
+	if userModel.PasskeyMfaEnabled {
+		challenge, beginMFAAuthenticationErr := h.passkeyService.BeginMFAAuthentication(ctx, userModel, meta, sessionInternal.UserSessionSourceOidc)
 		if beginMFAAuthenticationErr != nil {
 			return nil, huma.Error500InternalServerError("Authentication failed")
 		}
@@ -323,7 +322,8 @@ func (h *OidcHandler) ExchangeDeviceToken(ctx context.Context, input *ExchangeDe
 		}
 		return nil, huma.Error500InternalServerError("Authentication failed")
 	}
-	if userModel.PasskeyMFAEnabled {
+	h.oidcService.SyncAvatar(ctx, userModel.ID, userInfo.Extra)
+	if userModel.PasskeyMfaEnabled {
 		return nil, huma.Error403Forbidden("mfa_required")
 	}
 	tokenPair, err := h.authService.CompleteLogin(ctx, userModel, meta, sessionInternal.UserSessionSourceOidc, "", database.JSON{
@@ -389,18 +389,7 @@ func (h *OidcHandler) UpdateOidcRoleMapping(ctx context.Context, input *UpdateOi
 	if err != nil {
 		return nil, huma.Error400BadRequest("invalid request body")
 	}
-	current, err := h.roleService.GetOidcMapping(ctx, input.ID)
-	if err != nil {
-		apiErr := common.ToAPIError(err)
-		return nil, huma.NewError(apiErr.HTTPStatus(), apiErr.Message)
-	}
-	mapping, err := h.roleService.UpdateOidcMapping(
-		ctx,
-		input.ID,
-		kit.Ternary(submitted["claimValue"], input.Body.ClaimValue, current.ClaimValue),
-		kit.Ternary(submitted["roleId"], input.Body.RoleID, current.RoleID),
-		kit.Ternary(submitted["environmentId"], input.Body.EnvironmentID, current.EnvironmentID),
-	)
+	mapping, err := h.roleService.UpdateOidcMapping(ctx, input.ID, input.Body, submitted)
 	if err != nil {
 		apiErr := common.ToAPIError(err)
 		return nil, huma.NewError(apiErr.HTTPStatus(), apiErr.Message)
@@ -429,7 +418,7 @@ func (h *OidcHandler) DeleteOidcRoleMapping(ctx context.Context, input *DeleteOi
 	return out, nil
 }
 
-func toOidcMappingDTO(m *roleInternal.OidcRoleMapping) types.OidcRoleMapping {
+func toOidcMappingDTO(m *database.OidcRoleMapping) types.OidcRoleMapping {
 	return types.OidcRoleMapping{
 		ID:            m.ID,
 		ClaimValue:    m.ClaimValue,

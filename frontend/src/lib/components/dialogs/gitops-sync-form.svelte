@@ -1,14 +1,23 @@
 <script lang="ts" module>
+	import type {
+		FileTreeNode,
+		GitBranchInfo,
+		GitOpsSync,
+		GitOpsSyncBody,
+		GitRepository,
+		Project
+	} from '@getarcaneapp/types';
 	import { z } from 'zod/v4';
 
 	import { m } from '#lib/paraglide/messages.js';
-	import type { GitOpsSyncMode } from '#lib/types/gitops.js';
 	import type { FormInput } from '#lib/types/ui/form.js';
+	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
+	import type { ResolvedSettings } from '#lib/types/ui/settings.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
 	export type LockedLimits = Record<'files' | 'total' | 'binary', FormInput<number> | undefined>;
 
-	export function gitOpsSyncFormSchema(syncMode: () => GitOpsSyncMode) {
+	export function gitOpsSyncFormSchema(syncMode: () => NonNullable<GitOpsSync['mode']>) {
 		const limit = z.int(m.non_negative_integer()).nonnegative(m.non_negative_integer());
 		const positiveInteger = z.int(m.positive_integer()).positive(m.positive_integer());
 		return z
@@ -23,6 +32,10 @@
 				backupDirectory: z.string().trim(),
 				commitMessage: z.string().trim(),
 				backupPaths: z.array(z.string()),
+				discoverPath: z.string().trim(),
+				discoverInclude: z.string(),
+				discoverExclude: z.string(),
+				discoverPrune: z.boolean(),
 				includeEnvFile: z.boolean(),
 				backupOnSave: z.boolean(),
 				syncDirectory: z.boolean(),
@@ -42,11 +55,12 @@
 			})
 			.check((ctx) => {
 				const value = ctx.value;
-				if (syncMode() !== 'deploy') {
-					if (syncMode() === 'backup' && !value.projectId) {
+				const currentMode = syncMode();
+				if (currentMode === 'backup' || currentMode === 'bidirectional') {
+					if (currentMode === 'backup' && !value.projectId) {
 						ctx.issues.push({ code: 'custom', message: m.project_required(), path: ['projectId'], input: value });
 					}
-					if (syncMode() === 'bidirectional' && !value.projectId && !value.name) {
+					if (currentMode === 'bidirectional' && !value.projectId && !value.name) {
 						ctx.issues.push({ code: 'custom', message: m.common_name_required(), path: ['name'], input: value });
 					}
 					if (!value.backupDirectory) {
@@ -71,7 +85,7 @@
 				if (!value.name) {
 					ctx.issues.push({ code: 'custom', message: m.common_name_required(), path: ['name'], input: value });
 				}
-				if (!value.composePath) {
+				if (currentMode === 'deploy' && !value.composePath) {
 					ctx.issues.push({ code: 'custom', message: m.common_required(), path: ['composePath'], input: value });
 				}
 			});
@@ -84,6 +98,8 @@
 </script>
 
 <script lang="ts">
+	import { Button } from '@getarcaneapp/ui/button';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { RadioGroup as RadioGroupPrimitive } from 'bits-ui';
 	import { untrack } from 'svelte';
@@ -91,8 +107,6 @@
 
 	import FileBrowserDialog from '#lib/components/dialogs/file-browser-dialog.svelte';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import { useWorkspaceFolders } from '#lib/hooks/use-workspace-folders.svelte.js';
 	import { FolderOpenIcon } from '#lib/icons/index.js';
 	import { gitRepositoryBranchesQuery, gitRepositoryListQuery } from '#lib/query/git-repositories.js';
@@ -100,11 +114,6 @@
 	import { projectWorkspaceFolderQuery } from '#lib/query/projects.js';
 	import { projectListForEnvironmentQuery } from '#lib/query/projects.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import type { FileTreeNode, GitBranchInfo, GitOpsSync, GitRepository } from '#lib/types/gitops.js';
-	import type { Project } from '#lib/types/project.js';
-	import type { GitOpsSyncCreate, GitOpsSyncUpdate, GitOpsSyncWritable } from '#lib/types/ui/gitops.js';
-	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
-	import type { ResolvedSettings } from '#lib/types/ui/settings.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import type { WorkspaceDisplayEntry } from '#lib/utils/workspace-files.js';
@@ -117,11 +126,11 @@
 		open: boolean;
 		syncToEdit: GitOpsSync | null;
 		environmentId: string;
-		mode: GitOpsSyncMode;
+		mode: NonNullable<GitOpsSync['mode']>;
 		targetType?: string;
 		projectId?: string;
 		settings: ResolvedSettings;
-		onSubmit: (detail: { sync: GitOpsSyncCreate | GitOpsSyncUpdate; isEditMode: boolean }) => void;
+		onSubmit: (detail: { sync: GitOpsSyncBody; isEditMode: boolean }) => void;
 	};
 
 	let {
@@ -150,8 +159,9 @@
 	});
 
 	const canManageLifecycle = $derived(hasPermission('gitops:lifecycle', environmentId));
-	const modeAllowed = $derived<Record<GitOpsSyncMode, boolean>>({
+	const modeAllowed = $derived<Record<NonNullable<GitOpsSync['mode']>, boolean>>({
 		deploy: true,
+		discover: true,
 		backup: hasPermission('gitops:backup', environmentId),
 		bidirectional: hasPermission('gitops:bidirectional', environmentId)
 	});
@@ -171,6 +181,7 @@
 	let selectedTargetType = $state<GitOpsSyncTargetType>(
 		untrack(() => normalizeTargetType(syncToEdit?.targetType ?? targetType))
 	);
+	const prunePermission = $derived(selectedTargetType === 'swarm_stack' ? 'swarm-stacks:delete' : 'projects:delete');
 
 	const envFileName = '.env';
 	const bytesPerMegabyte = 1024 * 1024;
@@ -215,6 +226,10 @@
 			backupDirectory: syncToEdit?.backupDirectory ?? '',
 			commitMessage: syncToEdit?.commitMessage ?? '',
 			backupPaths: syncToEdit?.backupPaths ?? [],
+			discoverPath: syncToEdit?.discoverPath ?? '',
+			discoverInclude: (syncToEdit?.discoverInclude ?? []).join('\n'),
+			discoverExclude: (syncToEdit?.discoverExclude ?? []).join('\n'),
+			discoverPrune: syncToEdit?.discoverPrune ?? false,
 			includeEnvFile: syncToEdit?.backupPaths?.includes(envFileName) ?? false,
 			backupOnSave: syncToEdit?.backupOnSave ?? true,
 			syncDirectory: syncToEdit?.syncDirectory ?? false,
@@ -237,7 +252,7 @@
 	function agentLimit(key: 'gitSyncMaxFiles' | 'gitSyncMaxTotalSizeMb' | 'gitSyncMaxBinarySizeMb') {
 		const meta = agentSettings.meta[key];
 		if (!meta || meta.source === 'default') return undefined;
-		return { value: settings[key], error: null };
+		return { value: settings[key] ?? 0, error: null };
 	}
 
 	const lockedLimits = $derived({
@@ -328,13 +343,15 @@
 
 	const isBackupMode = $derived(mode === 'backup');
 	const isBidirectionalMode = $derived(mode === 'bidirectional');
-	const pushesToGit = $derived(mode !== 'deploy');
+	const isDiscoverMode = $derived(mode === 'discover');
+	const pushesToGit = $derived(mode === 'backup' || mode === 'bidirectional');
 
 	const allDirectionOptions = [
 		{ value: 'deploy', label: m.pull(), description: m.deploy_from_git_description() },
+		{ value: 'discover', label: m.git_sync_discover(), description: m.git_sync_discover_description() },
 		{ value: 'backup', label: m.push(), description: m.back_up_to_git_description() },
 		{ value: 'bidirectional', label: m.pull_and_push(), description: m.pull_and_push_description() }
-	] satisfies { value: GitOpsSyncMode; label: string; description: string }[];
+	] satisfies { value: NonNullable<GitOpsSync['mode']>; label: string; description: string }[];
 	const directionOptions = $derived(allDirectionOptions.filter((option) => isEditMode || modeAllowed[option.value]));
 	const selectedDirection = $derived(allDirectionOptions.find((option) => option.value === mode));
 
@@ -377,7 +394,7 @@
 	});
 	const selectedProject = $derived(projects.find((project) => project.id === selectedProjectId));
 	const suggestedBackupDirectory = $derived.by(() => {
-		if (!selectedProject) return inputs.composePath.value.split('/').slice(0, -1).join('/');
+		if (!selectedProject) return inputs.composePath.value.split('/').slice(0, -1).join('/') || '.';
 		// Display names can hold slashes, backslashes, colons or dots that the backend rejects in a repository path.
 		const environmentFolder = environmentStore.available
 			.find((env) => env.id === environmentId)
@@ -387,7 +404,8 @@
 	});
 	const effectiveBackupDirectory = $derived(inputs.backupDirectory.value.trim() || suggestedBackupDirectory);
 	const hookBrowseRoot = $derived.by(() => {
-		if (isBidirectionalMode) return effectiveBackupDirectory;
+		if (isBidirectionalMode) return ['.', '/'].includes(effectiveBackupDirectory) ? '' : effectiveBackupDirectory;
+		if (isDiscoverMode) return inputs.discoverPath.value.trim();
 		const composePath = inputs.composePath.value;
 		return composePath.includes('/') ? composePath.slice(0, composePath.lastIndexOf('/')) : '';
 	});
@@ -498,13 +516,13 @@
 		}
 	}
 
-	function handleModeChange(value: GitOpsSyncMode) {
+	function handleModeChange(value: NonNullable<GitOpsSync['mode']>) {
 		mode = value;
 		if (value !== 'bidirectional') return;
 		if (selectedTargetType !== 'project') handleTargetTypeChange('project');
 	}
 
-	function buildBackupPayload(data: z.infer<GitOpsSyncFormSchema>): GitOpsSyncCreate | GitOpsSyncUpdate {
+	function buildBackupPayload(data: z.infer<GitOpsSyncFormSchema>): GitOpsSyncBody {
 		const name = data.name || backupNamePlaceholder;
 		const repositoryId = selectedRepository?.value || data.repositoryId;
 
@@ -552,7 +570,7 @@
 		};
 	}
 
-	function buildBidirectionalPayload(data: z.infer<GitOpsSyncFormSchema>): GitOpsSyncCreate | GitOpsSyncUpdate {
+	function buildBidirectionalPayload(data: z.infer<GitOpsSyncFormSchema>): GitOpsSyncBody {
 		const fields = {
 			name: data.name || backupNamePlaceholder,
 			repositoryId: selectedRepository?.value || data.repositoryId,
@@ -580,7 +598,7 @@
 			};
 		}
 
-		return changedFields<GitOpsSyncUpdate, GitOpsSyncWritable>(
+		return changedFields<GitOpsSyncBody, keyof GitOpsSyncBody>(
 			{
 				...syncToEdit,
 				envContent: syncToEdit.envContent ?? '',
@@ -591,7 +609,14 @@
 		);
 	}
 
-	function applyLifecycleFields(data: z.infer<GitOpsSyncFormSchema>, payload: GitOpsSyncCreate | GitOpsSyncUpdate) {
+	function patternLines(raw: string): string[] {
+		return raw
+			.split('\n')
+			.map((line) => line.trim())
+			.filter(Boolean);
+	}
+
+	function applyLifecycleFields(data: z.infer<GitOpsSyncFormSchema>, payload: GitOpsSyncBody) {
 		if (!shouldSubmitLifecycleFields(data)) return payload;
 		return {
 			...payload,
@@ -647,15 +672,24 @@
 			return;
 		}
 
-		const fields: GitOpsSyncCreate = {
+		const fields: GitOpsSyncBody = {
 			name: data.name,
 			repositoryId: selectedRepository?.value || data.repositoryId,
 			branch: data.branch,
-			composePath: data.composePath,
-			composeOverridePath: data.composeOverridePath,
+			...(isDiscoverMode
+				? {
+						discoverPath: data.discoverPath,
+						discoverInclude: patternLines(data.discoverInclude),
+						discoverExclude: patternLines(data.discoverExclude),
+						discoverPrune: data.discoverPrune
+					}
+				: {
+						composePath: data.composePath,
+						composeOverridePath: data.composeOverridePath,
+						projectName: selectedProject?.name ?? data.name
+					}),
 			envContent: data.envContent,
 			targetType: selectedTargetType,
-			projectName: selectedProject?.name ?? data.name,
 			syncDirectory: data.syncDirectory,
 			pullImageAfterSync: data.pullImageAfterSync,
 			redeployPolicy: data.redeployPolicy,
@@ -664,16 +698,21 @@
 			syncInterval: data.syncInterval
 		};
 
-		let payload: GitOpsSyncCreate | GitOpsSyncUpdate = {
+		let payload: GitOpsSyncBody = {
 			...fields,
-			...(data.projectId ? { projectId: data.projectId } : {})
+			...(isDiscoverMode && { mode }),
+			...(!isDiscoverMode && data.projectId && { projectId: data.projectId })
 		};
 		if (isEditMode && syncToEdit) {
-			payload = changedFields<GitOpsSyncUpdate, GitOpsSyncWritable>(
+			payload = changedFields<GitOpsSyncBody, keyof GitOpsSyncBody>(
 				{
 					...syncToEdit,
 					composeOverridePath: syncToEdit.composeOverridePath ?? '',
-					envContent: syncToEdit.envContent ?? ''
+					envContent: syncToEdit.envContent ?? '',
+					discoverPath: syncToEdit.discoverPath ?? '',
+					discoverInclude: syncToEdit.discoverInclude ?? [],
+					discoverExclude: syncToEdit.discoverExclude ?? [],
+					discoverPrune: syncToEdit.discoverPrune ?? false
 				},
 				fields
 			);
@@ -744,7 +783,7 @@
 				<RadioGroupPrimitive.Root
 					class="inline-flex max-w-full flex-wrap items-center justify-start gap-1 rounded-lg border border-border/60 bg-muted/40 p-1 text-muted-foreground"
 					value={mode}
-					onValueChange={(value) => handleModeChange(value as GitOpsSyncMode)}
+					onValueChange={(value) => handleModeChange(value as NonNullable<GitOpsSync['mode']>)}
 					aria-label={m.direction()}
 				>
 					{#each directionOptions as option (option.value)}
@@ -789,6 +828,7 @@
 			<GitOpsSyncFormFields
 				{form}
 				bidirectional={isBidirectionalMode}
+				discover={isDiscoverMode}
 				{isEditMode}
 				{selectedTargetType}
 				onTargetTypeChange={handleTargetTypeChange}
@@ -797,6 +837,7 @@
 				{lockedLimits}
 				{lifecycleEnabled}
 				{canManageLifecycle}
+				missingPrunePermission={hasPermission(prunePermission, environmentId) ? undefined : prunePermission}
 				{hookConfigured}
 				source={sourceFields}
 				{browseButton}

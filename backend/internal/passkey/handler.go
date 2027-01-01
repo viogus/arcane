@@ -11,6 +11,7 @@ import (
 
 	authInternal "getarcane.dev/arcane/v3/internal/auth"
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/database"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	sessionInternal "getarcane.dev/arcane/v3/internal/session"
 	userInternal "getarcane.dev/arcane/v3/internal/user"
@@ -60,6 +61,15 @@ type (
 	recoveryBody struct {
 		TransactionID string `json:"transactionId"`
 		Code          string `json:"code"`
+	}
+
+	totpEnrollmentFinishBody struct {
+		CeremonyID string `json:"ceremonyId"`
+		Code       string `json:"code"`
+	}
+
+	totpReauthBody struct {
+		Code string `json:"code"`
 	}
 
 	renamePasskeyBody struct {
@@ -156,13 +166,17 @@ type (
 		StepUpToken string `header:"X-Step-Up-Token"`
 	}
 
+	TOTPEnrollmentFinishInput struct {
+		Body totpEnrollmentFinishBody
+	}
+
+	TOTPStepUpInput struct {
+		Body totpReauthBody
+	}
+
 	MFARecoveryActionInput struct {
 		StepUpToken string `header:"X-Step-Up-Token"`
 		Action      string `query:"action" required:"true" enum:"regenerate" doc:"Recovery code action"`
-	}
-
-	RecoveryCodesResponse struct {
-		Codes []string `json:"codes" doc:"Recovery codes; shown only once"`
 	}
 )
 
@@ -201,7 +215,7 @@ func (h *PasskeyHandler) FinishPasskeyLogin(ctx context.Context, input *PasskeyL
 	meta := types.SessionMeta{UserAgent: input.UserAgent, IPAddress: middleware.GetRemoteAddrFromContext(ctx)}
 	tokenPair, err := h.authService.CompleteLogin(ctx, userModel, meta, sessionInternal.UserSessionSourcePasskey, "")
 	if err != nil {
-		return nil, huma.Error500InternalServerError("authentication failed")
+		return nil, passkeyHTTPError(err)
 	}
 	response, err := h.authenticationResponse(ctx, userModel, tokenPair)
 	if err != nil {
@@ -233,7 +247,7 @@ func (h *PasskeyHandler) ExchangeMobilePasskeyLogin(ctx context.Context, input *
 	meta := types.SessionMeta{UserAgent: input.UserAgent, IPAddress: middleware.GetRemoteAddrFromContext(ctx)}
 	tokenPair, err := h.authService.CompleteLogin(ctx, userModel, meta, sessionInternal.UserSessionSourcePasskey, "")
 	if err != nil {
-		return nil, huma.Error500InternalServerError("authentication failed")
+		return nil, passkeyHTTPError(err)
 	}
 	response, err := h.authenticationResponse(ctx, userModel, tokenPair)
 	if err != nil {
@@ -263,7 +277,7 @@ func (h *PasskeyHandler) FinishMFA(ctx context.Context, input *PasskeyMFAFinishI
 	}
 	tokenPair, err := h.authService.CompleteLogin(ctx, completion.User, completion.Meta, completion.Source, completion.Meta.MFAMethod)
 	if err != nil {
-		return nil, huma.Error500InternalServerError("authentication failed")
+		return nil, passkeyHTTPError(err)
 	}
 	response, err := h.authenticationResponse(ctx, completion.User, tokenPair)
 	if err != nil {
@@ -280,9 +294,21 @@ func (h *PasskeyHandler) UseRecoveryCode(ctx context.Context, input *PasskeyReco
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
+	return h.completeMFACode(ctx, completion)
+}
+
+func (h *PasskeyHandler) UseTOTP(ctx context.Context, input *PasskeyRecoveryInput) (*PasskeyRecoveryOutput, error) {
+	completion, err := h.passkeyService.FinishTOTP(ctx, input.Body.TransactionID, input.Body.Code)
+	if err != nil {
+		return nil, passkeyHTTPError(err)
+	}
+	return h.completeMFACode(ctx, completion)
+}
+
+func (h *PasskeyHandler) completeMFACode(ctx context.Context, completion *AuthenticationCompletion) (*PasskeyRecoveryOutput, error) {
 	tokenPair, err := h.authService.CompleteLogin(ctx, completion.User, completion.Meta, completion.Source, completion.Meta.MFAMethod)
 	if err != nil {
-		return nil, huma.Error500InternalServerError("authentication failed")
+		return nil, passkeyHTTPError(err)
 	}
 	response, err := h.authenticationResponse(ctx, completion.User, tokenPair)
 	if err != nil {
@@ -294,7 +320,7 @@ func (h *PasskeyHandler) UseRecoveryCode(ctx context.Context, input *PasskeyReco
 	}, nil
 }
 
-func (h *PasskeyHandler) ListMyPasskeys(ctx context.Context, _ *struct{}) (*handlerutil.Out[[]PasskeySummary], error) {
+func (h *PasskeyHandler) ListMyPasskeys(ctx context.Context, _ *struct{}) (*handlerutil.Out[[]types.PasskeySummary], error) {
 	userModel, _, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -303,10 +329,10 @@ func (h *PasskeyHandler) ListMyPasskeys(ctx context.Context, _ *struct{}) (*hand
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[[]PasskeySummary]{Body: types.ApiResponse[[]PasskeySummary]{Success: true, Data: rows}}, nil
+	return &handlerutil.Out[[]types.PasskeySummary]{Body: types.ApiResponse[[]types.PasskeySummary]{Success: true, Data: rows}}, nil
 }
 
-func (h *PasskeyHandler) GetCapabilities(ctx context.Context, _ *struct{}) (*handlerutil.Out[PasskeyCapabilities], error) {
+func (h *PasskeyHandler) GetCapabilities(ctx context.Context, _ *struct{}) (*handlerutil.Out[types.PasskeyCapabilities], error) {
 	userModel, _, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -315,7 +341,7 @@ func (h *PasskeyHandler) GetCapabilities(ctx context.Context, _ *struct{}) (*han
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[PasskeyCapabilities]{Body: types.ApiResponse[PasskeyCapabilities]{Success: true, Data: *capabilities}}, nil
+	return &handlerutil.Out[types.PasskeyCapabilities]{Body: types.ApiResponse[types.PasskeyCapabilities]{Success: true, Data: *capabilities}}, nil
 }
 
 func (h *PasskeyHandler) BeginRegistration(ctx context.Context, input *BeginPasskeyRegistrationInput) (*handlerutil.Out[passkeyBeginResponse], error) {
@@ -330,7 +356,7 @@ func (h *PasskeyHandler) BeginRegistration(ctx context.Context, input *BeginPass
 	return &handlerutil.Out[passkeyBeginResponse]{Body: types.ApiResponse[passkeyBeginResponse]{Success: true, Data: passkeyBeginResponseFromChallenge(challenge)}}, nil
 }
 
-func (h *PasskeyHandler) FinishRegistration(ctx context.Context, input *FinishPasskeyRegistrationInput) (*handlerutil.Out[PasskeySummary], error) {
+func (h *PasskeyHandler) FinishRegistration(ctx context.Context, input *FinishPasskeyRegistrationInput) (*handlerutil.Out[types.PasskeySummary], error) {
 	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -349,10 +375,10 @@ func (h *PasskeyHandler) FinishRegistration(ctx context.Context, input *FinishPa
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[PasskeySummary]{Body: types.ApiResponse[PasskeySummary]{Success: true, Data: *row}}, nil
+	return &handlerutil.Out[types.PasskeySummary]{Body: types.ApiResponse[types.PasskeySummary]{Success: true, Data: *row}}, nil
 }
 
-func (h *PasskeyHandler) RenamePasskey(ctx context.Context, input *RenamePasskeyInput) (*handlerutil.Out[PasskeySummary], error) {
+func (h *PasskeyHandler) RenamePasskey(ctx context.Context, input *RenamePasskeyInput) (*handlerutil.Out[types.PasskeySummary], error) {
 	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -367,7 +393,7 @@ func (h *PasskeyHandler) RenamePasskey(ctx context.Context, input *RenamePasskey
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[PasskeySummary]{Body: types.ApiResponse[PasskeySummary]{Success: true, Data: *row}}, nil
+	return &handlerutil.Out[types.PasskeySummary]{Body: types.ApiResponse[types.PasskeySummary]{Success: true, Data: *row}}, nil
 }
 
 func (h *PasskeyHandler) DeletePasskey(ctx context.Context, input *DeletePasskeyInput) (*handlerutil.Out[types.MessageResponse], error) {
@@ -399,7 +425,7 @@ func (h *PasskeyHandler) BeginStepUp(ctx context.Context, _ *BeginStepUpInput) (
 	return &handlerutil.Out[passkeyBeginResponse]{Body: types.ApiResponse[passkeyBeginResponse]{Success: true, Data: passkeyBeginResponseFromChallenge(challenge)}}, nil
 }
 
-func (h *PasskeyHandler) FinishStepUp(ctx context.Context, input *FinishStepUpInput) (*handlerutil.Out[StepUpGrant], error) {
+func (h *PasskeyHandler) FinishStepUp(ctx context.Context, input *FinishStepUpInput) (*handlerutil.Out[types.StepUpGrant], error) {
 	_, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -412,10 +438,10 @@ func (h *PasskeyHandler) FinishStepUp(ctx context.Context, input *FinishStepUpIn
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[StepUpGrant]{Body: types.ApiResponse[StepUpGrant]{Success: true, Data: *grant}}, nil
+	return &handlerutil.Out[types.StepUpGrant]{Body: types.ApiResponse[types.StepUpGrant]{Success: true, Data: *grant}}, nil
 }
 
-func (h *PasskeyHandler) PasswordStepUp(ctx context.Context, input *PasswordStepUpInput) (*handlerutil.Out[StepUpGrant], error) {
+func (h *PasskeyHandler) PasswordStepUp(ctx context.Context, input *PasswordStepUpInput) (*handlerutil.Out[types.StepUpGrant], error) {
 	actor, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
 	if err != nil {
 		return nil, err
@@ -434,11 +460,11 @@ func (h *PasskeyHandler) PasswordStepUp(ctx context.Context, input *PasswordStep
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[StepUpGrant]{Body: types.ApiResponse[StepUpGrant]{Success: true, Data: *grant}}, nil
+	return &handlerutil.Out[types.StepUpGrant]{Body: types.ApiResponse[types.StepUpGrant]{Success: true, Data: *grant}}, nil
 }
 
-func (h *PasskeyHandler) GetMFAStatus(ctx context.Context, _ *struct{}) (*handlerutil.Out[MFAStatus], error) {
-	userModel, _, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
+func (h *PasskeyHandler) GetMFAStatus(ctx context.Context, _ *struct{}) (*handlerutil.Out[types.MFAStatus], error) {
+	userModel, _, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
 	if err != nil {
 		return nil, err
 	}
@@ -446,11 +472,11 @@ func (h *PasskeyHandler) GetMFAStatus(ctx context.Context, _ *struct{}) (*handle
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[MFAStatus]{Body: types.ApiResponse[MFAStatus]{Success: true, Data: *status}}, nil
+	return &handlerutil.Out[types.MFAStatus]{Body: types.ApiResponse[types.MFAStatus]{Success: true, Data: *status}}, nil
 }
 
-func (h *PasskeyHandler) EnableMFA(ctx context.Context, input *MFASettingsInput) (*handlerutil.Out[RecoveryCodesResponse], error) {
-	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
+func (h *PasskeyHandler) EnableMFA(ctx context.Context, input *MFASettingsInput) (*handlerutil.Out[types.RecoveryCodesResponse], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
 	if err != nil {
 		return nil, err
 	}
@@ -458,22 +484,22 @@ func (h *PasskeyHandler) EnableMFA(ctx context.Context, input *MFASettingsInput)
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[RecoveryCodesResponse]{Body: types.ApiResponse[RecoveryCodesResponse]{Success: true, Data: RecoveryCodesResponse{Codes: codes}}}, nil
+	return &handlerutil.Out[types.RecoveryCodesResponse]{Body: types.ApiResponse[types.RecoveryCodesResponse]{Success: true, Data: types.RecoveryCodesResponse{Codes: codes}}}, nil
 }
 
 func (h *PasskeyHandler) DisableMFA(ctx context.Context, input *MFASettingsInput) (*handlerutil.Out[types.MessageResponse], error) {
-	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
 	if err != nil {
 		return nil, err
 	}
 	if disableMFAErr := h.passkeyService.DisableMFA(ctx, userModel.ID, sessionID, input.StepUpToken); disableMFAErr != nil {
 		return nil, passkeyHTTPError(disableMFAErr)
 	}
-	return handlerutil.MessageOutput("Passkey MFA disabled", ""), nil
+	return handlerutil.MessageOutput("MFA disabled", ""), nil
 }
 
-func (h *PasskeyHandler) RegenerateRecoveryCodes(ctx context.Context, input *MFARecoveryActionInput) (*handlerutil.Out[RecoveryCodesResponse], error) {
-	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "passkey management requires an interactive session")
+func (h *PasskeyHandler) RegenerateRecoveryCodes(ctx context.Context, input *MFARecoveryActionInput) (*handlerutil.Out[types.RecoveryCodesResponse], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
 	if err != nil {
 		return nil, err
 	}
@@ -481,10 +507,57 @@ func (h *PasskeyHandler) RegenerateRecoveryCodes(ctx context.Context, input *MFA
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
-	return &handlerutil.Out[RecoveryCodesResponse]{Body: types.ApiResponse[RecoveryCodesResponse]{Success: true, Data: RecoveryCodesResponse{Codes: codes}}}, nil
+	return &handlerutil.Out[types.RecoveryCodesResponse]{Body: types.ApiResponse[types.RecoveryCodesResponse]{Success: true, Data: types.RecoveryCodesResponse{Codes: codes}}}, nil
 }
 
-func (h *PasskeyHandler) authenticationResponse(ctx context.Context, userModel *userInternal.User, tokenPair *authInternal.TokenPair) (*types.AuthenticationResponse, error) {
+func (h *PasskeyHandler) BeginTOTPEnrollment(ctx context.Context, input *MFASettingsInput) (*handlerutil.Out[types.TOTPEnrollment], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
+	if err != nil {
+		return nil, err
+	}
+	enrollment, err := h.passkeyService.BeginTOTPEnrollment(ctx, userModel.ID, sessionID, input.StepUpToken)
+	if err != nil {
+		return nil, passkeyHTTPError(err)
+	}
+	return &handlerutil.Out[types.TOTPEnrollment]{Body: types.ApiResponse[types.TOTPEnrollment]{Success: true, Data: *enrollment}}, nil
+}
+
+func (h *PasskeyHandler) FinishTOTPEnrollment(ctx context.Context, input *TOTPEnrollmentFinishInput) (*handlerutil.Out[types.RecoveryCodesResponse], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
+	if err != nil {
+		return nil, err
+	}
+	codes, err := h.passkeyService.FinishTOTPEnrollment(ctx, userModel.ID, sessionID, input.Body.CeremonyID, input.Body.Code)
+	if err != nil {
+		return nil, passkeyHTTPError(err)
+	}
+	return &handlerutil.Out[types.RecoveryCodesResponse]{Body: types.ApiResponse[types.RecoveryCodesResponse]{Success: true, Data: types.RecoveryCodesResponse{Codes: codes}}}, nil
+}
+
+func (h *PasskeyHandler) RemoveTOTP(ctx context.Context, input *MFASettingsInput) (*handlerutil.Out[types.MessageResponse], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
+	if err != nil {
+		return nil, err
+	}
+	if removeErr := h.passkeyService.RemoveTOTP(ctx, userModel.ID, sessionID, input.StepUpToken); removeErr != nil {
+		return nil, passkeyHTTPError(removeErr)
+	}
+	return handlerutil.MessageOutput("Authenticator app removed", ""), nil
+}
+
+func (h *PasskeyHandler) TOTPStepUp(ctx context.Context, input *TOTPStepUpInput) (*handlerutil.Out[types.StepUpGrant], error) {
+	userModel, sessionID, err := handlerutil.RequireInteractiveSession(ctx, "MFA management requires an interactive session")
+	if err != nil {
+		return nil, err
+	}
+	grant, err := h.passkeyService.CreateTOTPStepUpGrant(ctx, userModel.ID, sessionID, input.Body.Code)
+	if err != nil {
+		return nil, passkeyHTTPError(err)
+	}
+	return &handlerutil.Out[types.StepUpGrant]{Body: types.ApiResponse[types.StepUpGrant]{Success: true, Data: *grant}}, nil
+}
+
+func (h *PasskeyHandler) authenticationResponse(ctx context.Context, userModel *database.User, tokenPair *authInternal.TokenPair) (*types.AuthenticationResponse, error) {
 	if userModel == nil || tokenPair == nil {
 		return nil, huma.Error500InternalServerError("authentication failed")
 	}
@@ -526,7 +599,7 @@ func passkeyHTTPError(err error) error {
 	case errors.Is(err, ErrPasskeyExists):
 		return huma.Error409Conflict("passkey is already registered")
 	case errors.Is(err, ErrPasskeyMFAEnabled):
-		return huma.Error409Conflict("disable passkey MFA before deleting the last passkey")
+		return huma.Error409Conflict("turn off MFA before you remove your last passkey or authenticator app")
 	case errors.Is(err, ErrPasskeyLastCredential):
 		return huma.Error409Conflict("another usable authentication method is required")
 	case errors.Is(err, ErrPasskeyStepUpRequired):
@@ -534,20 +607,29 @@ func passkeyHTTPError(err error) error {
 	case errors.Is(err, ErrPasskeyNoCredential):
 		return huma.Error409Conflict("no passkeys are registered")
 	case errors.Is(err, ErrPasskeyServiceUnavailable):
-		return huma.Error500InternalServerError("passkey service is unavailable")
+		return huma.Error409Conflict("passkeys need a host name: set ARCANE_APP_URL to a URL with a domain name, not an IP address")
 	case errors.Is(err, ErrPasskeyRecoveryCode):
 		return huma.Error401Unauthorized("invalid recovery code")
+	case errors.Is(err, ErrTOTPCode):
+		// Not a 401: the web client refreshes the session and resends those, which would use up two attempts.
+		return huma.Error400BadRequest("invalid authenticator code")
+	case errors.Is(err, ErrTOTPThrottled):
+		return huma.Error429TooManyRequests("too many authenticator code attempts; wait a minute and try again")
+	case errors.Is(err, ErrTOTPAlreadyEnrolled):
+		return huma.Error409Conflict("an authenticator app is already set up")
+	case errors.Is(err, ErrTOTPNotEnrolled):
+		return huma.Error409Conflict("no authenticator app is set up")
 	case errors.Is(err, ErrPasskeyName):
 		return huma.Error400BadRequest("invalid passkey name")
 	case errors.Is(err, ErrPasskeyMFAAlreadyEnabled):
-		return huma.Error409Conflict("passkey MFA is already enabled")
+		return huma.Error409Conflict("MFA is already enabled")
 	case errors.Is(err, ErrPasskeyMFANotEnabled):
-		return huma.Error409Conflict("passkey MFA is not enabled")
-	case errors.Is(err, ErrPasskeyCeremony), errors.Is(err, ErrPasskeyTransaction), errors.Is(err, ErrPasskeyResponse):
-		return huma.Error400BadRequest("invalid or expired passkey authentication attempt")
+		return huma.Error409Conflict("MFA is not enabled")
+	case errors.Is(err, ErrPasskeyCeremony), errors.Is(err, ErrPasskeyTransaction), errors.Is(err, ErrPasskeyResponse), errors.Is(err, authInternal.ErrInvalidCredentials):
+		return huma.Error400BadRequest("invalid or expired authentication attempt")
 	case errors.Is(err, common.ErrUserDisabled):
 		return handlerutil.APIError(err)
 	default:
-		return huma.Error500InternalServerError("passkey authentication failed")
+		return huma.Error500InternalServerError("authentication failed")
 	}
 }

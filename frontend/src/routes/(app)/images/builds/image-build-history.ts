@@ -1,5 +1,6 @@
+import type { ImageBuildRecord } from '@getarcaneapp/types';
+
 import * as m from '#lib/paraglide/messages.js';
-import type { ImageBuildRecord, ImageBuildStatus } from '#lib/types/image.js';
 import { formatDateTimeShort, sanitizeLogText } from '#lib/utils/formatting.js';
 
 export type BuildOutputEntry = {
@@ -21,12 +22,12 @@ export function formatStringList(values?: string[]): string {
 }
 
 export function formatBuildTimestamp(value?: string): string {
-	if (!value) return '-';
+	if (!value) return '—';
 	return formatDateTimeShort(value) || value;
 }
 
 export function formatBuildDuration(ms?: number): string {
-	if (!ms || ms <= 0) return '-';
+	if (!ms || ms <= 0) return '—';
 	const totalSeconds = Math.round(ms / 1000);
 	const minutes = Math.floor(totalSeconds / 60);
 	const seconds = totalSeconds % 60;
@@ -93,7 +94,7 @@ export function parseBuildOutput(output: string): BuildOutputEntry[] {
 		.filter((entry) => entry.text.trim() !== '');
 }
 
-export function buildHistoryStatusLabel(status?: ImageBuildStatus): string {
+export function buildHistoryStatusLabel(status?: ImageBuildRecord['status']): string {
 	switch (status) {
 		case 'running':
 			return m.common_running();
@@ -106,7 +107,7 @@ export function buildHistoryStatusLabel(status?: ImageBuildStatus): string {
 	}
 }
 
-export function getBuildStatusBadgeVariant(status?: ImageBuildStatus): 'green' | 'red' | 'blue' | 'gray' {
+export function getBuildStatusBadgeVariant(status?: ImageBuildRecord['status']): 'green' | 'red' | 'blue' | 'gray' {
 	switch (status) {
 		case 'success':
 			return 'green';

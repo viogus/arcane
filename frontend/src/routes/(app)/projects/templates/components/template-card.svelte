@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { Template } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
 
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IconImage from '#lib/components/icon-image.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import {
 		InspectIcon,
 		FolderOpenIcon,
@@ -16,7 +17,6 @@
 		MoveToFolderIcon
 	} from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Template } from '#lib/types/template.js';
 	import { hasShownPermission } from '#lib/utils/environments.js';
 
 	let {

@@ -3,17 +3,18 @@
 </script>
 
 <script lang="ts" generics="TData extends Record<string, any> & { id: string }">
+	import { Skeleton } from '@getarcaneapp/ui/skeleton';
+	import * as Table from '@getarcaneapp/ui/table';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { FlexRender as FlexRenderBase } from '@tanstack/svelte-table';
 	import { flushSync, onDestroy, untrack, type Component, type Snippet } from 'svelte';
 	import type { Attachment } from 'svelte/attachments';
 
-	import Skeleton from '#lib/components/ui/skeleton/skeleton.svelte';
-	import * as Table from '#lib/components/ui/table/index.js';
 	import { ArrowRightIcon, ArrowDownIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { TableDisplayEntry } from '#lib/types/ui/tabledisplay.js';
-	import { cn } from '#lib/utils.js';
 	import { rowKey } from '#lib/utils/environments.js';
+	import { userPreferenceState } from '#lib/utils/user-preferences.js';
 
 	import { createVirtualizer } from '../ui/virtualizer.svelte';
 	import TableCheckbox from './arcane-table-checkbox.svelte';
@@ -24,7 +25,7 @@
 		type SelectionModifiers
 	} from './arcane-table.types.svelte';
 	import { getTableDisplayEntries } from './arcane-table.utils';
-	import type { ArcaneCell, ArcaneFeatures, ArcaneRow, ArcaneSvelteTable } from './table-features';
+	import type { ArcaneFeatures, ArcaneRow, ArcaneSvelteTable } from './table-features';
 
 	let {
 		table,
@@ -73,6 +74,7 @@
 	} = $props();
 
 	const tableId = $props.id();
+	const rowActionsStyle = userPreferenceState('rowActionsStyle', 'floating');
 	const hasExpand = $derived(!!expandedRowContent);
 	const expanderIndex = $derived(selectionDisabled ? 0 : 1);
 
@@ -313,16 +315,6 @@
 	});
 </script>
 
-{#snippet cellContent(cell: ArcaneCell<TData>)}
-	{#if cell.column.id === 'actions'}
-		<div class="flex items-center justify-end gap-0.5 py-1 pr-3 pl-2" data-row-select-ignore>
-			<FlexRender {cell} />
-		</div>
-	{:else}
-		<FlexRender {cell} />
-	{/if}
-{/snippet}
-
 {#snippet dataRow(
 	row: ArcaneRow<TData>,
 	isGroupedRow: boolean,
@@ -366,6 +358,8 @@
 			{/if}
 			<Table.Cell
 				pinned={props?.pinned}
+				pinnedStyle={rowActionsStyle.current}
+				data-row-select-ignore={props?.pinned || undefined}
 				variant={props?.variant}
 				indent={isGroupedRow && !!props?.firstData}
 				style={props?.width !== undefined ? `--col-width: ${props.width}px` : undefined}
@@ -380,9 +374,9 @@
 				)}
 			>
 				{#if props?.clip}
-					<span class="block min-w-0 truncate">{@render cellContent(cell)}</span>
+					<span class="block min-w-0 truncate"><FlexRender {cell} /></span>
 				{:else}
-					{@render cellContent(cell)}
+					<FlexRender {cell} />
 				{/if}
 			</Table.Cell>
 		{/each}
@@ -404,7 +398,12 @@
 {#snippet emptyState()}
 	<Table.Row variant="static">
 		<Table.Cell colspan={columnsCount} class="h-48">
-			{@render empty()}
+			<div
+				class="sticky left-0 -mx-6 w-(--visible-width)"
+				style:--visible-width={layoutWidth ? `${layoutWidth}px` : undefined}
+			>
+				{@render empty()}
+			</div>
 		</Table.Cell>
 	</Table.Row>
 {/snippet}

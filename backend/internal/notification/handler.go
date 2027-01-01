@@ -8,6 +8,8 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	kit "kit.getarcane.app"
+
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -63,13 +65,13 @@ type (
 	}
 )
 
-func toNotificationSettingsDTO(setting NotificationSettings) types.NotificationSettings {
+func toNotificationSettingsDTO(setting database.NotificationSetting) types.NotificationSettings {
 	//exhaustruct:enforce
 	return types.NotificationSettings{
 		ID:       setting.ID,
 		Provider: types.NotificationProvider(setting.Provider),
-		Enabled:  setting.Enabled,
-		Config:   types.JsonObject(RedactNotificationConfigCredentials(setting.Provider, setting.Config)),
+		Enabled:  kit.FromPtr(setting.Enabled),
+		Config:   types.JsonObject(RedactNotificationConfigCredentials(notifications.NotificationProvider(setting.Provider), setting.Config)),
 	}
 }
 
@@ -144,7 +146,7 @@ func (h *NotificationHandler) DeleteNotificationSettings(ctx context.Context, in
 	provider := notifications.NotificationProvider(input.Provider)
 
 	if err := h.notificationService.DeleteSettings(ctx, provider); err != nil {
-		return nil, huma.Error500InternalServerError("Failed to delete notification settings: " + err.Error())
+		return nil, handlerutil.APIError(err)
 	}
 
 	return handlerutil.MessageOutput("Settings deleted successfully", ""), nil
@@ -193,7 +195,7 @@ func (h *NotificationHandler) DispatchNotification(ctx context.Context, input *D
 		return nil, err
 	}
 	if strings.TrimSpace(input.APIKey) == "" {
-		return nil, huma.Error401Unauthorized("missing remote environment access token")
+		return nil, huma.Error401Unauthorized("missing remote agent access token")
 	}
 	dispatchResponse, err := h.notificationService.DispatchNotification(ctx, input.APIKey, input.Body)
 	if err != nil {

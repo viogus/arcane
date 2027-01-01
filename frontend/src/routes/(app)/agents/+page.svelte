@@ -2,6 +2,7 @@
 	import { dev } from '$app/env';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -10,7 +11,6 @@
 	import UpdateAllDialog from '#lib/components/dialogs/update-all-dialog.svelte';
 	import NewEnvironmentSheet from '#lib/components/sheets/new-environment-sheet.svelte';
 	import { TabBar } from '#lib/components/tab-bar/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { ApiKeyIcon, DownloadIcon, EnvironmentsIcon, UpdateIcon } from '#lib/icons/index.js';
 	import { ResourcePageLayout, type ActionButton } from '#lib/layouts/index.js';
@@ -20,7 +20,7 @@
 	import { environmentManagementService } from '#lib/services/env-mgmt-service.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { downloadFromUrl } from '#lib/utils/browser-download.js';
@@ -87,10 +87,26 @@
 		const environmentIds = [...ids];
 		const removedIds = new SvelteSet<string>();
 
+		const message =
+			environmentIds.length === 1
+				? m.environments_remove_selected_message_one()
+				: m.environments_remove_selected_message();
+		const title =
+			environmentIds.length === 1
+				? m.common_remove_title({ resource: m.resource_environment_cap() })
+				: m.environments_remove_selected_title({ count: environmentIds.length });
+		const success =
+			environmentIds.length === 1
+				? m.common_remove_success({ resource: m.resource_environment_cap() })
+				: m.common_bulk_remove_success({ count: environmentIds.length, resource: m.environments_title() });
+		const failure =
+			environmentIds.length === 1
+				? m.common_remove_failed({ resource: m.resource_environment() })
+				: m.common_bulk_remove_failed({ count: environmentIds.length, resource: m.environments_title() });
 		bulkConfirmAndRun({
 			ids: environmentIds,
-			title: m.environments_remove_selected_title({ count: environmentIds.length }),
-			message: m.environments_remove_selected_message(),
+			title,
+			message,
 			confirmLabel: m.common_remove(),
 			destructive: true,
 			run: async (id) => {
@@ -98,10 +114,10 @@
 				removedIds.add(id);
 			},
 			messages: {
-				success: (count) => m.common_bulk_remove_success({ count, resource: m.environments_title() }),
+				success: () => success,
 				partial: (success, total, failed) =>
 					m.common_bulk_remove_partial({ success, total, failed, resource: m.environments_title() }),
-				failure: () => m.common_bulk_remove_failed({ count: environmentIds.length, resource: m.environments_title() })
+				failure: () => failure
 			},
 			setLoading: (loading) => (isDeleting = loading),
 			onComplete: async ({ success }) => {

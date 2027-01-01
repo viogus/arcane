@@ -1,10 +1,18 @@
+import type {
+	ContainerDetails,
+	ContainerPort,
+	ContainerSummary,
+	Environment,
+	ImageSummary,
+	ProjectUpdateInfo,
+	ServiceMode,
+	StatsStreamPayload,
+	SwarmServiceSummary,
+	VulnerabilityScanSummary
+} from '@getarcaneapp/types';
+
 import { m } from '#lib/paraglide/messages.js';
-import type { ContainerDetails, ContainerPort, ContainerStats, ContainerSummary } from '#lib/types/container.js';
-import type { Environment, EnvironmentStatus } from '#lib/types/environment.js';
-import type { ProjectUpdateInfo } from '#lib/types/project.js';
-import type { SwarmServiceModeName, SwarmServiceModeSpec } from '#lib/types/swarm.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
-import type { VulnerabilityScanSummary } from '#lib/types/vulnerability.js';
 import { instantEpochMilliseconds } from '#lib/utils/formatting.js';
 
 export const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
@@ -16,11 +24,17 @@ export function getManagedByLabel(labels?: Record<string, string> | null): strin
 	return labels?.[COMPOSE_PROJECT_LABEL] || labels?.[SWARM_STACK_LABEL] || undefined;
 }
 
-export function calculateCPUPercent(stats: ContainerStats | null): number {
+export function getImageDisplayName(image: Pick<ImageSummary, 'id' | 'repoTags' | 'pinnedReferences'>): string {
+	const tags = image.repoTags?.filter((tag) => tag !== '<none>:<none>') ?? [];
+	const names = tags.length > 0 ? tags : (image.pinnedReferences ?? []);
+	return names.join(', ') || image.id.replace('sha256:', '').slice(0, 12);
+}
+
+export function calculateCPUPercent(stats: StatsStreamPayload | null): number {
 	if (!stats?.cpu_stats || !stats?.precpu_stats) return 0;
 
 	const cpuDelta = stats.cpu_stats.cpu_usage.total_usage - (stats.precpu_stats.cpu_usage?.total_usage || 0);
-	const systemDelta = stats.cpu_stats.system_cpu_usage - (stats.precpu_stats.system_cpu_usage || 0);
+	const systemDelta = (stats.cpu_stats.system_cpu_usage || 0) - (stats.precpu_stats.system_cpu_usage || 0);
 
 	if (systemDelta > 0 && cpuDelta > 0) {
 		const cpuPercent = (cpuDelta / systemDelta) * 100.0;
@@ -29,15 +43,15 @@ export function calculateCPUPercent(stats: ContainerStats | null): number {
 	return 0;
 }
 
-export function calculateMemoryUsage(stats: ContainerStats | null): number {
+export function calculateMemoryUsage(stats: StatsStreamPayload | null): number {
 	if (!stats?.memory_stats) return 0;
 
 	const usage = stats.memory_stats.usage || 0;
-	const totalInactiveFile = stats.memory_stats.stats?.total_inactive_file;
+	const totalInactiveFile = stats.memory_stats.stats?.['total_inactive_file'];
 	if (totalInactiveFile !== undefined && totalInactiveFile < usage) {
 		return usage - totalInactiveFile;
 	}
-	const inactiveFile = stats.memory_stats.stats?.inactive_file;
+	const inactiveFile = stats.memory_stats.stats?.['inactive_file'];
 	if (inactiveFile !== undefined && inactiveFile < usage) {
 		return usage - inactiveFile;
 	}
@@ -84,7 +98,7 @@ export function getCustomHostname(container: Pick<ContainerDetails, 'id' | 'conf
 
 export type SwarmServiceModeBadgeVariant = 'green' | 'blue' | 'amber' | 'purple' | 'gray';
 
-export function getSwarmServiceModeFromSpec(mode: SwarmServiceModeSpec | undefined): SwarmServiceModeName {
+export function getSwarmServiceModeFromSpec(mode: ServiceMode | undefined): SwarmServiceSummary['mode'] {
 	if (mode?.Replicated) return 'replicated';
 	if (mode?.Global !== undefined) return 'global';
 	if (mode?.ReplicatedJob) return 'replicated-job';
@@ -348,7 +362,7 @@ export function getStatusVariant(status?: string | null): StatusVariant {
 
 type RuntimeEnvironmentState = Pick<Environment, 'id' | 'connected' | 'status'>;
 
-export function resolveEnvironmentStatus(environment: RuntimeEnvironmentState): EnvironmentStatus {
+export function resolveEnvironmentStatus(environment: RuntimeEnvironmentState): Environment['status'] {
 	const status = environment.status;
 
 	if (environment.id === '0') {
@@ -374,7 +388,7 @@ export function isEnvironmentOnline(environment: RuntimeEnvironmentState): boole
 	return resolveEnvironmentStatus(environment) === 'online';
 }
 
-export function getEnvironmentStatusVariant(status: EnvironmentStatus): 'green' | 'amber' | 'red' {
+export function getEnvironmentStatusVariant(status: Environment['status']): 'green' | 'amber' | 'red' {
 	switch (status) {
 		case 'online':
 			return 'green';
@@ -382,5 +396,18 @@ export function getEnvironmentStatusVariant(status: EnvironmentStatus): 'green' 
 			return 'amber';
 		default:
 			return 'red';
+	}
+}
+
+export function getEnvironmentStatusLabel(status: Environment['status']): string {
+	switch (status) {
+		case 'online':
+			return m.common_online();
+		case 'pending':
+			return m.common_pending();
+		case 'error':
+			return m.common_error();
+		default:
+			return m.common_offline();
 	}
 }

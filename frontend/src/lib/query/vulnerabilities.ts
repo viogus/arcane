@@ -1,15 +1,18 @@
+import type {
+	EnvironmentFailure,
+	EnvironmentRef,
+	PatchTarget,
+	Vulnerability,
+	VulnerabilityScanResult
+} from '@getarcaneapp/types';
 import { queryOptions } from '@tanstack/svelte-query';
 
 import { queryKeys } from '#lib/query/query-keys.js';
 import { imageService } from '#lib/services/image-service.js';
 import { vulnerabilityService } from '#lib/services/vulnerability-service.js';
-import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-import type { Paginated } from '#lib/types/base.js';
-import type { PatchTarget } from '#lib/types/imagepatch.js';
-import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
-import type { Vulnerability, VulnerabilityScanResult } from '#lib/types/vulnerability.js';
+import type { Paginated, SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 import { isVulnerabilityScanInProgress, stabilizeFailedVulnerabilitySummary } from '#lib/utils/docker.js';
-import { fetchAcrossEnvironments, type EnvironmentFailure, type EnvironmentRow } from '#lib/utils/environments.js';
+import { fetchAcrossEnvironments, type EnvironmentRow } from '#lib/utils/environments.js';
 import { tryCatch } from '#lib/utils/try-catch.js';
 import { fetchRiskOverview, mapVulnerabilityPage } from '#lib/utils/vulnerability.js';
 
@@ -30,10 +33,14 @@ export function vulnerabilityListQuery(
 ) {
 	return queryOptions({
 		queryKey: queryKeys.vulnerabilities.allByEnvironment(scope, request),
-		queryFn: async () =>
+		queryFn: async (context) =>
 			mapVulnerabilityPage(
-				await fetchAcrossEnvironments(environments, request, (id, environmentRequest, config) =>
-					vulnerabilityService.getAllVulnerabilitiesForEnvironment(id, environmentRequest, config)
+				await fetchAcrossEnvironments(
+					environments,
+					request,
+					(id, environmentRequest, config) =>
+						vulnerabilityService.getAllVulnerabilitiesForEnvironment(id, environmentRequest, config),
+					context
 				),
 				request
 			)
@@ -47,9 +54,12 @@ export function patchTargetListQuery(
 ) {
 	return queryOptions({
 		queryKey: queryKeys.images.patchTargets(scope, requestOptions),
-		queryFn: async (): Promise<PatchTargetPage> => {
-			const page = await fetchAcrossEnvironments(environments, requestOptions, (id, request, config) =>
-				imageService.listPatchTargets(request, id, config)
+		queryFn: async (context): Promise<PatchTargetPage> => {
+			const page = await fetchAcrossEnvironments(
+				environments,
+				requestOptions,
+				(id, request, config) => imageService.listPatchTargets(request, id, config),
+				context
 			);
 			return { ...page, data: page.data.map((target) => ({ ...target, id: target.imageId })) };
 		}
@@ -83,6 +93,7 @@ export function imageVulnerabilityListQuery(
 	const request = toImageVulnerabilityRequest(requestOptions);
 	return queryOptions({
 		queryKey: queryKeys.vulnerabilities.imageRows(environmentId, imageId, scanTime, request),
+		staleTime: 'static',
 		queryFn: async (): Promise<Paginated<ImageVulnerabilityRow>> => {
 			const response = await vulnerabilityService.getImageVulnerabilities(imageId, request, environmentId);
 			const offset =
@@ -118,6 +129,7 @@ async function fetchImageScanResult(
 	return {
 		...result,
 		scanTime: summary.scanTime,
+		completedAt: summary.completedAt,
 		status: summary.status,
 		scanPhase: summary.scanPhase,
 		summary: summary.summary,

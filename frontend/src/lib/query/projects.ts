@@ -1,17 +1,11 @@
+import type { EnvironmentFailure, EnvironmentRef, ProjectStatusCounts, ProjectTagOption } from '@getarcaneapp/types';
 import { queryOptions } from '@tanstack/svelte-query';
 
 import { queryKeys } from '#lib/query/query-keys.js';
 import { projectService } from '#lib/services/project-service.js';
 import { projectWorkspaceService } from '#lib/services/project-workspace-service.js';
-import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-import type { ProjectStatusCounts, ProjectTagOption } from '#lib/types/project.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
-import {
-	fetchAcrossEnvironments,
-	readAcrossEnvironments,
-	sumAcrossEnvironments,
-	type EnvironmentFailure
-} from '#lib/utils/environments.js';
+import { fetchAcrossEnvironments, readAcrossEnvironments, sumAcrossEnvironments } from '#lib/utils/environments.js';
 
 const emptyStatusCounts: ProjectStatusCounts = {
 	runningProjects: 0,
@@ -28,9 +22,12 @@ export function projectListQuery(
 ) {
 	return queryOptions({
 		queryKey: queryKeys.projects.list(scope, requestOptions),
-		queryFn: () =>
-			fetchAcrossEnvironments(environments, requestOptions, (id, request, config) =>
-				projectService.getProjectsForEnvironment(id, request, config)
+		queryFn: (context) =>
+			fetchAcrossEnvironments(
+				environments,
+				requestOptions,
+				(id, request, config) => projectService.getProjectsForEnvironment(id, request, config),
+				context
 			)
 	});
 }

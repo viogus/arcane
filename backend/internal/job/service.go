@@ -20,7 +20,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/fx"
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 
@@ -468,14 +467,14 @@ func (s *JobService) Submit(ctx context.Context, request types.SchedulerRequest)
 	}
 	if request.EnvironmentID != "0" {
 		if s.cfg.AgentEnabled {
-			return types.SchedulerRun{}, errors.New("agents cannot queue work for another environment")
+			return types.SchedulerRun{}, errors.New("agents cannot queue work for another agent")
 		}
 		env, err := s.environment.GetEnvironmentByID(ctx, request.EnvironmentID)
 		if err != nil {
 			return types.SchedulerRun{}, err
 		}
 		if !env.Enabled {
-			return types.SchedulerRun{}, errors.New("environment is disabled")
+			return types.SchedulerRun{}, errors.New("agent is disabled")
 		}
 		metadata, ok := types.GetJobMetadata(request.JobID)
 		if !strings.HasPrefix(request.JobID, "gitops-sync:") && !strings.HasPrefix(request.JobID, "volume-backup:") && (!ok || metadata.ManagerOnly || !metadata.CanRunManually) {
@@ -674,15 +673,15 @@ func (s *JobService) reconcileRun(ctx context.Context, run types.SchedulerRun) (
 			activityIDs = append(activityIDs, target.ActivityID)
 		}
 	}
-	var records []activityInternal.Activity
+	statusByID := make(map[string]types.ActivityStatus, len(activityIDs))
 	if len(activityIDs) > 0 {
-		if err := s.db.WithContext(ctx).Select("id", "status").Where("id IN ?", activityIDs).Find(&records).Error; err != nil {
+		records, err := s.db.ListActivityStatuses(ctx, activityIDs)
+		if err != nil {
 			return types.SchedulerOutcome{Status: types.RunStatusFailed}, err
 		}
-	}
-	statusByID := make(map[string]types.ActivityStatus, len(records))
-	for _, record := range records {
-		statusByID[record.ID] = record.Status
+		for _, record := range records {
+			statusByID[record.ID] = types.ActivityStatus(record.Status)
+		}
 	}
 	// A successful activity proves only that target, never the entire batch.
 	targets := make([]types.TargetOutcome, 0, len(run.Outcome.Targets))
@@ -691,16 +690,13 @@ func (s *JobService) reconcileRun(ctx context.Context, run types.SchedulerRun) (
 			targets = append(targets, target)
 			continue
 		}
-		if target.ActivityID == "" {
+		status, found := statusByID[target.ActivityID]
+		if !found {
 			return types.SchedulerOutcome{
 				Status:  types.RunStatusFailed,
 				Message: "Interrupted operation has no confirmed outcome",
 				Targets: slices.Concat(targets, run.Outcome.Targets[index:]),
 			}, nil
-		}
-		status, found := statusByID[target.ActivityID]
-		if !found {
-			return types.SchedulerOutcome{Status: types.RunStatusFailed}, gorm.ErrRecordNotFound
 		}
 		if status != types.ActivityStatusSuccess {
 			return types.SchedulerOutcome{
@@ -827,9 +823,16 @@ func (s *JobService) AggregateJobSchedules(ctx context.Context) (types.JobSchedu
 
 func (s *JobService) ListRuns(ctx context.Context, environmentID, jobID string, page, limit int) (types.SchedulerRunList, error) {
 	if environmentID == "0" {
-		return s.runs.List(ctx, environmentID, jobID, page, limit)
+		result, err := s.runs.List(ctx, environmentID, jobID, page, limit)
+		if err == nil && result.Total == 0 {
+			err = s.requireJob(ctx, environmentID, jobID)
+		}
+		return result, err
 	}
 	merged, err := s.remote.Runs(ctx, environmentID, jobID)
+	if err == nil && len(merged) == 0 {
+		err = s.requireJob(ctx, environmentID, jobID)
+	}
 	if err != nil {
 		return types.SchedulerRunList{}, err
 	}
@@ -852,6 +855,28 @@ func (s *JobService) ListRuns(ctx context.Context, environmentID, jobID string, 
 		Page:  page,
 		Limit: limit,
 	}, nil
+}
+
+func (s *JobService) requireJob(ctx context.Context, environmentID, jobID string) error {
+	if _, registered := s.scheduler.GetJob(jobID); registered && environmentID == "0" {
+		return nil
+	}
+	catalog, err := func() (*types.JobListResponse, error) {
+		if environmentID != "0" {
+			return s.ListRemoteJobs(ctx, environmentID)
+		}
+		return s.ListJobs(ctx)
+	}()
+	if err != nil {
+		return err
+	}
+	listed := slices.ContainsFunc(catalog.Jobs, func(job types.JobStatus) bool {
+		return job.ID == jobID || slices.ContainsFunc(job.Children, func(child types.JobStatus) bool { return child.ID == jobID })
+	})
+	if listed || catalog.Offline {
+		return nil
+	}
+	return runs.ErrJobNotFound
 }
 
 func (s *JobService) GetRun(ctx context.Context, environmentID, jobID, runID string) (types.SchedulerRun, error) {

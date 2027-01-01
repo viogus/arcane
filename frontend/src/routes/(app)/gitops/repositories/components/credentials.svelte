@@ -1,27 +1,27 @@
 <script lang="ts">
+	import type { GitCredential, GitCredentialInput } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { CopyButton } from '@getarcaneapp/ui/copy-button';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+	import * as Table from '@getarcaneapp/ui/table';
+	import { Textarea } from '@getarcaneapp/ui/textarea';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import SegmentToggle from '#lib/components/segment-toggle.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import ResponsiveDialog from '#lib/components/ui/responsive-dialog/responsive-dialog.svelte';
-	import * as Table from '#lib/components/ui/table/index.js';
-	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import { DownloadIcon, LockIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { gitCredentialsQuery } from '#lib/query/git-repositories.js';
 	import { gitRepositoryService } from '#lib/services/git-repository-service.js';
-	import type { GitCredential, GitCredentialInput } from '#lib/types/gitops.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { downloadBlob } from '#lib/utils/browser-download.js';
 	import { confirmAndRun } from '#lib/utils/bulk-actions.js';
 	import { hasShownPermission } from '#lib/utils/environments.js';
-	import { formatDateTimeShort } from '#lib/utils/formatting.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -177,7 +177,7 @@
 				<Table.Row>
 					<Table.Cell>{item.name}</Table.Cell><Table.Cell>{item.authType === 'ssh' ? m.ssh() : m.https()}</Table.Cell>
 					<Table.Cell>{item.host}</Table.Cell><Table.Cell>{item.repositoryCount}</Table.Cell><Table.Cell>
-						{formatDateTimeShort(item.updatedAt)}
+						<RelativeTimeCell value={item.updatedAt} />
 					</Table.Cell>
 					<Table.Cell>
 						<div class="flex gap-2">
@@ -229,7 +229,13 @@
 	<ResponsiveDialog
 		bind:open
 		title={current ? m.edit_credential() : m.add_credential()}
-		description={current ? m.credential_rotation_notice({ count: current.repositoryCount }) : undefined}
+		description={
+			current
+				? current.repositoryCount === 1
+					? m.credential_rotation_notice_one()
+					: m.credential_rotation_notice({ count: current.repositoryCount })
+				: undefined
+		}
 	>
 		<form class="grid gap-4 pb-4 text-sm" onsubmit={preventDefault(save)}>
 			<FormInput label={m.common_name()} bind:input={form.inputs.name} />
@@ -273,7 +279,14 @@
 					bind:input={form.inputs.sshKeyPassphrase}
 				/>
 			{/if}
-			<div class="flex justify-end"><ArcaneButton action="save" type="submit" loading={saving} /></div>
+			<div class="flex justify-end">
+				<ArcaneButton
+					action={current ? 'save' : 'create'}
+					type="submit"
+					loading={saving}
+					customLabel={current ? m.common_save_changes() : m.common_add()}
+				/>
+			</div>
 		</form>
 	</ResponsiveDialog>
 {/if}

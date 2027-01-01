@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { GlobalVariable, GlobalVariableBody, Provider } from '@getarcaneapp/types';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import VariableFormSheet from '#lib/components/sheets/variable-form-sheet.svelte';
 	import { TabBar } from '#lib/components/tab-bar/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { ApiKeyIcon, LockIcon, VariableIcon } from '#lib/icons/index.js';
 	import { ResourcePageLayout, type ActionButton } from '#lib/layouts/index.js';
@@ -15,10 +16,7 @@
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { variableListQuery } from '#lib/query/variables.js';
 	import { variableService } from '#lib/services/variable-service.js';
-	import type { GlobalVariable } from '#lib/types/env.js';
-	import type { Provider } from '#lib/types/provider.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
-	import type { GlobalVariableCreate, GlobalVariableUpdate } from '#lib/types/ui/env.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -28,9 +26,9 @@
 	import { refreshProvider, reportSyncResults } from './provider-sync.js';
 
 	type VariableFormPayload =
-		| { mode: 'create'; variable: GlobalVariableCreate }
-		| { mode: 'edit'; id: string; variable: GlobalVariableUpdate }
-		| { mode: 'bulk'; variables: GlobalVariableCreate[] };
+		| { mode: 'create'; variable: GlobalVariableBody }
+		| { mode: 'edit'; id: string; variable: GlobalVariableBody }
+		| { mode: 'bulk'; variables: GlobalVariableBody[] };
 
 	let { data } = $props();
 
@@ -89,7 +87,11 @@
 		onSuccess: async (response, payload) => {
 			await queryClient.invalidateQueries({ queryKey: queryKeys.variables.all });
 			if (payload.mode === 'bulk') {
-				toast.success(m.count_variables_created({ count: payload.variables.length }));
+				toast.success(
+					payload.variables.length === 1
+						? m.count_variables_created_one()
+						: m.count_variables_created({ count: payload.variables.length })
+				);
 			} else if (payload.mode === 'edit') {
 				toast.success(m.common_update_success({ resource: m.variable() }));
 			} else {
@@ -153,7 +155,7 @@
 				id: 'create',
 				action: 'create',
 				placement: 'primary',
-				label: m.common_add_button({ resource: isSecretsTab ? m.secret() : m.variable() }),
+				label: isSecretsTab ? m.create_secret() : m.create_variable(),
 				onclick: () => openCreateSheet(isSecretsTab)
 			});
 		}

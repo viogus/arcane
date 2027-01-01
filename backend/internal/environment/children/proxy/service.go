@@ -2,15 +2,15 @@ package proxy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
-
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
@@ -18,10 +18,10 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	gitrepoInternal "getarcane.dev/arcane/v3/internal/gitrepo"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
@@ -75,19 +75,11 @@ func NewTarget(id, name string, accessToken *string) (*Target, error) {
 }
 
 func (s *Service) TargetByID(ctx context.Context, envID string) (*Target, error) {
-	var row struct {
-		AccessToken *string
-		ID          string
-		Name        string
+	row, err := s.db.GetEnvironmentTarget(ctx, envID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("failed to get agent: %w", common.Classify(common.ErrNotFound, errors.New("agent not found")))
 	}
-	if err := s.db.WithContext(ctx).
-		Table("environments").
-		Select("id", "name", "access_token").
-		Where("id = ?", envID).
-		Take(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("failed to get environment: %w", common.Classify(common.ErrNotFound, errors.New("environment not found")))
-		}
+	if err != nil {
 		return nil, fmt.Errorf("failed to get environment: %w", err)
 	}
 
@@ -132,13 +124,8 @@ func (s *Service) ForgetSyncState(envID string) {
 }
 
 func (s *Service) ListEnabledRemoteEnvironmentIDs(ctx context.Context) ([]string, error) {
-	var ids []string
-	if err := s.db.WithContext(ctx).
-		Table("environments").
-		Where("enabled = ?", true).
-		Where("id <> ?", "0").
-		Where("access_token IS NOT NULL AND TRIM(access_token) <> ''").
-		Pluck("id", &ids).Error; err != nil {
+	ids, err := s.db.ListEnabledRemoteEnvironmentIDs(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to list enabled remote environments: %w", err)
 	}
 	return ids, nil
@@ -259,13 +246,14 @@ func (s *Service) SyncRegistriesToEnvironment(ctx context.Context, envID string)
 		return targetErr
 	}
 	return s.fanOutSyncToEnvironment(ctx, target, "registries", "/api/registries/sync",
-		func(reg registryInternal.ContainerRegistry) (types.ContainerRegistrySync, bool, error) {
+		s.db.ListAllContainerRegistries,
+		func(reg database.ContainerRegistry) (types.ContainerRegistrySync, bool, error) {
 			registryType, typeErr := registryInternal.NormalizeRegistryType(reg.RegistryType)
 			if typeErr != nil {
 				return types.ContainerRegistrySync{}, false, fmt.Errorf("normalize registry type for sync %s: %w", reg.ID, typeErr)
 			}
 
-			decrypted, err := crypto.Decrypt(kit.Ternary(registryType == registryInternal.RegistryTypeECR, reg.AWSSecretAccessKey, reg.Token))
+			decrypted, err := crypto.Decrypt(kit.Ternary(registryType == registryInternal.RegistryTypeECR, kit.FromPtr(reg.AWSSecretAccessKey), reg.Token))
 			if err != nil {
 				return types.ContainerRegistrySync{}, false, fmt.Errorf("failed to decrypt %s for registry %s for sync: %w",
 					kit.Ternary(registryType == registryInternal.RegistryTypeECR, "ECR secret", "token"), reg.ID, err)
@@ -281,11 +269,11 @@ func (s *Service) SyncRegistriesToEnvironment(ctx context.Context, envID string)
 				Enabled:            reg.Enabled,
 				RegistryType:       registryType,
 				RepositoryNames:    reg.RepositoryNames,
-				AWSAccessKeyID:     kit.Ternary(registryType == registryInternal.RegistryTypeECR, reg.AWSAccessKeyID, ""),
+				AWSAccessKeyID:     kit.Ternary(registryType == registryInternal.RegistryTypeECR, kit.FromPtr(reg.AWSAccessKeyID), ""),
 				AWSSecretAccessKey: kit.Ternary(registryType == registryInternal.RegistryTypeECR, decrypted, ""),
-				AWSRegion:          kit.Ternary(registryType == registryInternal.RegistryTypeECR, reg.AWSRegion, ""),
+				AWSRegion:          kit.Ternary(registryType == registryInternal.RegistryTypeECR, kit.FromPtr(reg.AWSRegion), ""),
 				CreatedAt:          reg.CreatedAt,
-				UpdatedAt:          reg.UpdatedAt,
+				UpdatedAt:          kit.FromPtr(reg.UpdatedAt),
 			}, true, nil
 		},
 		func(items []types.ContainerRegistrySync) types.ContainerRegistrySyncRequest {
@@ -294,21 +282,34 @@ func (s *Service) SyncRegistriesToEnvironment(ctx context.Context, envID string)
 	)
 }
 
-func (s *Service) SyncS3DestinationsToEnvironment(ctx context.Context, envID string) error {
+func (s *Service) SyncRemoteDestinationsToEnvironment(ctx context.Context, envID string) error {
 	target, targetErr := s.TargetByID(ctx, envID)
 	if targetErr != nil {
 		return targetErr
 	}
-	return s.fanOutSyncToEnvironment(ctx, target, "S3 destinations", "/api/backups/s3/sync",
-		func(destination s3Internal.S3Destination) (types.S3Destination, bool, error) {
+	return s.fanOutSyncToEnvironment(ctx, target, "remote destinations", "/api/backups/s3/sync",
+		s.db.ListAllRemoteDestinations,
+		func(destination database.RemoteDestination) (types.RemoteDestination, bool, error) {
+			if destination.Type != types.RemoteDestinationTypeS3 {
+				acquireCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				tunnel, err := s.tunnels.Acquire(acquireCtx, target.id, agent.AcquireOptions{})
+				if err != nil {
+					return types.RemoteDestination{}, false, fmt.Errorf("failed to reach environment %s for sync: %w", target.name, err)
+				}
+				if !slices.Contains(tunnel.Capabilities, agent.TunnelCapabilityDestinationTypes) {
+					slog.WarnContext(ctx, "Skipping a backup destination the agent does not support; update the agent", "environmentId", target.id, "destinationId", destination.ID, "type", destination.Type)
+					return types.RemoteDestination{}, false, nil
+				}
+			}
 			secret, err := crypto.Decrypt(destination.SecretAccessKey)
 			if err != nil {
-				return types.S3Destination{}, false, fmt.Errorf("failed to decrypt S3 destination %s for sync: %w", destination.ID, err)
+				return types.RemoteDestination{}, false, fmt.Errorf("failed to decrypt remote destination %s for sync: %w", destination.ID, err)
 			}
-			return destination.ToSync(secret), true, nil
+			return destinationInternal.ToSync(destination, secret), true, nil
 		},
-		func(items []types.S3Destination) types.S3DestinationSyncRequest {
-			return types.S3DestinationSyncRequest{Destinations: items}
+		func(items []types.RemoteDestination) types.RemoteDestinationSyncRequest {
+			return types.RemoteDestinationSyncRequest{Destinations: items}
 		},
 	)
 }
@@ -319,8 +320,20 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 		return targetErr
 	}
 	credentials := make(map[string]types.GitCredentialInput)
+	stored := make(map[string]database.GitCredential)
 	return s.fanOutSyncToEnvironment(ctx, target, "git repositories", "/api/git/repositories/sync",
-		func(repo gitrepoInternal.GitRepository) (types.GitRepositorySync, bool, error) {
+		func(ctx context.Context) ([]database.GitRepository, error) {
+			repositories, err := s.db.ListAllGitRepositories(ctx)
+			if err != nil {
+				return nil, err
+			}
+			rows, err := s.db.ListAllGitCredentials(ctx)
+			for _, row := range rows {
+				stored[row.ID] = row
+			}
+			return repositories, err
+		},
+		func(repo database.GitRepository) (types.GitRepositorySync, bool, error) {
 			decrypt := func(value, what string) (string, error) {
 				if value == "" {
 					return "", nil
@@ -334,22 +347,22 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 			if repo.CredentialID != nil {
 				id := *repo.CredentialID
 				if _, ok := credentials[id]; !ok {
-					var credential gitrepoInternal.GitCredential
-					if err := s.db.WithContext(ctx).First(&credential, "id = ?", id).Error; err != nil {
-						return types.GitRepositorySync{}, false, fmt.Errorf("failed to load git credential for sync: %w", err)
+					credential, found := stored[id]
+					if !found {
+						return types.GitRepositorySync{}, false, fmt.Errorf("git credential %s of repository %s changed during the sync", id, repo.ID)
 					}
-					input, err := credential.Decrypt()
+					input, err := gitrepoInternal.DecryptCredential(credential)
 					if err != nil {
 						return types.GitRepositorySync{}, false, err
 					}
 					credentials[id] = input
 				}
 			}
-			token, err := decrypt(repo.Token, "token")
+			token, err := decrypt(kit.FromPtr(repo.Token), "token")
 			if err != nil {
 				return types.GitRepositorySync{}, false, err
 			}
-			sshKey, err := decrypt(repo.SSHKey, "SSH key")
+			sshKey, err := decrypt(kit.FromPtr(repo.SSHKey), "SSH key")
 			if err != nil {
 				return types.GitRepositorySync{}, false, err
 			}
@@ -369,7 +382,7 @@ func (s *Service) SyncRepositoriesToEnvironment(ctx context.Context, envID strin
 				URL:                    repo.URL,
 				Provider:               repo.Provider,
 				AuthType:               repo.AuthType,
-				Username:               repo.Username,
+				Username:               kit.FromPtr(repo.Username),
 				Token:                  token,
 				SSHKey:                 sshKey,
 				SSHHostKeyVerification: repo.SSHHostKeyVerification,
@@ -397,6 +410,7 @@ func (s *Service) fanOutSyncToEnvironment[Model, Item, Request any](
 	target *Target,
 	kind string,
 	path string,
+	load func(context.Context) ([]Model, error),
 	toSyncItem func(Model) (Item, bool, error),
 	wrap func([]Item) Request,
 ) error {
@@ -406,9 +420,9 @@ func (s *Service) fanOutSyncToEnvironment[Model, Item, Request any](
 	}
 	defer unlock()
 
-	var records []Model
-	if loadRecordsErr := s.db.WithContext(ctx).Find(&records).Error; loadRecordsErr != nil {
-		return fmt.Errorf("failed to get %s: %w", kind, loadRecordsErr)
+	records, err := load(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get %s: %w", kind, err)
 	}
 
 	syncItems := make([]Item, 0, len(records))
@@ -422,7 +436,7 @@ func (s *Service) fanOutSyncToEnvironment[Model, Item, Request any](
 		}
 	}
 
-	reqBody, err := json.Marshal(wrap(syncItems))
+	reqBody, err := json.Marshal(wrap(syncItems), json.Deterministic(true))
 	if err != nil {
 		return fmt.Errorf("failed to marshal sync request: %w", err)
 	}

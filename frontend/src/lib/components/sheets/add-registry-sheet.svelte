@@ -1,4 +1,6 @@
 <script lang="ts">
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { createMutation } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -7,8 +9,6 @@
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import SwitchWithLabel from '#lib/components/form/labeled-switch.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import { AlertIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
@@ -58,7 +58,7 @@
 	bind:open
 	dismissible={!save.isPending}
 	variant="sheet"
-	title={plugins ? m.add_plugin_registry() : m.templates_add_registry_title()}
+	title={m.common_add_button({ resource: m.common_registry() })}
 	description={plugins ? m.add_plugin_registry_description() : m.templates_add_registry_description()}
 	contentClass="sm:max-w-125"
 >
@@ -94,7 +94,7 @@
 			submitDisabled={save.isPending}
 			submitLoading={save.isPending}
 			onSubmit={handleSubmit}
-			submitLabel={m.templates_add_registry_button()}
+			submitLabel={m.common_add()}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

@@ -1,18 +1,19 @@
 <script lang="ts">
+	import type { GitRepository, PaginatedGitRepository } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
-	import CreatedAtCell from '#lib/components/arcane-table/cells/created-at-cell.svelte';
 	import EnabledStatusCell from '#lib/components/arcane-table/cells/enabled-status-cell.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import RemoveMenuItem from '#lib/components/arcane-table/cells/remove-menu-item.svelte';
 	import type { ColumnSpec, BulkAction } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import {
 		EditIcon,
 		TestIcon as TestTubeIcon,
@@ -24,8 +25,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { gitRepositoryService } from '#lib/services/git-repository-service.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import type { GitRepository } from '#lib/types/gitops.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { bulkConfirmAndRun, bulkRemoveOptions, confirmAndRun } from '#lib/utils/bulk-actions.js';
@@ -40,7 +39,7 @@
 		requestOptions = $bindable(),
 		onEditRepository
 	}: {
-		repositories: Paginated<GitRepository>;
+		repositories: PaginatedGitRepository;
 		selectedIds: string[];
 		requestOptions: SearchPaginationSortRequest;
 		onEditRepository: (repository: GitRepository) => void;
@@ -90,7 +89,7 @@
 	async function handleDeleteOne(id: string, name: string) {
 		const safeName = name ?? m.common_unknown();
 		confirmAndRun({
-			title: m.git_repository_remove_confirm(),
+			title: m.common_remove_title({ resource: safeName }),
 			message: m.git_repository_remove_message(),
 			confirmLabel: m.common_remove(),
 			destructive: true,
@@ -149,7 +148,7 @@
 			accessorKey: 'createdAt',
 			title: m.common_created(),
 			sortable: true,
-			cellComponent: CreatedAtCell
+			cellComponent: RelativeTimeCell
 		}
 	] satisfies ColumnSpec<GitRepository>[];
 

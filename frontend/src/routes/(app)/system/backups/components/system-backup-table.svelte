@@ -1,4 +1,6 @@
 <script lang="ts">
+	import type { PaginatedSystemVolumeBackupHistoryEntry, SystemVolumeBackupHistoryEntry } from '@getarcaneapp/types';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import type { Snippet } from 'svelte';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
@@ -12,7 +14,7 @@
 	import BackupSizeCell from '#lib/components/arcane-table/cells/backup-size-cell.svelte';
 	import BackupStatusCell from '#lib/components/arcane-table/cells/backup-status-cell.svelte';
 	import BackupTriggerCell from '#lib/components/arcane-table/cells/backup-trigger-cell.svelte';
-	import CreatedAtCell from '#lib/components/arcane-table/cells/created-at-cell.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import RemoveMenuItem from '#lib/components/arcane-table/cells/remove-menu-item.svelte';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import {
@@ -22,7 +24,6 @@
 		type MobileFieldVisibility
 	} from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import {
 		BackupIcon,
 		RestartIcon,
@@ -39,10 +40,8 @@
 	import { systemBackupService } from '#lib/services/system-backup-service.js';
 	import { volumeBackupService } from '#lib/services/volume-backup-service.js';
 	import { environmentStore, LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
-	import type { SystemVolumeBackupHistoryEntry } from '#lib/types/backup.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { hasPermission, isGlobalAdmin } from '#lib/utils/auth.js';
 	import {
 		backupBulkRemoveOptions,
@@ -53,7 +52,7 @@
 	} from '#lib/utils/backups.js';
 	import { bulkConfirmAndRun } from '#lib/utils/bulk-actions.js';
 	import { rowKey, type EnvironmentPage, type EnvironmentRow } from '#lib/utils/environments.js';
-	import { bytes, formatDateTimeShort } from '#lib/utils/formatting.js';
+	import { bytes } from '#lib/utils/formatting.js';
 
 	type BackupRow = EnvironmentRow<SystemVolumeBackupHistoryEntry>;
 
@@ -75,7 +74,7 @@
 		loading,
 		refreshError
 	}: {
-		backups: EnvironmentPage<Paginated<SystemVolumeBackupHistoryEntry>>;
+		backups: EnvironmentPage<PaginatedSystemVolumeBackupHistoryEntry>;
 		localDockerDisabled: boolean;
 		requestOptions: SearchPaginationSortRequest;
 		onRetry: () => Promise<unknown>;
@@ -109,7 +108,7 @@
 			filterOptions: backupManagementFilterOptions()
 		},
 		...backupRunColumns({ status: StatusCell, trigger: TriggerCell, destination: DestinationCell, size: SizeCell }),
-		{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cellComponent: CreatedAtCell },
+		{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cellComponent: RelativeTimeCell },
 		{ accessorKey: 'error', title: m.common_error(), sortable: false, cell: ErrorCell }
 	]);
 	// A selection spans pages and each backup type deletes through its own endpoint, so the selection keeps its rows.
@@ -186,7 +185,7 @@
 {#snippet SizeCell({ item }: { item: BackupRow })}<BackupSizeCell size={item.size} />{/snippet}
 {#snippet ErrorCell({ item }: { item: BackupRow })}
 	<span class="max-w-72 truncate text-destructive">
-		{item.error || '-'}
+		{item.error || '—'}
 	</span>
 {/snippet}
 
@@ -211,7 +210,7 @@
 			{/if}
 			{#if canUploadBackups && item.localSnapshotId && !item.remoteSnapshotId}
 				<DropdownMenu.Item onclick={() => onUpload(item)} disabled={unavailable}>
-					<UploadIcon class="size-4" />{m.backups_upload_s3()}
+					<UploadIcon class="size-4" />{m.backups_upload_remote()}
 				</DropdownMenu.Item>
 			{/if}
 			{#if canDeleteBackups}
@@ -285,7 +284,7 @@
 				show: mobileFieldVisibility['size'] ?? true
 			}
 		]}
-		footer={{ label: m.common_created(), getValue: (item) => formatDateTimeShort(item.createdAt), icon: ClockIcon }}
+		footer={{ label: m.common_created(), getValue: (item) => item.createdAt, icon: ClockIcon }}
 		rowActions={RowActions}
 	/>
 {/snippet}

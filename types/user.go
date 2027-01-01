@@ -35,6 +35,7 @@ type (
 		// in profile updates while other map fields replace the whole map.
 		TablePreferences            *map[string]TablePreferences `json:"tablePreferences,omitempty" doc:"Per-table pagination, sorting, filtering, and column visibility preferences"`
 		TableWrapText               *bool                        `json:"tableWrapText,omitempty" doc:"Wrap long cell text in tables"`
+		RowActionsStyle             *string                      `json:"rowActionsStyle,omitempty" enum:"floating,compact,plain,edge" doc:"How the actions of a hovered table row look"`
 		ContainerGroupsCollapsed    *map[string]bool             `json:"containerGroupsCollapsed,omitempty" doc:"Collapsed state for grouped container tables"`
 		MobileGroupsExpanded        *map[string]bool             `json:"mobileGroupsExpanded,omitempty" doc:"Expanded state for grouped mobile cards"`
 		LogPreferences              *LogPreferences              `json:"logPreferences,omitempty" doc:"Log viewer display and streaming preferences"`
@@ -44,6 +45,7 @@ type (
 		MobileNavigationPinnedItems *[]string                    `json:"mobileNavigationPinnedItems,omitempty" maxItems:"20" doc:"Pinned items in the mobile navigation bar"`
 		ActivityCompletionToasts    *bool                        `json:"activityCompletionToasts,omitempty" doc:"Show toast notifications when background activities finish"`
 		ActivityCenterLayout        *string                      `json:"activityCenterLayout,omitempty" enum:"tray,inspector" doc:"Display layout of the activity center"`
+		UpdateAllLayout             *string                      `json:"updateAllLayout,omitempty" enum:"classic,list,log" doc:"Display layout of the dialog that updates all agents"`
 		TopologyDefaultNetworks     *map[string]bool             `json:"topologyDefaultNetworks,omitempty" doc:"Visibility of default networks in the network topology diagram"`
 		SplitPaneSizes              *map[string]int              `json:"splitPaneSizes,omitempty" doc:"Saved pixel widths of resizable split panes"`
 		SidebarLayout               *SidebarLayout               `json:"sidebarLayout,omitempty" doc:"Order and visibility of navigation sidebar sections and items"`
@@ -173,20 +175,21 @@ type (
 	}
 
 	UserGroupSummary struct {
-		ID     string `json:"id" doc:"ID of the group"`
-		Name   string `json:"name" doc:"Display name of the group"`
-		Source string `json:"source" doc:"How the membership was created" enum:"manual,oidc,ldap"`
+		ID              string                  `json:"id" doc:"ID of the group"`
+		Name            string                  `json:"name" doc:"Display name of the group"`
+		Source          string                  `json:"source" doc:"How the membership was created" enum:"manual,oidc,ldap,scim"`
+		RoleAssignments []RoleAssignmentSummary `json:"roleAssignments" readOnly:"true" doc:"Role assignments every member inherits from the group"`
 	}
 
 	User struct {
 		FontSize               *int                       `json:"fontSize,omitempty" minimum:"12" maximum:"20" doc:"Preferred root UI font size in px" example:"14"`
-		DisplayName            *string                    `json:"displayName,omitempty" maxLength:"255" doc:"Display name of the user" example:"John Doe" unorm:"nfc" trim:"true"`
-		Email                  *string                    `json:"email,omitempty" doc:"Email address of the user" example:"john@example.com"`
+		DisplayName            *string                    `json:"displayName,omitempty" nullable:"true" maxLength:"255" doc:"Display name of the user" example:"John Doe" unorm:"nfc" trim:"true"`
+		Email                  *string                    `json:"email,omitempty" nullable:"true" doc:"Email address of the user" example:"john@example.com"`
 		AvatarURL              *string                    `json:"avatarUrl,omitempty" readOnly:"true" doc:"URL to the user's custom avatar image; omitted when using the default profile picture"`
 		BackdropURL            *string                    `json:"backdropUrl,omitempty" readOnly:"true" doc:"URL to the user's uploaded background image; omitted when none is uploaded"`
 		OidcSubjectId          *string                    `json:"oidcSubjectId,omitempty" readOnly:"true" doc:"OIDC subject identifier for SSO users"`
 		LdapID                 *string                    `json:"ldapId,omitempty" readOnly:"true" doc:"LDAP unique identifier for users synced from a directory"`
-		Locale                 *string                    `json:"locale,omitempty" doc:"Locale preference of the user" example:"en-US"`
+		Locale                 *string                    `json:"locale,omitempty" nullable:"true" doc:"Locale preference of the user" example:"en-US"`
 		LastLogin              *string                    `json:"lastLogin,omitempty" readOnly:"true" doc:"Date and time of the user's most recent sign-in; omitted when the user has never signed in"`
 		PermissionsByEnv       map[string][]string        `json:"permissionsByEnv" readOnly:"true" doc:"Permissions by environment ID; 'global' applies to all environments and organization endpoints"`
 		ResourcePermissions    map[string][]ResourceGrant `json:"resourcePermissionsByEnv,omitempty" readOnly:"true" doc:"Resource-scoped permissions grouped by environment ID"`

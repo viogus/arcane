@@ -1,3 +1,5 @@
+import 'settings.just'
+
 set working-directory := '..'
 
 [default]
@@ -9,11 +11,15 @@ all: e2e backend cli
 
 # Playwright E2E tests
 e2e:
-    vp -C tests run test
+    vp -C packages/tests run test
 
 backend: (_go 'backend' '-tags=exclude_frontend,buildables' '-gcflags=modernc.org/sqlite/lib=-race=false' '-ldflags=-X getarcane.dev/arcane/v3/buildables.EnabledFeatures=autologin')
 
 cli: (_go 'cli')
+
+# Prepare every database query on the Postgres server at SQLC_POSTGRES_URL
+queries:
+    cd backend && {{ sqlc }} vet
 
 [positional-arguments]
 [script('bash')]

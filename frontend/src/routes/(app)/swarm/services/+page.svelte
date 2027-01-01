@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { SwarmServiceSpec } from '@getarcaneapp/types';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
@@ -11,7 +12,6 @@
 	import { swarmEnvironmentsQuery } from '#lib/query/swarm.js';
 	import { swarmServiceListQuery } from '#lib/query/swarm.js';
 	import { swarmService } from '#lib/services/swarm-service.js';
-	import type { SwarmServiceCreateSpec } from '#lib/types/swarm.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -56,7 +56,7 @@
 	}
 
 	async function handleCreateService(payload: { spec: Record<string, unknown>; options?: Record<string, unknown> }) {
-		const spec = payload.spec as unknown as SwarmServiceCreateSpec;
+		const spec = payload.spec as unknown as SwarmServiceSpec;
 		isLoading.creating = true;
 		await handleApiResultWithCallbacks({
 			result: await tryCatch(swarmService.createService({ spec }, createEnvironmentId)),
@@ -101,7 +101,6 @@
 		environmentPermission="swarm-services:create"
 		title={m.swarm_service_create_title()}
 		description={m.swarm_service_create_description()}
-		submitLabel={m.common_create()}
 		submitAction="create"
 		initialSpec=""
 		isLoading={isLoading.creating}
@@ -115,7 +114,7 @@
 			{services}
 			invalidateKey={queryKeys.swarm.listPrefix(swarm.scope, 'services')}
 			bind:requestOptions={pageState.requestOptions}
-			onRetry={() => servicesQuery.refetch()}
+			onRetry={refresh}
 		/>
 	{/snippet}
 </ResourcePageLayout>

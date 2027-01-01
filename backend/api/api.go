@@ -4,6 +4,8 @@ import (
 	"context"
 	"maps"
 	"net/http"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -19,6 +21,7 @@ import (
 	buildInternal "getarcane.dev/arcane/v3/internal/build"
 	"getarcane.dev/arcane/v3/internal/config"
 	containerInternal "getarcane.dev/arcane/v3/internal/container"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	diagnosticsInternal "getarcane.dev/arcane/v3/internal/diagnostics"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
@@ -38,7 +41,6 @@ import (
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
 	systemInternal "getarcane.dev/arcane/v3/internal/system"
@@ -66,7 +68,7 @@ type (
 		Image              *imageInternal.Module
 		Build              *buildInternal.BuildService
 		Volume             *volumeInternal.Module
-		S3Destination      *s3Internal.Module
+		RemoteDestination  *destinationInternal.Module
 		Network            *networkInternal.NetworkService
 		Port               *portInternal.PortService
 		Swarm              *swarmInternal.Module
@@ -112,6 +114,24 @@ const (
 
 var featureRoutes []func(huma.API, SetupParams)
 
+func omitSubmittedValues(_ huma.Context, _ string, value any) (any, error) {
+	var problem *huma.ErrorModel
+	switch response := value.(type) {
+	case *huma.ErrorModel:
+		problem = response
+	case *handlerutil.ProblemError:
+		problem = response.ErrorModel
+	default:
+		return value, nil
+	}
+	for i, detail := range problem.Errors {
+		if detail != nil {
+			problem.Errors[i] = &huma.ErrorDetail{Message: detail.Message, Location: detail.Location}
+		}
+	}
+	return value, nil
+}
+
 func SetupAPI(p SetupParams) *authz.OperationRecorder {
 	p.Echo.JSONSerializer = jsonx.Serializer{}
 	sse.WriteTimeout = time.Hour
@@ -129,6 +149,7 @@ func SetupAPI(p SetupParams) *authz.OperationRecorder {
 		humaConfig.SchemasPath = ""
 	}
 	humaConfig.DocsPath = ""
+	humaConfig.Transformers = append(humaConfig.Transformers, omitSubmittedValues)
 	humaConfig.Servers = []*huma.Server{{URL: p.Config.GetAppURL() + "/api"}}
 	humaConfig.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		"BearerAuth": {
@@ -148,6 +169,9 @@ func SetupAPI(p SetupParams) *authz.OperationRecorder {
 		{"BearerAuth": {}},
 		{"ApiKeyAuth": {}},
 	}
+	humaConfig.Components.Schemas = huma.NewMapRegistry("#/components/schemas/", func(t reflect.Type, hint string) string {
+		return strings.ReplaceAll(huma.DefaultSchemaNamer(t, hint), " {}", "")
+	})
 	for t, alias := range schemaTypeAliases {
 		humaConfig.Components.Schemas.RegisterTypeAlias(t, alias)
 	}
@@ -187,7 +211,7 @@ func SetupAPI(p SetupParams) *authz.OperationRecorder {
 	buildInternal.RegisterBuildWorkspaces(api, p.Deps.Build, p.Deps.Upload.Service())
 	p.Deps.ImageUpdate.RegisterRoutes(api, p.AppContext)
 	p.Deps.Settings.RegisterRoutes(api)
-	p.Deps.S3Destination.RegisterRoutes(api)
+	p.Deps.RemoteDestination.RegisterRoutes(api)
 	p.Deps.JobSchedule.RegisterRoutes(api)
 	p.Deps.Volume.RegisterRoutes(api, p.AppContext)
 	p.Deps.Container.RegisterRoutes(api, p.AppContext)

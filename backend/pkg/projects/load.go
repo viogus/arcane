@@ -110,10 +110,18 @@ func DetectComposeFile(ctx context.Context, projectsDir, dir string) (string, er
 		return files[0], nil
 	}
 
+	composePath, err := DetectDirectoryComposeFile(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	return composePath, envErr
+}
+
+func DetectDirectoryComposeFile(ctx context.Context, dir string) (string, error) {
 	for _, filename := range ComposeFileCandidates {
 		composePath := filepath.Join(dir, filename)
 		if entry, err := (acfs.Host{}).Stat(ctx, composePath, acfs.StatOptions{FollowFinal: true}); err == nil && !entry.IsDirectory {
-			return composePath, envErr
+			return composePath, nil
 		}
 	}
 
@@ -129,6 +137,7 @@ func DetectComposeFile(ctx context.Context, projectsDir, dir string) (string, er
 	customCandidates := make([]string, 0)
 	dirMatchedCandidates := make([]string, 0)
 	composeNamedCandidates := make([]string, 0)
+	var unreadable error
 
 	for _, entry := range entries {
 		if entry.IsDirectory {
@@ -153,6 +162,9 @@ func DetectComposeFile(ctx context.Context, projectsDir, dir string) (string, er
 				continue
 			}
 		} else if !dirMatched && !composeNamed {
+			if _, readErr := (acfs.Host{}).ReadFile(ctx, candidatePath); readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+				unreadable = fmt.Errorf("%w: %q: %w", ErrComposeFileUnreadable, candidatePath, readErr)
+			}
 			continue
 		}
 
@@ -169,20 +181,22 @@ func DetectComposeFile(ctx context.Context, projectsDir, dir string) (string, er
 
 	switch {
 	case len(dirMatchedCandidates) == 1:
-		return dirMatchedCandidates[0], envErr
+		return dirMatchedCandidates[0], nil
 	case len(dirMatchedCandidates) > 1:
 		return "", fmt.Errorf("multiple custom compose files found in %q", dir)
 
 	case len(composeNamedCandidates) == 1:
-		return composeNamedCandidates[0], envErr
+		return composeNamedCandidates[0], nil
 	case len(composeNamedCandidates) > 1:
 		return "", fmt.Errorf("multiple custom compose files found in %q", dir)
 
 	case len(customCandidates) == 1:
-		return customCandidates[0], envErr
+		return customCandidates[0], nil
 	case len(customCandidates) > 1:
 		return "", fmt.Errorf("multiple custom compose files found in %q", dir)
 
+	case unreadable != nil:
+		return "", common.Classify(common.ErrComposeFileNotFound, unreadable)
 	default:
 		return "", common.Classify(common.ErrComposeFileNotFound, fmt.Errorf("no compose file found in %q", dir))
 	}

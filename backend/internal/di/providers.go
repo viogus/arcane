@@ -25,6 +25,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/config"
 	containerInternal "getarcane.dev/arcane/v3/internal/container"
 	"getarcane.dev/arcane/v3/internal/database"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
@@ -36,7 +37,6 @@ import (
 	networkInternal "getarcane.dev/arcane/v3/internal/network"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
@@ -61,6 +61,7 @@ type (
 		Lifecycle    fx.Lifecycle
 		Admission    *runs.Admission
 		ImageService *imageInternal.ImageService
+		Settings     *settingsInternal.SettingsService
 		Roles        *roleInternal.RoleService
 		Config       *config.Config
 		Docker       *dockerInternal.DockerClientService
@@ -70,12 +71,12 @@ type (
 	volumeRepositoryParams struct {
 		fx.In
 
-		Config         *config.Config
-		Docker         *dockerInternal.DockerClientService
-		Engine         *backupInternal.Engine
-		Settings       *settingsInternal.SettingsService
-		S3Destinations *s3Internal.S3DestinationService
-		RecoveryKeys   *backupInternal.RecoveryKeyStore
+		Config             *config.Config
+		Docker             *dockerInternal.DockerClientService
+		Engine             *backupInternal.Engine
+		Settings           *settingsInternal.SettingsService
+		RemoteDestinations *destinationInternal.RemoteDestinationService
+		RecoveryKeys       *backupInternal.RecoveryKeyStore
 	}
 
 	actorRuntimeParams struct {
@@ -137,17 +138,16 @@ type (
 		Volumes      *volumeInternal.VolumeService
 		Networks     *networkInternal.NetworkService
 
-		Repository     *backupInternal.VolumeRepository
-		Policies       *backupInternal.Policies
-		Containers     *backupInternal.Containers
-		S3Destinations *s3Internal.S3DestinationService
+		Repository         *backupInternal.VolumeRepository
+		Policies           *backupInternal.Policies
+		Containers         *backupInternal.Containers
+		RemoteDestinations *destinationInternal.RemoteDestinationService
 	}
 
 	filesystemWatcherJobParams struct {
 		fx.In
 
 		Ctx           context.Context
-		Lifecycle     fx.Lifecycle
 		LocalProject  *projectInternal.ProjectService
 		LocalTemplate *templateInternal.TemplateService
 		LocalSettings *settingsInternal.SettingsService
@@ -178,7 +178,7 @@ type (
 )
 
 func provideBackupEngine(p backupEngineParams) *backupInternal.Engine {
-	engine := backupInternal.NewEngine(p.Admission, p.ImageService, p.DB, func(ctx context.Context, requester types.BackupRequester) error {
+	engine := backupInternal.NewEngine(p.Admission, p.ImageService, p.Settings, p.DB, func(ctx context.Context, requester types.BackupRequester) error {
 		if p.Config.AgentEnabled && requester.UserID == "agent" && requester.APIKeyID == "" {
 			return nil
 		}
@@ -236,13 +236,13 @@ func projectGrantsVolume(ctx context.Context, p backupEngineParams, permissions 
 
 func provideVolumeRepository(p volumeRepositoryParams) *backupInternal.VolumeRepository {
 	return backupInternal.NewVolumeRepository(backupInternal.VolumeRepositoryDependencies{
-		Docker:           p.Docker,
-		Engine:           p.Engine,
-		Settings:         p.Settings,
-		S3Destinations:   p.S3Destinations,
-		RecoveryKeys:     p.RecoveryKeys,
-		BackupVolumeName: cmp.Or(strings.TrimSpace(p.Config.BackupVolumeName), "arcane-backups"),
-		EncryptionKey:    p.Config.EncryptionKey,
+		Docker:             p.Docker,
+		Engine:             p.Engine,
+		Settings:           p.Settings,
+		RemoteDestinations: p.RemoteDestinations,
+		RecoveryKeys:       p.RecoveryKeys,
+		BackupVolumeName:   cmp.Or(strings.TrimSpace(p.Config.BackupVolumeName), "arcane-backups"),
+		EncryptionKey:      p.Config.EncryptionKey,
 	})
 }
 
@@ -281,16 +281,16 @@ func provideProjectModule(p projectModuleParams) (*projectInternal.Module, error
 			CreateNetwork:    p.Networks.CreateNetwork,
 		},
 		Backups: projectInternal.BackupDependencies{
-			Ctx:            p.Ctx,
-			Scheduler:      p.Scheduler,
-			Admission:      p.Admission,
-			Environments:   p.Environments,
-			Engine:         p.Backups,
-			Repository:     p.Repository,
-			Policies:       p.Policies,
-			Containers:     p.Containers,
-			S3Destinations: p.S3Destinations,
-			LockVolumes:    p.Volumes.LockVolumes,
+			Ctx:                p.Ctx,
+			Scheduler:          p.Scheduler,
+			Admission:          p.Admission,
+			Environments:       p.Environments,
+			Engine:             p.Backups,
+			Repository:         p.Repository,
+			Policies:           p.Policies,
+			Containers:         p.Containers,
+			RemoteDestinations: p.RemoteDestinations,
+			LockVolumes:        p.Volumes.LockVolumes,
 		},
 		StopVolumeHelper: p.Volumes.StopHelper,
 	})
@@ -456,29 +456,7 @@ func provideFilesystemWatcherJob(p filesystemWatcherJobParams) (
 	*scheduler.FilesystemWatcherJob,
 	error,
 ) {
-	job, err := scheduler.NewFilesystemWatcherJob(p.Ctx, p.LocalProject, p.LocalTemplate, p.LocalSettings)
-	if err != nil {
-		return nil, err
-	}
-	var stop func(context.Context) error
-	p.Lifecycle.Append(fx.Hook{
-		OnStart: func(context.Context) error {
-			stop = concurrency.Supervise(p.Ctx, concurrency.SuperviseConfig{
-				Run:  job.Supervise,
-				Name: "filesystem watcher",
-			}).Stop
-			slog.InfoContext(p.Ctx, "Filesystem watcher job registered")
-			return nil
-		},
-		OnStop: func(stopCtx context.Context) error {
-			var stopWorkerErr error
-			if stop != nil {
-				stopWorkerErr = stop(stopCtx)
-			}
-			return errors.Join(stopWorkerErr, job.Stop(stopCtx))
-		},
-	})
-	return job, nil
+	return scheduler.NewFilesystemWatcherJob(p.Ctx, p.LocalProject, p.LocalTemplate, p.LocalSettings)
 }
 
 func provideImageUpdateService(lc fx.Lifecycle, p imageupdateInternal.ImageUpdateServiceParams, engine *flow.Engine) (*imageupdateInternal.ImageUpdateService, error) {

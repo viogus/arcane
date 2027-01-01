@@ -13,6 +13,7 @@ import (
 
 	kit "kit.getarcane.app"
 
+	"getarcane.dev/arcane/v3/internal/database"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/pkg/agent"
@@ -179,7 +180,7 @@ func (h *Handler) GetNodeAgentDeployment(ctx context.Context, input *GetSwarmNod
 		return nil, err
 	}
 
-	env, err := h.environmentService.EnsureSwarmNodeAgentEnvironment(ctx, environmentInternal.SwarmNodeAgentEnvironmentParams{
+	env, _, err := h.environmentService.EnsureSwarmNodeAgentEnvironment(ctx, environmentInternal.SwarmNodeAgentEnvironmentParams{
 		ParentEnvironmentID: input.EnvironmentID,
 		NodeID:              node.ID,
 		Hostname:            node.Hostname,
@@ -207,6 +208,7 @@ func (h *Handler) GetNodeAgentDeployment(ctx context.Context, input *GetSwarmNod
 				DeploymentSnippet: types.DeploymentSnippet{
 					DockerRun:       snippets.DockerRun,
 					DockerCompose:   snippets.DockerCompose,
+					InstallCommand:  snippets.InstallCommand,
 					EnrollmentToken: snippets.EnrollmentToken,
 				},
 				EnvironmentID: env.ID,
@@ -258,7 +260,7 @@ func (h *Handler) DeleteNodeAgentBinding(ctx context.Context, input *DeleteSwarm
 	}
 
 	nodeID := input.NodeID
-	if !slices.ContainsFunc(envs, func(env environmentInternal.Environment) bool {
+	if !slices.ContainsFunc(envs, func(env database.Environment) bool {
 		return !env.Hidden && kit.FromPtr(env.SwarmNodeID) == nodeID
 	}) {
 		node, inspectErr := h.service.inspectNode(ctx, input.EnvironmentID, nodeID)
@@ -267,14 +269,14 @@ func (h *Handler) DeleteNodeAgentBinding(ctx context.Context, input *DeleteSwarm
 		case inspectErr == nil:
 			nodeID = node.ID
 		case !errdefs.IsNotFound(inspectErr) && (remoteErr == nil || remoteErr.StatusCode != http.StatusNotFound):
-			return nil, h.mapError(inspectErr, "Failed to detach swarm node environment")
+			return nil, h.mapError(inspectErr, "Failed to detach swarm node agent")
 		}
 	}
 
 	if err := h.environmentService.DetachSwarmNodeEnvironment(ctx, input.EnvironmentID, nodeID); err != nil {
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
-	return handlerutil.MessageOutput("Swarm node environment detached", ""), nil
+	return handlerutil.MessageOutput("Swarm node agent detached", ""), nil
 }
 
 func (h *Handler) DeleteNodeAgentDeployment(ctx context.Context, input *DeleteSwarmNodeAgentDeploymentInput) (*handlerutil.Out[types.MessageResponse], error) {
@@ -405,13 +407,13 @@ func (h *Handler) JoinEnvironments(ctx context.Context, input *JoinSwarmEnvironm
 			return nil, huma.Error400BadRequest("join target role must be worker or manager")
 		}
 		if permissions == nil || !permissions.Allows(authz.PermSwarmJoin, target.EnvironmentID) {
-			return nil, huma.Error403Forbidden("swarm:join permission is required for every target environment")
+			return nil, huma.Error403Forbidden("swarm:join permission is required for every target agent")
 		}
 	}
 
 	result, err := h.service.JoinEnvironments(ctx, input.EnvironmentID, input.Body)
 	if err != nil {
-		return nil, h.mapError(err, "Failed to join swarm environments")
+		return nil, h.mapError(err, "Failed to join agents to the swarm")
 	}
 	return &handlerutil.Out[types.SwarmJoinEnvironmentsResponse]{Body: types.ApiResponse[types.SwarmJoinEnvironmentsResponse]{Success: true, Data: *result}}, nil
 }
@@ -419,7 +421,7 @@ func (h *Handler) JoinEnvironments(ctx context.Context, input *JoinSwarmEnvironm
 func requireEasyJoinManagerPermissions(ctx context.Context, environmentID string) error {
 	permissions, _ := middleware.PermissionsFromContext(ctx)
 	if permissions == nil || !permissions.Allows(authz.PermSwarmJoin, environmentID) {
-		return huma.Error403Forbidden("swarm:join permission is required on the manager environment")
+		return huma.Error403Forbidden("swarm:join permission is required on the manager agent")
 	}
 	return nil
 }

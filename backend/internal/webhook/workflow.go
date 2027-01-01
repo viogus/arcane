@@ -53,7 +53,7 @@ func (s *WebhookService) activeWebhook(ctx context.Context, t flow.Task) (*Webho
 	if err := t.Payload(&run); err != nil {
 		return nil, err
 	}
-	wh, err := s.GetWebhookByID(ctx, run.ID, run.EnvironmentID)
+	wh, err := getWebhook(ctx, s.db.Queries, run.ID, run.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,10 @@ func (s *WebhookService) discoverTargets(ctx context.Context, t flow.Task) (any,
 	}
 	ids := make([]string, 0, len(targets))
 	for _, target := range targets {
-		ids = append(ids, target.ID)
+		// The discovery sync runs its own stacks.
+		if target.ParentSyncID == nil {
+			ids = append(ids, target.ID)
+		}
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids), nil

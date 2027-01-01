@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/containerd/errdefs"
-	"github.com/distribution/reference"
 	"golang.org/x/sync/errgroup"
 
 	mobyNetwork "github.com/moby/moby/api/types/network"
@@ -28,6 +27,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/swarm"
 	"getarcane.dev/types/v3"
 )
 
@@ -115,18 +115,25 @@ func (s *Service) PaginateSummaries(
 	return result.Items, pagination.BuildResponse(result.TotalCount, result.TotalAvailable, params), nil
 }
 
-func (s *Service) GetService(ctx context.Context, serviceID string) (*types.SwarmServiceInspect, error) {
+func (s *Service) InspectService(ctx context.Context, serviceID string) (mobySwarm.Service, error) {
 	if err := s.ensureManager(ctx); err != nil {
-		return nil, err
+		return mobySwarm.Service{}, err
 	}
 
-	serviceResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
+	result, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
 		return dockerClient.ServiceInspect(ctx, serviceID, mobyClient.ServiceInspectOptions{})
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to inspect swarm service: %w", err)
+		return mobySwarm.Service{}, fmt.Errorf("failed to inspect swarm service: %w", err)
 	}
-	service := serviceResult.Service
+	return result.Service, nil
+}
+
+func (s *Service) GetService(ctx context.Context, serviceID string) (*types.SwarmServiceInspect, error) {
+	service, err := s.InspectService(ctx, serviceID)
+	if err != nil {
+		return nil, err
+	}
 
 	inspect := types.NewSwarmServiceInspect(service)
 	inspect.Nodes = s.resolveServiceNodeNames(ctx, serviceID)
@@ -150,7 +157,7 @@ func (s *Service) resolveServiceNodeNames(ctx context.Context, serviceID string)
 	}
 
 	tasksResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskListResult, error) {
-		return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{})
+		return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{Filters: make(mobyClient.Filters).Add("service", serviceID)})
 	})
 	if err != nil {
 		return nil
@@ -411,21 +418,15 @@ func (s *Service) ListServiceTasksPaginated(ctx context.Context, serviceID strin
 }
 
 func (s *Service) RollbackService(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error) {
-	if err := s.ensureManager(ctx); err != nil {
-		return nil, err
-	}
-
-	serviceResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
-		return dockerClient.ServiceInspect(ctx, serviceID, mobyClient.ServiceInspectOptions{})
-	})
+	service, err := s.InspectService(ctx, serviceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to inspect swarm service: %w", err)
+		return nil, err
 	}
 
 	updateResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceUpdateResult, error) {
 		return dockerClient.ServiceUpdate(ctx, serviceID, mobyClient.ServiceUpdateOptions{
-			Version:  serviceResult.Service.Version,
-			Spec:     serviceResult.Service.Spec,
+			Version:  service.Version,
+			Spec:     service.Spec,
 			Rollback: "previous",
 		})
 	})
@@ -438,74 +439,45 @@ func (s *Service) RollbackService(ctx context.Context, serviceID string) (*types
 
 // ForceUpdateService restarts the service's tasks on the newest image for its tag.
 func (s *Service) ForceUpdateService(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error) {
-	if err := s.ensureManager(ctx); err != nil {
+	service, err := s.InspectService(ctx, serviceID)
+	if err != nil {
 		return nil, err
 	}
+	service.Spec.TaskTemplate.ForceUpdate++
+	return s.UpdateServiceImage(ctx, service, swarm.TagOnlyImage(kit.FromPtr(service.Spec.TaskTemplate.ContainerSpec).Image))
+}
 
-	serviceResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
-		return dockerClient.ServiceInspect(ctx, serviceID, mobyClient.ServiceInspectOptions{})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect swarm service: %w", err)
-	}
-	spec := serviceResult.Service.Spec
-	spec.TaskTemplate.ForceUpdate++
-
+func (s *Service) UpdateServiceImage(ctx context.Context, service mobySwarm.Service, image string) (*types.SwarmServiceUpdateResponse, error) {
 	encodedRegistryAuth := ""
-	if containerSpec := spec.TaskTemplate.ContainerSpec; containerSpec != nil {
-		containerSpec.Image = tagOnlyImage(containerSpec.Image)
-		encodedRegistryAuth, err = s.registryAuth(ctx, containerSpec.Image)
+	if containerSpec := service.Spec.TaskTemplate.ContainerSpec; containerSpec != nil {
+		containerSpec.Image = image
+		registryAuth, err := s.registryAuth(ctx, image)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve registry credentials: %w", err)
 		}
+		encodedRegistryAuth = registryAuth
 	}
 
 	updateResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceUpdateResult, error) {
-		return dockerClient.ServiceUpdate(ctx, serviceID, mobyClient.ServiceUpdateOptions{
-			Version:             serviceResult.Service.Version,
-			Spec:                spec,
+		return dockerClient.ServiceUpdate(ctx, service.ID, mobyClient.ServiceUpdateOptions{
+			Version:             service.Version,
+			Spec:                service.Spec,
 			EncodedRegistryAuth: encodedRegistryAuth,
 			QueryRegistry:       true,
 		})
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to force update swarm service: %w", err)
+		return nil, fmt.Errorf("failed to update swarm service: %w", err)
 	}
 
 	return &types.SwarmServiceUpdateResponse{Warnings: updateResult.Warnings}, nil
 }
 
-// tagOnlyImage drops the pinned digest from a tagged reference, because the
-// Docker client only re-resolves a tag that has no digest. Digest-only
-// references stay pinned.
-func tagOnlyImage(image string) string {
-	named, err := reference.ParseNormalizedNamed(image)
-	if err != nil {
-		return image
-	}
-	tagged, ok := named.(reference.Tagged)
-	if !ok {
-		return image
-	}
-	withTag, err := reference.WithTag(reference.TrimNamed(named), tagged.Tag())
-	if err != nil {
-		return image
-	}
-	return reference.FamiliarString(withTag)
-}
-
 func (s *Service) ScaleService(ctx context.Context, serviceID string, replicas uint64) (*types.SwarmServiceUpdateResponse, error) {
-	if err := s.ensureManager(ctx); err != nil {
+	service, err := s.InspectService(ctx, serviceID)
+	if err != nil {
 		return nil, err
 	}
-
-	serviceResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
-		return dockerClient.ServiceInspect(ctx, serviceID, mobyClient.ServiceInspectOptions{})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect swarm service: %w", err)
-	}
-	service := serviceResult.Service
 
 	switch {
 	case service.Spec.Mode.Replicated != nil:

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -27,7 +28,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
@@ -43,9 +43,9 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/entityjobs"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
@@ -58,37 +58,18 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/backupbrowser"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/logging"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/remotestore"
 	"getarcane.dev/arcane/v3/pkg/rustic"
-	"getarcane.dev/arcane/v3/pkg/s3"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/types/v3"
 )
 
 type (
-	Store struct {
-		CreateRun                 func(ctx context.Context, run *types.SystemBackupRun) error
-		SaveRun                   func(ctx context.Context, run *types.SystemBackupRun) error
-		FailRun                   func(ctx context.Context, id, message string) error
-		DeleteRun                 func(ctx context.Context, id string) error
-		Run                       func(ctx context.Context, id string) (*types.SystemBackupRun, error)
-		ListRuns                  func(ctx context.Context, params pagination.QueryParams) ([]types.SystemBackupRun, pagination.Response, error)
-		ExpiredRunIDs             func(ctx context.Context, policyID string, keep int) ([]string, error)
-		ExpiredUnmanagedRunIDs    func(ctx context.Context, sweep types.UnmanagedBackupSweep) ([]string, error)
-		RunsByID                  func(ctx context.Context, ids []string) ([]*types.SystemBackupRun, error)
-		LatestPolicyRun           func(ctx context.Context, policyID string) (*types.SystemBackupRun, error)
-		RemoteSnapshotIDs         func(ctx context.Context, destinationID string) ([]string, error)
-		LocalSnapshotIDs          func(ctx context.Context) ([]string, error)
-		CountRuns                 func(ctx context.Context) (int64, error)
-		CountLocalRuns            func(ctx context.Context) (int64, error)
-		CountVolumeRepositoryRuns func(ctx context.Context) (int64, error)
-		CountRunningVolumeBackups func(ctx context.Context) (int64, error)
-		ListHistory               func(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error)
-	}
-
 	RuntimeOptionsResolver func(
 		ctx context.Context,
 		dockerHost string,
@@ -99,16 +80,15 @@ type (
 	) ([]string, []mobyMount.Mount, mobyContainer.NetworkMode, error)
 
 	Dependencies struct {
-		Store                 Store
 		DB                    *database.DB
 		Policies              *backupInternal.Policies
-		SQLDB                 func() (*sql.DB, error)
-		ActorStore            func() (*gorm.DB, error)
+		SQLDB                 *sql.DB
+		ActorStore            func() (*sql.DB, error)
 		Docker                *dockerInternal.DockerClientService
 		Volumes               *volumeInternal.VolumeService
 		Engine                *backupInternal.Engine
 		Repository            *backupInternal.VolumeRepository
-		S3Destinations        *s3Internal.S3DestinationService
+		RemoteDestinations    *destinationInternal.RemoteDestinationService
 		Activity              *activityInternal.ActivityService
 		Settings              *settingsInternal.SettingsService
 		Config                *config.Config
@@ -122,12 +102,12 @@ type (
 	}
 
 	Service struct {
-		store                 Store
+		db                    *database.DB
 		policies              *backupInternal.Policies
 		dockerService         *dockerInternal.DockerClientService
 		engine                *backupInternal.Engine
 		repository            *backupInternal.VolumeRepository
-		s3Destinations        *s3Internal.S3DestinationService
+		remoteDestinations    *destinationInternal.RemoteDestinationService
 		activityService       *activityInternal.ActivityService
 		settingsService       *settingsInternal.SettingsService
 		config                *config.Config
@@ -199,12 +179,12 @@ func NewService(deps Dependencies) *Service {
 	})
 	var service *Service
 	service = &Service{
-		store:                 deps.Store,
+		db:                    deps.DB,
 		policies:              deps.Policies,
 		dockerService:         deps.Docker,
 		engine:                deps.Engine,
 		repository:            deps.Repository,
-		s3Destinations:        deps.S3Destinations,
+		remoteDestinations:    deps.RemoteDestinations,
 		activityService:       deps.Activity,
 		settingsService:       deps.Settings,
 		config:                deps.Config,
@@ -229,28 +209,30 @@ func NewService(deps Dependencies) *Service {
 			GitWorkDirectory:    kit.FromPtr(deps.Config).GitWorkDir,
 		}),
 		stats: stats.NewService(stats.Dependencies{
-			Engine:         deps.Engine,
-			Docker:         deps.Docker,
-			Repository:     deps.Repository,
-			S3Destinations: deps.S3Destinations,
-			Settings:       deps.Settings,
-			RecoveryKeys:   deps.RecoveryKeys,
+			Engine:             deps.Engine,
+			Docker:             deps.Docker,
+			Repository:         deps.Repository,
+			RemoteDestinations: deps.RemoteDestinations,
+			Settings:           deps.Settings,
+			RecoveryKeys:       deps.RecoveryKeys,
 			SystemRepositories: func(ctx context.Context, dockerClient *mobyClient.Client) ([]backupInternal.Repository, error) {
 				return service.repositories(ctx, dockerClient, true)
 			},
-			History: deps.Store.ListHistory,
+			History: func(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
+				return service.listHistory(ctx, params)
+			},
 		}),
 		volumes: volumes.NewService(volumes.Dependencies{
-			DB:             deps.DB,
-			Engine:         deps.Engine,
-			Volumes:        deps.Volumes,
-			S3Destinations: deps.S3Destinations,
-			Activity:       deps.Activity,
-			Settings:       deps.Settings,
-			Policies:       deps.Policies,
-			Jobs:           jobs,
-			Config:         deps.Config,
-			AlreadyRunning: ErrSystemBackupAlreadyRunning,
+			DB:                 deps.DB,
+			Engine:             deps.Engine,
+			Volumes:            deps.Volumes,
+			RemoteDestinations: deps.RemoteDestinations,
+			Activity:           deps.Activity,
+			Settings:           deps.Settings,
+			Policies:           deps.Policies,
+			Jobs:               jobs,
+			Config:             deps.Config,
+			AlreadyRunning:     ErrSystemBackupAlreadyRunning,
 		}),
 	}
 	return service
@@ -388,15 +370,19 @@ func (s *Service) localRepository(ctx context.Context, dockerClient *mobyClient.
 }
 
 func (s *Service) remoteRepository(ctx context.Context, destinationID string) (backupInternal.Repository, error) {
-	configuration, err := s.s3Destinations.Configuration(ctx, destinationID)
+	configuration, err := s.remoteDestinations.Configuration(ctx, destinationID)
 	if err != nil {
-		return backupInternal.Repository{}, errors.New("the selected S3 backup destination is not configured")
+		return backupInternal.Repository{}, errors.New("the selected remote backup destination is not configured")
+	}
+	environment, err := configuration.RusticEnvironment(
+		kit.Ternary(s.config.AgentEnabled, path.Join(backupInternal.EnvironmentSystemRoot, s.settingsService.GetSettingsConfig().InstanceID.Value), "arcane-system-recovery"),
+	)
+	if err != nil {
+		return backupInternal.Repository{}, err
 	}
 	return backupInternal.Repository{
-		ID: "system:s3:" + destinationID,
-		Environment: configuration.RusticEnvironment(
-			kit.Ternary(s.config.AgentEnabled, path.Join(backupInternal.EnvironmentSystemRoot, s.settingsService.GetSettingsConfig().InstanceID.Value), "arcane-system-recovery"),
-		),
+		ID:          "system:s3:" + destinationID,
+		Environment: environment,
 	}, nil
 }
 
@@ -405,17 +391,20 @@ func (s *Service) repositories(ctx context.Context, dockerClient *mobyClient.Cli
 	if err != nil {
 		return nil, err
 	}
-	return backupInternal.AllRepositories(ctx, s.s3Destinations, local, s.remoteRepository)
+	return backupInternal.AllRepositories(ctx, s.remoteDestinations, local, s.remoteRepository)
 }
 
 func (s *Service) recoveryKey(ctx context.Context, supplied string) (string, error) {
-	if strings.TrimSpace(supplied) != "" {
+	supplied = strings.TrimSpace(supplied)
+	if supplied != "" {
 		if err := backupInternal.ValidateRecoveryKey(supplied); err != nil {
 			return "", err
 		}
-		return supplied, nil
 	}
 	key, err := s.recoveryKeys.Get(ctx, backupInternal.RecoveryKeyConfigID)
+	if supplied != "" && (err != nil || strings.TrimSpace(key) != supplied) {
+		return supplied, nil
+	}
 	if errors.Is(err, backupInternal.ErrRecoveryKeyNotConfigured) {
 		return "", common.Classify(common.ErrValidation, errors.New("enter the recovery key or configure one in system backups"))
 	}
@@ -425,7 +414,7 @@ func (s *Service) recoveryKey(ctx context.Context, supplied string) (string, err
 	return key, nil
 }
 
-func (s *Service) prepareBackup(ctx context.Context, trigger string, request types.CreateSystemBackupRequest) (*preparedSystemBackup, error) {
+func (s *Service) prepareBackup(ctx context.Context, trigger string, request types.CreateSystemBackupRequest, policy *database.BackupPolicy) (*preparedSystemBackup, error) {
 	if !strings.HasPrefix(s.config.DatabaseURL, "file:") && !strings.HasPrefix(s.config.DatabaseURL, "postgres") {
 		return nil, errors.New("arcane system recovery requires the SQLite or PostgreSQL database provider")
 	}
@@ -434,23 +423,25 @@ func (s *Service) prepareBackup(ctx context.Context, trigger string, request typ
 		return nil, err
 	}
 	defaults, s3DestinationID, destination := backupInternal.DestinationOptions{Local: true, Remote: false}, request.S3DestinationID, request.Destination
-	if request.PolicyID != "" {
-		policy, policyErr := s.policies.Get(ctx, backupInternal.PolicySystem, "", request.PolicyID)
-		if policyErr != nil {
-			return nil, policyErr
+	if policy == nil && request.PolicyID != "" {
+		if policy, err = s.policies.Get(ctx, backupInternal.PolicySystem, "", request.PolicyID); err != nil {
+			return nil, err
 		}
 		if policy == nil {
 			return nil, common.Classify(common.ErrNotFound, errors.New("system backup policy not found"))
 		}
+	}
+	if policy != nil {
 		defaults, s3DestinationID, destination = backupInternal.DestinationOptions{Local: policy.LocalEnabled, Remote: policy.S3Enabled}, policy.S3DestinationID, ""
 	}
+	defer s.remoteDestinations.Hold(s3DestinationID)()
 	selected, s3DestinationID, err := backupInternal.ResolveDestination(ctx, backupInternal.DestinationRequest{
-		Class:           common.ErrValidation,
-		S3Destinations:  s.s3Destinations,
-		Domain:          "system",
-		Destination:     string(destination),
-		S3DestinationID: s3DestinationID,
-		Default:         defaults,
+		Class:              common.ErrValidation,
+		RemoteDestinations: s.remoteDestinations,
+		Domain:             "system",
+		Destination:        string(destination),
+		S3DestinationID:    s3DestinationID,
+		Default:            defaults,
 	})
 	if err != nil {
 		return nil, err
@@ -464,7 +455,7 @@ func (s *Service) prepareBackup(ctx context.Context, trigger string, request typ
 		S3DestinationID: s3DestinationID,
 		PolicyID:        request.PolicyID,
 	}
-	if createErr := s.store.CreateRun(ctx, run); createErr != nil {
+	if createErr := s.db.CreateSystemBackupRun(ctx, runParams(run)); createErr != nil {
 		return nil, createErr
 	}
 	checkpoint := systemBackupRecovery{
@@ -482,7 +473,7 @@ func (s *Service) prepareBackup(ctx context.Context, trigger string, request typ
 		})
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, s.failRun(context.WithoutCancel(ctx), run.ID, err.Error()))
 	}
 	return &preparedSystemBackup{
 		run:         run,
@@ -516,7 +507,7 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 			PolicyID:          run.PolicyID,
 			Error:             kit.Ternary(err != nil, fmt.Sprint(err), ""),
 		}
-		if saveErr := s.store.SaveRun(context.WithoutCancel(ctx), run); saveErr != nil {
+		if saveErr := s.saveRun(context.WithoutCancel(ctx), run); saveErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to save system backup result: %w", saveErr))
 		}
 		if err == nil {
@@ -546,12 +537,15 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 	// S3-only runs write straight to S3 so no local repository is created.
 	repository, err := func() (backupInternal.Repository, error) {
 		if !checkpoint.LocalEnabled {
+			if reachErr := backupInternal.CheckRemoteReachable(ctx, s.remoteDestinations, run.S3DestinationID); reachErr != nil {
+				return backupInternal.Repository{}, reachErr
+			}
 			return s.remoteRepository(ctx, run.S3DestinationID)
 		}
 		return s.localRepository(ctx, dockerClient, false)
 	}()
 	if err != nil {
-		return run, fmt.Errorf("failed to create %s system recovery snapshot: %w", kit.Ternary(checkpoint.LocalEnabled, "local", "S3"), err)
+		return run, fmt.Errorf("failed to create %s system recovery snapshot: %w", kit.Ternary(checkpoint.LocalEnabled, "local", "remote"), err)
 	}
 	staged, err := s.snapshots.Create(ctx, dockerClient, repository, snapshots.CreateOptions{
 		RecoveryKey:     key,
@@ -559,7 +553,7 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 		IncludeProjects: prepared.includeProjects,
 	})
 	if err != nil {
-		return run, fmt.Errorf("failed to create %s system recovery snapshot: %w", kit.Ternary(checkpoint.LocalEnabled, "local", "S3"), err)
+		return run, fmt.Errorf("failed to create %s system recovery snapshot: %w", kit.Ternary(checkpoint.LocalEnabled, "local", "remote"), err)
 	}
 	if progressErr := progress("stage", types.RunStatusSucceeded, staged.ID); progressErr != nil {
 		return run, progressErr
@@ -581,7 +575,7 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 			PolicyID:          run.PolicyID,
 			Error:             run.Error,
 		}
-		return run, s.store.SaveRun(ctx, run)
+		return run, s.saveRun(ctx, run)
 	}
 	*run = types.SystemBackupRun{ //exhaustruct:enforce
 		RemoteAvailable:   run.RemoteAvailable,
@@ -599,7 +593,7 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 		PolicyID:          run.PolicyID,
 		Error:             run.Error,
 	}
-	if saveErr := s.store.SaveRun(ctx, run); saveErr != nil {
+	if saveErr := s.saveRun(ctx, run); saveErr != nil {
 		return run, saveErr
 	}
 	if progressErr := progress("local", types.RunStatusSucceeded, staged.ID); progressErr != nil {
@@ -612,12 +606,15 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 	if err != nil {
 		return run, err
 	}
+	if reachErr := backupInternal.CheckRemoteReachable(ctx, s.remoteDestinations, run.S3DestinationID); reachErr != nil {
+		return run, fmt.Errorf("failed to create remote system recovery snapshot: %w", reachErr)
+	}
 	if progressErr := progress("remote", types.RunStatusRunning, ""); progressErr != nil {
 		return run, progressErr
 	}
 	snapshot, err := s.engine.Replicate(ctx, dockerClient, repository, staged.ID, remote, key, "arcane-system-recovery", backupInternal.RunSnapshotTag(run.ID))
 	if err != nil {
-		return run, fmt.Errorf("failed to create S3 system recovery snapshot: %w", err)
+		return run, fmt.Errorf("failed to create remote system recovery snapshot: %w", err)
 	}
 	*run = types.SystemBackupRun{ //exhaustruct:enforce
 		RemoteAvailable:   run.RemoteAvailable,
@@ -635,7 +632,7 @@ func (s *Service) executeBackup(ctx context.Context, prepared *preparedSystemBac
 		PolicyID:          run.PolicyID,
 		Error:             run.Error,
 	}
-	if saveErr := s.store.SaveRun(ctx, run); saveErr != nil {
+	if saveErr := s.saveRun(ctx, run); saveErr != nil {
 		return run, saveErr
 	}
 	return run, progress("remote", types.RunStatusSucceeded, snapshot.ID)
@@ -713,7 +710,7 @@ func (summary remoteBackupSummary) outcome(local types.SchedulerOutcome) (types.
 	switch {
 	case summary.failed > 0 && local.Status != types.RunStatusSucceeded && summary.succeeded == 0:
 		status = types.RunStatusFailed
-		message = fmt.Sprintf("Failed to start system backup on %d remote environments", summary.failed)
+		message = fmt.Sprintf("Failed to start system backup on %d remote agents", summary.failed)
 		err = errors.New(message)
 	case summary.failed > 0:
 		status = types.RunStatusPartial
@@ -723,7 +720,7 @@ func (summary remoteBackupSummary) outcome(local types.SchedulerOutcome) (types.
 		}
 	case summary.attempted == 0 && local.Status == "":
 		status = types.RunStatusSkipped
-		message = "No environment matched the backup selection"
+		message = "No agent matched the backup selection"
 	}
 	return types.SchedulerOutcome{ //exhaustruct:enforce
 		Status:     status,
@@ -734,13 +731,48 @@ func (summary remoteBackupSummary) outcome(local types.SchedulerOutcome) (types.
 	}, err
 }
 
+func (s *Service) listRuns(ctx context.Context, params pagination.QueryParams) ([]types.SystemBackupRun, pagination.Response, error) {
+	var search *string
+	if term := strings.TrimSpace(params.Search); term != "" {
+		search = new("%" + term + "%")
+	}
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		var err error
+		if totalItems, err = s.db.CountSystemBackupRuns(ctx, search); err != nil {
+			return nil, pagination.Response{}, err
+		}
+	}
+	sort := params.Sort
+	if sort != "" {
+		sort = strings.ToLower(sort[:1]) + sort[1:]
+	}
+	offset, limit := params.OffsetLimit()
+	records, err := s.db.ListSystemBackupRuns(ctx, database.ListSystemBackupRunsParams{ //exhaustruct:enforce
+		Search:    search,
+		SortDesc:  kit.Ternary(params.Order == pagination.SortDesc, sort, ""),
+		SortAsc:   kit.Ternary(params.Order == pagination.SortDesc, "", sort),
+		PageSize:  kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart: int64(offset),
+	})
+	if err != nil {
+		return nil, pagination.Response{}, err
+	}
+	records, response := pagination.Page(params.Params, records, totalItems)
+	result := make([]types.SystemBackupRun, len(records))
+	for i, record := range records {
+		result[i] = runDTO(record, "")
+	}
+	return result, response, nil
+}
+
 func (s *Service) ListBackups(ctx context.Context, params pagination.QueryParams) ([]types.SystemBackupRun, pagination.Response, error) {
-	result, response, err := s.store.ListRuns(ctx, params)
+	result, response, err := s.listRuns(ctx, params)
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to list system backups: %w", err)
 	}
-	names := s.s3Destinations.DestinationsByID(ctx)
-	remoteAvailable := backupInternal.RemoteSnapshotChecker(ctx, s.s3Destinations)
+	names := s.remoteDestinations.DestinationsByID(ctx)
+	remoteAvailable := backupInternal.RemoteSnapshotChecker(ctx, s.remoteDestinations)
 	decorated := make([]types.SystemBackupRun, 0, len(result))
 	for _, run := range result {
 		decorated = append(decorated, types.SystemBackupRun{ //exhaustruct:enforce
@@ -772,7 +804,7 @@ func (s *Service) BrowseBackupFiles(ctx context.Context, id, recoveryKey, reques
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("%w: %w", common.ErrInvalidBackupSelection, err)
 	}
-	run, err := s.store.Run(ctx, id)
+	run, err := s.loadRun(ctx, id)
 	if err != nil {
 		return nil, pagination.Response{}, err
 	}
@@ -799,7 +831,7 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, id string, request typ
 		return err
 	}
 	defer lease.Release(ctx)
-	run, err := s.store.Run(ctx, id)
+	run, err := s.loadRun(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -821,7 +853,7 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, id string, request typ
 }
 
 func (s *Service) safetyBackup(ctx context.Context, request types.CreateSystemBackupRequest, includeProjects bool) (*types.SystemBackupRun, error) {
-	prepared, err := s.prepareBackup(ctx, types.SystemBackupTriggerSafety, request)
+	prepared, err := s.prepareBackup(ctx, types.SystemBackupTriggerSafety, request, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -843,7 +875,7 @@ func (s *Service) DeleteBackup(ctx context.Context, id, recoveryKey string) (opE
 		return err
 	}
 	defer lease.Release(ctx)
-	run, err := s.store.Run(ctx, id)
+	run, err := s.loadRun(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -914,7 +946,7 @@ func (s *Service) deleteRuns(ctx context.Context, backupRuns []*types.SystemBack
 		if repoErr == nil {
 			observation, checkErr := backupInternal.CheckRemoteRepository(
 				ctx,
-				s.s3Destinations,
+				s.remoteDestinations,
 				destinationID,
 				kit.Ternary(s.config.AgentEnabled, path.Join(backupInternal.EnvironmentSystemRoot, s.settingsService.GetSettingsConfig().InstanceID.Value), "arcane-system-recovery"),
 			)
@@ -923,13 +955,13 @@ func (s *Service) deleteRuns(ctx context.Context, backupRuns []*types.SystemBack
 				repoErr = checkErr
 			case !observation.Available:
 				// Nothing remains to forget; drop the references so the run can be removed.
-				slog.WarnContext(ctx, "S3 repository is missing; dropping remote snapshot references", "destinationId", destinationID, "snapshots", len(snapshotIDs))
+				slog.WarnContext(ctx, "remote repository is missing; dropping remote snapshot references", "destinationId", destinationID, "snapshots", len(snapshotIDs))
 			default:
 				repoErr = s.engine.ForgetSnapshots(ctx, dockerClient, repository, key, snapshotIDs)
 			}
 		}
 		if repoErr != nil {
-			deleteErr = errors.Join(deleteErr, fmt.Errorf("failed to delete S3 snapshots: %w", repoErr))
+			deleteErr = errors.Join(deleteErr, fmt.Errorf("failed to delete remote snapshots: %w", repoErr))
 			continue
 		}
 		for _, run := range group {
@@ -953,7 +985,7 @@ func (s *Service) deleteRuns(ctx context.Context, backupRuns []*types.SystemBack
 	}
 	for _, run := range backupRuns {
 		if run.LocalSnapshotID == "" && run.RemoteSnapshotID == "" {
-			if deleteRunErr := s.store.DeleteRun(ctx, run.ID); deleteRunErr != nil {
+			if deleteRunErr := s.db.DeleteSystemBackupRun(context.WithoutCancel(ctx), run.ID); deleteRunErr != nil {
 				deleteErr = errors.Join(deleteErr, fmt.Errorf("failed to delete system backup record: %w", deleteRunErr))
 			}
 			continue
@@ -983,7 +1015,7 @@ func (s *Service) deleteRuns(ctx context.Context, backupRuns []*types.SystemBack
 			PolicyID:          run.PolicyID,
 			Error:             run.Error,
 		}
-		if saveErr := s.store.SaveRun(ctx, run); saveErr != nil {
+		if saveErr := s.saveRun(context.WithoutCancel(ctx), run); saveErr != nil {
 			deleteErr = errors.Join(deleteErr, saveErr)
 		}
 	}
@@ -995,8 +1027,8 @@ func (s *Service) PruneLocalRepository(ctx context.Context) error {
 }
 
 func (s *Service) pruneDeletedLocalRuns(ctx context.Context) error {
-	localBackups, err := s.store.CountLocalRuns(ctx)
-	if err != nil || localBackups == 0 {
+	localBackups, err := s.db.HasLocalSystemSnapshots(ctx)
+	if err != nil || !localBackups {
 		return err
 	}
 	key, err := s.recoveryKeys.Get(ctx, backupInternal.RecoveryKeyConfigID)
@@ -1017,20 +1049,20 @@ func (s *Service) pruneDeletedLocalRuns(ctx context.Context) error {
 	return s.engine.ForgetSnapshots(ctx, dockerClient, repository, key, nil)
 }
 
-func (s *Service) discoverySource(ctx context.Context, dockerClient *mobyClient.Client, request types.DiscoverSystemBackupsRequest) (backupInternal.Repository, []string, error) {
+func (s *Service) discoverySource(ctx context.Context, dockerClient *mobyClient.Client, request types.DiscoverSystemBackupsRequest) (backupInternal.Repository, []*string, error) {
 	if request.Destination == types.SystemBackupDestinationLocal {
 		repository, err := s.localRepository(ctx, dockerClient, true)
 		if err != nil {
 			return backupInternal.Repository{}, nil, err
 		}
-		knownIDs, err := s.store.LocalSnapshotIDs(ctx)
+		knownIDs, err := s.db.ListLocalSystemSnapshotIDs(ctx)
 		return repository, knownIDs, err
 	}
 	repository, err := s.remoteRepository(ctx, request.S3DestinationID)
 	if err != nil {
 		return backupInternal.Repository{}, nil, err
 	}
-	knownIDs, err := s.store.RemoteSnapshotIDs(ctx, request.S3DestinationID)
+	knownIDs, err := s.db.ListRemoteSystemSnapshotIDs(ctx, request.S3DestinationID)
 	return repository, knownIDs, err
 }
 
@@ -1048,6 +1080,7 @@ func (s *Service) DiscoverBackups(ctx context.Context, request types.DiscoverSys
 	if err != nil {
 		return 0, err
 	}
+	defer s.remoteDestinations.Hold(request.S3DestinationID)()
 	repository, knownIDs, err := s.discoverySource(ctx, dockerClient, request)
 	if err != nil {
 		return 0, err
@@ -1059,7 +1092,10 @@ func (s *Service) DiscoverBackups(ctx context.Context, request types.DiscoverSys
 	if err != nil {
 		return 0, fmt.Errorf("failed to open system recovery repository: %w", err)
 	}
-	known := backupInternal.SnapshotIDSet(knownIDs)
+	known := make(map[string]struct{}, len(knownIDs))
+	for _, id := range knownIDs {
+		known[kit.FromPtr(id)] = struct{}{}
+	}
 	var candidates []*types.SystemBackupRun
 	for _, snapshot := range listedSnapshots {
 		if _, exists := known[snapshot.ID]; exists || strings.TrimSpace(snapshot.ID) == "" {
@@ -1072,8 +1108,10 @@ func (s *Service) DiscoverBackups(ctx context.Context, request types.DiscoverSys
 		ID: func(run *types.SystemBackupRun) string {
 			return run.ID
 		},
-		Existing: s.store.RunsByID,
-		Create:   s.store.CreateRun,
+		Existing: s.runsByID,
+		Create: func(ctx context.Context, run *types.SystemBackupRun) error {
+			return s.db.CreateSystemBackupRun(ctx, runParams(run))
+		},
 	})
 }
 
@@ -1107,7 +1145,7 @@ func (s *Service) UploadBackup(ctx context.Context, id string, request types.Upl
 		return nil, err
 	}
 	defer lease.Release(ctx)
-	run, err := s.store.Run(ctx, id)
+	run, err := s.loadRun(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1122,7 +1160,7 @@ func (s *Service) UploadBackup(ctx context.Context, id string, request types.Upl
 		return nil, err
 	}
 	if strings.TrimSpace(request.S3DestinationID) == "" {
-		return nil, common.Classify(common.ErrValidation, errors.New("select an S3 destination for the upload"))
+		return nil, common.Classify(common.ErrValidation, errors.New("select a remote destination for the upload"))
 	}
 	dockerClient, err := s.dockerService.GetClient(ctx)
 	if err != nil {
@@ -1133,10 +1171,13 @@ func (s *Service) UploadBackup(ctx context.Context, id string, request types.Upl
 		return nil, err
 	}
 	// The destination cannot be removed until the uploaded snapshot's reference is saved.
-	defer s.s3Destinations.HoldForUpload(request.S3DestinationID)()
+	defer s.remoteDestinations.Hold(request.S3DestinationID)()
 	remoteRepository, err := s.remoteRepository(ctx, request.S3DestinationID)
 	if err != nil {
 		return nil, err
+	}
+	if reachErr := backupInternal.CheckRemoteReachable(ctx, s.remoteDestinations, request.S3DestinationID); reachErr != nil {
+		return nil, reachErr
 	}
 	snapshot, err := s.engine.Replicate(ctx, dockerClient, localRepository, run.LocalSnapshotID, remoteRepository, key, "arcane-system-recovery")
 	if err != nil {
@@ -1158,7 +1199,7 @@ func (s *Service) UploadBackup(ctx context.Context, id string, request types.Upl
 		PolicyID:          run.PolicyID,
 		Error:             run.Error,
 	}
-	if saveUploadedBackupErr := s.store.SaveRun(ctx, run); saveUploadedBackupErr != nil {
+	if saveUploadedBackupErr := s.saveRun(context.WithoutCancel(ctx), run); saveUploadedBackupErr != nil {
 		return nil, fmt.Errorf("failed to save uploaded system backup: %w", saveUploadedBackupErr)
 	}
 	return run, nil
@@ -1172,7 +1213,7 @@ func (s *Service) RestoreBackup(ctx context.Context, id, recoveryKey string) (op
 		return err
 	}
 	defer lease.Release(ctx)
-	run, err := s.store.Run(ctx, id)
+	run, err := s.loadRun(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -1230,10 +1271,12 @@ func (s *Service) RestoreBackup(ctx context.Context, id, recoveryKey string) (op
 		ContainerImage:   current.Config.Image,
 		SnapshotID:       plan.SnapshotID,
 		RecoveryKey:      key,
+		RusticImage:      s.settingsService.GetSettingsConfig().RusticImage().Reference(),
 		LocalSnapshotID:  run.LocalSnapshotID,
 		RemoteSnapshotID: run.RemoteSnapshotID,
 		S3DestinationID:  run.S3DestinationID,
 		Size:             run.Size,
+		DataDirectory:    source.DataDirectory,
 		// Rustic needs a named network to reach network-local S3 once Arcane stops; bridge and none carry no DNS.
 		NetworkMode: func() string {
 			names := slices.Sorted(maps.Keys(kit.FromPtr(current.NetworkSettings).Networks))
@@ -1336,7 +1379,7 @@ func (s *Service) RestoreBackup(ctx context.Context, id, recoveryKey string) (op
 				Labels: map[string]string{"com.getarcaneapp.arcane.recovery": "true", "com.getarcaneapp.arcane": "true"},
 			},
 			HostConfig:       helperHostConfig,
-			NetworkingConfig: selfcontainer.UpgraderNetworking(primaryNetwork),
+			NetworkingConfig: selfcontainer.HelperNetworking(primaryNetwork, selfcontainer.UpgraderAlias),
 			Name:             fmt.Sprintf("%s-recovery-%d", strings.TrimPrefix(current.Name, "/"), time.Now().Unix()),
 		})
 	})
@@ -1536,6 +1579,7 @@ func (s *Service) GenerateRecoveryKey() (*types.SystemBackupRecoveryKey, error) 
 }
 
 func (s *Service) SetRecoveryKey(ctx context.Context, recoveryKey string) (*types.SystemBackupRecoveryKeyStatus, error) {
+	recoveryKey = strings.TrimSpace(recoveryKey)
 	if err := backupInternal.ValidateRecoveryKey(recoveryKey); err != nil {
 		return nil, err
 	}
@@ -1558,11 +1602,11 @@ func (s *Service) SetRecoveryKey(ctx context.Context, recoveryKey string) (*type
 		return &types.SystemBackupRecoveryKeyStatus{Configured: true}, nil
 	}
 	runningVolumeBackupsErr := common.Classify(common.ErrConflict, errors.New("wait for the running volume backups to finish before replacing the recovery key"))
-	runningVolumeBackups, countErr := s.store.CountRunningVolumeBackups(ctx)
+	runningVolumeBackups, countErr := s.db.HasRunningVolumeBackups(ctx)
 	if countErr != nil {
 		return nil, countErr
 	}
-	if runningVolumeBackups > 0 {
+	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
 	held, releaseRepository, err := s.repository.HoldLocal(ctx)
@@ -1570,63 +1614,63 @@ func (s *Service) SetRecoveryKey(ctx context.Context, recoveryKey string) (*type
 		return nil, err
 	}
 	defer releaseRepository()
-	if rekeyErr := s.rekeyRepositories(held, previous, recoveryKey); rekeyErr != nil {
-		return nil, rekeyErr
+	undo, err := s.rekeyRepositories(held, previous, recoveryKey)
+	if err != nil {
+		return nil, err
 	}
 	rollback := func(cause error) error {
-		if previous == "" {
-			return cause
-		}
-		return errors.Join(cause, s.rekeyRepositories(context.WithoutCancel(held), recoveryKey, previous))
+		return errors.Join(cause, undo(context.WithoutCancel(held)))
 	}
-	runningVolumeBackups, countErr = s.store.CountRunningVolumeBackups(ctx)
+	runningVolumeBackups, countErr = s.db.HasRunningVolumeBackups(ctx)
 	if countErr != nil {
 		return nil, rollback(errors.Join(runningVolumeBackupsErr, countErr))
 	}
-	if runningVolumeBackups > 0 {
+	if runningVolumeBackups {
 		return nil, rollback(runningVolumeBackupsErr)
 	}
-	if setErr := s.recoveryKeys.Set(held, backupInternal.RecoveryKeyConfigID, recoveryKey); setErr != nil {
+	if setErr := s.recoveryKeys.Set(context.WithoutCancel(held), backupInternal.RecoveryKeyConfigID, recoveryKey); setErr != nil {
 		return nil, rollback(setErr)
 	}
 	return &types.SystemBackupRecoveryKeyStatus{Configured: true}, nil
 }
 
-func (s *Service) rekeyRepositories(ctx context.Context, previous, next string) error {
-	systemRuns, err := s.store.CountRuns(ctx)
+func (s *Service) rekeyRepositories(ctx context.Context, previous, next string) (func(context.Context) error, error) {
+	unchanged := func(context.Context) error { return nil }
+	systemRuns, err := s.db.HasSystemBackupRuns(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	volumeRuns, err := s.store.CountVolumeRepositoryRuns(ctx)
+	volumeRuns, err := s.db.HasVolumeRepositoryBackups(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if systemRuns == 0 && volumeRuns == 0 {
-		return nil
+	if !systemRuns && !volumeRuns && (previous == "" || !s.dockerService.LocalDockerEnabled()) {
+		return unchanged, nil
 	}
-	var dockerClient *mobyClient.Client
-	var systemRepositories []backupInternal.Repository
-	if systemRuns > 0 {
-		dockerClient, err = s.dockerService.GetClient(ctx)
-		if err != nil {
-			return err
+	undoSystem := unchanged
+	if systemRuns || previous != "" {
+		dockerClient, clientErr := s.dockerService.GetClient(ctx)
+		if clientErr != nil {
+			return nil, clientErr
 		}
-		systemRepositories, err = s.repositories(ctx, dockerClient, false)
-		if err != nil {
-			return err
+		systemRepositories, listErr := s.repositories(ctx, dockerClient, false)
+		if listErr != nil {
+			return nil, listErr
 		}
-		if rekeyErr := s.engine.RekeyRepositories(ctx, dockerClient, systemRepositories, next, previous); rekeyErr != nil {
-			return rekeyErr
+		if undoSystem, err = s.engine.RekeyRepositories(ctx, dockerClient, systemRepositories, next, previous); err != nil {
+			return nil, err
 		}
 	}
-	if volumeRuns == 0 {
-		return nil
+	if !volumeRuns && previous == "" {
+		return undoSystem, nil
 	}
-	migrateErr := s.repository.Rekey(ctx, previous, next)
-	if migrateErr == nil || len(systemRepositories) == 0 || previous == "" {
-		return migrateErr
+	undoVolumes, err := s.repository.Rekey(ctx, previous, next)
+	if err != nil {
+		return nil, errors.Join(err, undoSystem(context.WithoutCancel(ctx)))
 	}
-	return errors.Join(migrateErr, s.engine.RekeyRepositories(context.WithoutCancel(ctx), dockerClient, systemRepositories, previous, next))
+	return func(ctx context.Context) error {
+		return errors.Join(undoVolumes(ctx), undoSystem(ctx))
+	}, nil
 }
 
 func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*types.SystemBackupRecoveryKeyCheck, error) {
@@ -1641,11 +1685,11 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 		return nil, err
 	}
 	runningVolumeBackupsErr := common.Classify(common.ErrConflict, errors.New("wait for the running volume backups to finish before verifying the recovery key"))
-	runningVolumeBackups, err := s.store.CountRunningVolumeBackups(ctx)
+	runningVolumeBackups, err := s.db.HasRunningVolumeBackups(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if runningVolumeBackups > 0 {
+	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
 	held, releaseRepository, err := s.repository.HoldLocal(ctx)
@@ -1653,23 +1697,23 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 		return nil, err
 	}
 	defer releaseRepository()
-	runningVolumeBackups, err = s.store.CountRunningVolumeBackups(held)
+	runningVolumeBackups, err = s.db.HasRunningVolumeBackups(held)
 	if err != nil {
 		return nil, err
 	}
-	if runningVolumeBackups > 0 {
+	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
 	dockerClient, err := s.dockerService.GetClient(held)
 	if err != nil {
 		return nil, err
 	}
-	destinations, err := s.s3Destinations.ListAllS3Destinations(held)
+	destinations, err := s.remoteDestinations.ListAllRemoteDestinations(held)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list S3 destinations: %w", err)
+		return nil, fmt.Errorf("failed to list remote destinations: %w", err)
 	}
 	checks := make([]types.BackupRepositoryKeyCheck, 0, 2+2*len(destinations))
-	check := func(kind types.BackupRepositoryKind, destination types.S3Destination, instanceID string, repository backupInternal.Repository, repositoryErr error) {
+	check := func(kind types.BackupRepositoryKind, destination types.RemoteDestination, instanceID string, repository backupInternal.Repository, repositoryErr error) {
 		var snapshots []backupInternal.DiscoveredSnapshot
 		if repositoryErr == nil {
 			snapshots, repositoryErr = s.engine.ListSnapshots(held, dockerClient, repository, key)
@@ -1695,17 +1739,17 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 		})
 	}
 	systemLocal, err := s.localRepository(held, dockerClient, true)
-	check(types.BackupRepositoryKindSystem, types.S3Destination{}, "", systemLocal, err)
+	check(types.BackupRepositoryKindSystem, types.RemoteDestination{}, "", systemLocal, err)
 	volumeLocal, err := s.repository.Local(held, dockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
-	check(types.BackupRepositoryKindVolumes, types.S3Destination{}, "", volumeLocal, err)
+	check(types.BackupRepositoryKindVolumes, types.RemoteDestination{}, "", volumeLocal, err)
 	ownInstance := s.settingsService.GetSettingsConfig().InstanceID.Value
 	for _, destination := range destinations {
 		systemRemote, remoteErr := s.remoteRepository(held, destination.ID)
 		check(types.BackupRepositoryKindSystem, destination, "", systemRemote, remoteErr)
-		configuration, rootsErr := s.s3Destinations.Configuration(held, destination.ID)
+		configuration, rootsErr := s.remoteDestinations.Configuration(held, destination.ID)
 		var roots []string
 		if rootsErr == nil {
-			roots, rootsErr = s3.ListRepositoryRoots(held, configuration, backupInternal.VolumeRoot)
+			roots, rootsErr = remotestore.ListRepositoryRoots(held, configuration, backupInternal.VolumeRoot)
 		}
 		if rootsErr != nil {
 			check(types.BackupRepositoryKindVolumes, destination, "", backupInternal.Repository{}, fmt.Errorf("failed to list volume backup repositories: %w", rootsErr))
@@ -1770,11 +1814,11 @@ func (s *Service) GetPolicies(ctx context.Context) (*types.SystemBackupPolicyCol
 	if err != nil {
 		return nil, err
 	}
-	destinations := s.s3Destinations.DestinationsByID(ctx)
+	destinations := s.remoteDestinations.DestinationsByID(ctx)
 	decorated := make([]types.SystemBackupPolicy, 0, len(policies))
 	for _, policy := range policies {
-		lastRun, runErr := s.store.LatestPolicyRun(ctx, policy.ID)
-		if runErr != nil {
+		lastRun, runErr := s.db.GetLatestPolicyRun(ctx, policy.ID)
+		if runErr != nil && !errors.Is(runErr, sql.ErrNoRows) {
 			return nil, fmt.Errorf("failed to load latest system backup: %w", runErr)
 		}
 		decorated = append(decorated, types.SystemBackupPolicy{ //exhaustruct:enforce
@@ -1789,25 +1833,10 @@ func (s *Service) GetPolicies(ctx context.Context) (*types.SystemBackupPolicyCol
 			SelectionMode:     cmp.Or(policy.Options.SelectionMode, types.SystemVolumeSelectionAll),
 			EnvironmentIDs:    policy.Options.EnvironmentIDs,
 			LastRun: func() *types.SystemBackupRun {
-				if lastRun == nil {
+				if runErr != nil {
 					return nil
 				}
-				return &types.SystemBackupRun{ //exhaustruct:enforce
-					RemoteAvailable:   lastRun.RemoteAvailable,
-					ActivityID:        lastRun.ActivityID,
-					ID:                lastRun.ID,
-					Size:              lastRun.Size,
-					CreatedAt:         lastRun.CreatedAt,
-					Status:            lastRun.Status,
-					Trigger:           lastRun.Trigger,
-					Destination:       lastRun.Destination,
-					LocalSnapshotID:   lastRun.LocalSnapshotID,
-					RemoteSnapshotID:  lastRun.RemoteSnapshotID,
-					S3DestinationID:   lastRun.S3DestinationID,
-					S3DestinationName: destinations[lastRun.S3DestinationID].Name,
-					PolicyID:          lastRun.PolicyID,
-					Error:             lastRun.Error,
-				}
+				return new(runDTO(lastRun, destinations[kit.FromPtr(lastRun.S3DestinationID)].Name))
 			}(),
 		})
 	}
@@ -1824,15 +1853,18 @@ func (s *Service) UpdatePolicies(ctx context.Context, updates []types.UpdateSyst
 		return nil, err
 	}
 	reconcile := backupInternal.PolicyReconciliation[types.UpdateSystemBackupPolicy]{
-		Kind:     backupInternal.PolicySystem,
-		Domain:   "system",
-		UpdateID: func(update types.UpdateSystemBackupPolicy) string { return update.ID },
-		Build: func(ctx context.Context, policy *backupInternal.Policy, update types.UpdateSystemBackupPolicy) error {
+		Kind:               backupInternal.PolicySystem,
+		Domain:             "system",
+		RemoteDestinations: s.remoteDestinations,
+		Fields: func(update types.UpdateSystemBackupPolicy) types.UpdateBackupPolicy {
+			return update.UpdateBackupPolicy
+		},
+		Build: func(ctx context.Context, policy *database.BackupPolicy, update types.UpdateSystemBackupPolicy) error {
 			selectionMode := cmp.Or(update.SelectionMode, types.SystemVolumeSelectionAll)
 			if !selectionMode.Valid() {
 				return common.Classify(common.ErrValidation, errors.New("selectionMode must be all, allowlist, or blocklist"))
 			}
-			normalized, normalizeErr := backupInternal.ValidatePolicyUpdate(ctx, "system", update.UpdateBackupPolicy, s.s3Destinations)
+			normalized, normalizeErr := backupInternal.ValidatePolicyUpdate(ctx, "system", update.UpdateBackupPolicy, s.remoteDestinations)
 			if normalizeErr != nil {
 				return normalizeErr
 			}
@@ -1844,14 +1876,16 @@ func (s *Service) UpdatePolicies(ctx context.Context, updates []types.UpdateSyst
 			}
 			environmentIDs := kit.Unique(kit.TrimNonEmpty(update.EnvironmentIDs))
 			slices.Sort(environmentIDs)
-			*policy = backupInternal.Policy{ //exhaustruct:enforce
-				BaseModel:       policy.BaseModel,
+			*policy = database.BackupPolicy{ //exhaustruct:enforce
+				ID:              policy.ID,
+				CreatedAt:       policy.CreatedAt,
+				UpdatedAt:       policy.UpdatedAt,
 				SubjectKind:     backupInternal.PolicySystem,
 				SubjectID:       "",
 				EnvironmentID:   policy.EnvironmentID,
 				Schedule:        normalized.Schedule,
 				S3DestinationID: normalized.S3DestinationID,
-				Options: backupInternal.PolicyOptions{ //exhaustruct:enforce
+				Options: database.BackupPolicyOptions{ //exhaustruct:enforce
 					Volumes:         nil,
 					SelectionMode:   selectionMode,
 					EnvironmentIDs:  kit.Ternary(selectionMode == types.SystemVolumeSelectionAll, nil, environmentIDs),
@@ -1894,11 +1928,11 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 	}
 	if !cmp.Or(policy.Options.SelectionMode, types.SystemVolumeSelectionAll).Selects(slices.Contains(policy.Options.EnvironmentIDs, environmentInternal.LocalEnvironmentID)) {
 		selected, s3DestinationID, destErr := backupInternal.ResolveDestination(ctx, backupInternal.DestinationRequest{
-			Class:           common.ErrValidation,
-			S3Destinations:  s.s3Destinations,
-			Domain:          "system",
-			S3DestinationID: policy.S3DestinationID,
-			Default:         backupInternal.DestinationOptions{Local: policy.LocalEnabled, Remote: policy.S3Enabled},
+			Class:              common.ErrValidation,
+			RemoteDestinations: s.remoteDestinations,
+			Domain:             "system",
+			S3DestinationID:    policy.S3DestinationID,
+			Default:            backupInternal.DestinationOptions{Local: policy.LocalEnabled, Remote: policy.S3Enabled},
 		})
 		lease.Release(ctx)
 		if destErr != nil {
@@ -1934,11 +1968,10 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 		return summary.outcome(types.SchedulerOutcome{Message: "Scheduled Arcane system backup created successfully"})
 	}
 	remoteDisabled, disableErr := s.policies.CheckRemote(ctx, policy, backupInternal.RemoteCheck{
-		S3Destinations: s.s3Destinations,
-		Settings:       s.settingsService,
-		Root:           "arcane-system-recovery",
-		Tables:         []string{"system_backup_runs"},
-		Reschedule:     s.rescheduleSystemBackupPolicy,
+		RemoteDestinations: s.remoteDestinations,
+		Settings:           s.settingsService,
+		Root:               "arcane-system-recovery",
+		Reschedule:         s.rescheduleSystemBackupPolicy,
 	})
 	if errors.Is(disableErr, backupInternal.ErrRemoteOnlyDisabled) {
 		return types.SchedulerOutcome{Status: types.RunStatusNeedsAttention, Message: backupInternal.RemoteDisabledMessage}, nil
@@ -1946,8 +1979,15 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 	if disableErr != nil {
 		return types.SchedulerOutcome{}, disableErr
 	}
+	current, currentErr := s.policies.Enabled(ctx, policyID)
+	if currentErr != nil {
+		return types.SchedulerOutcome{}, currentErr
+	}
+	if current == nil {
+		return types.SchedulerOutcome{Status: types.RunStatusSkipped}, nil
+	}
 	run, runErr := func() (*types.SystemBackupRun, error) {
-		prepared, prepareErr := s.prepareBackup(ctx, types.SystemBackupTriggerScheduled, types.CreateSystemBackupRequest{PolicyID: policy.ID})
+		prepared, prepareErr := s.prepareBackup(ctx, types.SystemBackupTriggerScheduled, types.CreateSystemBackupRequest{PolicyID: policy.ID}, policy)
 		if prepareErr != nil {
 			return nil, prepareErr
 		}
@@ -1957,7 +1997,7 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 	if runErr != nil {
 		slog.ErrorContext(ctx, "Scheduled Arcane system backup failed", "policyId", policy.ID, "error", runErr)
 		if policy.RetentionCount > 0 {
-			if retentionErr := s.applyRetention(ctx, policy.ID, policy.RetentionCount, policy.S3Enabled); retentionErr != nil {
+			if retentionErr := s.applyRetention(ctx, policy); retentionErr != nil {
 				slog.ErrorContext(ctx, "System backup retention failed", "policyId", policy.ID, "error", retentionErr)
 				return types.SchedulerOutcome{}, errors.Join(runErr, retentionErr)
 			}
@@ -1966,7 +2006,7 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 	}
 	summary := s.backUpRemoteEnvironments(ctx, run, "", policy.Options.SelectionMode, policy.Options.EnvironmentIDs)
 	if policy.RetentionCount > 0 {
-		if retentionErr := s.applyRetention(ctx, policy.ID, policy.RetentionCount, policy.S3Enabled); retentionErr != nil {
+		if retentionErr := s.applyRetention(ctx, policy); retentionErr != nil {
 			slog.ErrorContext(ctx, "System backup retention failed", "policyId", policy.ID, "error", retentionErr)
 			return types.SchedulerOutcome{Status: types.RunStatusPartial, Message: "Backup completed but retention failed", Targets: summary.failures}, retentionErr
 		}
@@ -1979,14 +2019,14 @@ func (s *Service) runScheduledBackup(ctx context.Context, policyID string) (type
 }
 
 func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.SchedulerRun, policyID string) (types.SchedulerOutcome, error) {
+	var interrupted systemBackupRecovery
 	if index := slices.IndexFunc(previous.Outcome.Targets, func(target types.TargetOutcome) bool {
 		return target.ID == policyID && len(target.RecoveryData) > 0
 	}); index >= 0 {
-		var checkpoint systemBackupRecovery
-		if decodeErr := json.Unmarshal(previous.Outcome.Targets[index].RecoveryData, &checkpoint); decodeErr != nil {
+		if decodeErr := json.Unmarshal(previous.Outcome.Targets[index].RecoveryData, &interrupted); decodeErr != nil {
 			return types.SchedulerOutcome{}, decodeErr
 		}
-		if checkpoint.SkipLocal {
+		if interrupted.SkipLocal {
 			current, policyErr := s.policies.Get(ctx, backupInternal.PolicySystem, "", policyID)
 			if policyErr != nil {
 				return types.SchedulerOutcome{}, policyErr
@@ -1997,9 +2037,9 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 				mode, environmentIDs = current.Options.SelectionMode, current.Options.EnvironmentIDs
 			}
 			summary := s.backUpRemoteEnvironments(ctx, &types.SystemBackupRun{
-				ID:              checkpoint.BackupID,
-				Destination:     checkpoint.Destination,
-				S3DestinationID: checkpoint.S3DestinationID,
+				ID:              interrupted.BackupID,
+				Destination:     interrupted.Destination,
+				S3DestinationID: interrupted.S3DestinationID,
 				PolicyID:        policyID,
 			}, "", mode, environmentIDs)
 			return summary.outcome(types.SchedulerOutcome{Message: "Scheduled Arcane system backup created successfully"})
@@ -2007,6 +2047,9 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 	}
 	outcome, err := s.reconcileBackup(ctx, previous, policyID, "", func(ctx context.Context) (*runs.Lease, error) {
 		return s.engine.AwaitRun(ctx, backupInternal.SystemAdmissionScope, backupInternal.SystemAdmissionID)
+	})
+	err = backupInternal.SettleFailure(ctx, err, func(ctx context.Context, message string) error {
+		return s.failRun(ctx, interrupted.BackupID, message)
 	})
 	if err == nil && outcome.Status != types.RunStatusSucceeded {
 		return outcome, nil
@@ -2017,7 +2060,7 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 	}
 	if err != nil {
 		if current != nil && current.RetentionCount > 0 {
-			if applyRetentionErr := s.applyRetention(ctx, current.ID, current.RetentionCount, current.S3Enabled); applyRetentionErr != nil {
+			if applyRetentionErr := s.applyRetention(ctx, current); applyRetentionErr != nil {
 				return outcome, errors.Join(err, applyRetentionErr)
 			}
 		}
@@ -2032,7 +2075,7 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 		if decodeErr := json.Unmarshal(previous.Outcome.Targets[index].RecoveryData, &checkpoint); decodeErr != nil {
 			return outcome, decodeErr
 		}
-		run, runErr := s.store.Run(ctx, checkpoint.BackupID)
+		run, runErr := s.loadRun(ctx, checkpoint.BackupID)
 		if runErr != nil {
 			return outcome, runErr
 		}
@@ -2053,7 +2096,7 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 		Steps: outcome.Steps,
 	}
 	if current != nil && current.RetentionCount > 0 {
-		if applyRetentionErr := s.applyRetention(ctx, current.ID, current.RetentionCount, current.S3Enabled); applyRetentionErr != nil {
+		if applyRetentionErr := s.applyRetention(ctx, current); applyRetentionErr != nil {
 			return types.SchedulerOutcome{
 				Status:     types.RunStatusPartial,
 				Message:    outcome.Message,
@@ -2066,7 +2109,7 @@ func (s *Service) resumeScheduledBackup(ctx context.Context, previous types.Sche
 	return summary.outcome(outcome)
 }
 
-func (s *Service) rescheduleSystemBackupPolicy(ctx context.Context, policy *backupInternal.Policy) {
+func (s *Service) rescheduleSystemBackupPolicy(ctx context.Context, policy *database.BackupPolicy) {
 	if s.config.AgentEnabled {
 		return
 	}
@@ -2120,8 +2163,8 @@ func (s *Service) RegisterBackupJobOnStartup(ctx context.Context) {
 	slog.InfoContext(ctx, "Registered backup schedules", "systemPolicies", len(policies), "volumePolicies", volumePolicyCount)
 }
 
-func (s *Service) applyRetention(ctx context.Context, policyID string, keep int, includeRemote bool) error {
-	expired, err := s.store.ExpiredRunIDs(ctx, policyID, keep)
+func (s *Service) applyRetention(ctx context.Context, policy *database.BackupPolicy) error {
+	expired, err := backupInternal.ExpiredRunIDs(ctx, s.db, "system_backup_runs", policy.ID, policy.RetentionCount)
 	if err != nil || len(expired) == 0 {
 		return err
 	}
@@ -2130,11 +2173,18 @@ func (s *Service) applyRetention(ctx context.Context, policyID string, keep int,
 		return err
 	}
 	defer lease.Release(ctx)
-	expiredRuns, err := s.store.RunsByID(ctx, expired)
+	current, err := s.policies.Get(ctx, backupInternal.PolicySystem, "", policy.ID)
+	if err != nil || current == nil || current.RetentionCount <= 0 {
+		return err
+	}
+	if expired, err = backupInternal.ExpiredRunIDs(ctx, s.db, "system_backup_runs", current.ID, current.RetentionCount); err != nil || len(expired) == 0 {
+		return err
+	}
+	expiredRuns, err := s.runsByID(ctx, expired)
 	if err != nil {
 		return err
 	}
-	return s.deleteRuns(ctx, expiredRuns, "", includeRemote)
+	return s.deleteRuns(ctx, expiredRuns, "", current.S3Enabled)
 }
 
 // pruneUnmanagedRuns keeps runs while no recovery key can forget their snapshots.
@@ -2146,7 +2196,11 @@ func (s *Service) pruneUnmanagedRuns(ctx context.Context) error {
 	if configured, err := s.recoveryKeys.Configured(ctx); err != nil || !configured {
 		return err
 	}
-	expired, err := s.store.ExpiredUnmanagedRunIDs(ctx, types.UnmanagedBackupSweep{
+	orphaned, err := s.db.ListSystemRunsWithoutPolicy(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to load orphaned system backups: %w", err)
+	}
+	expired, err := backupInternal.ExpiredUnmanagedRunIDs(ctx, s.db, "system_backup_runs", orphaned, types.UnmanagedBackupSweep{
 		Now:       time.Now(),
 		Retention: time.Duration(days) * 24 * time.Hour,
 	})
@@ -2162,7 +2216,7 @@ func (s *Service) pruneUnmanagedRuns(ctx context.Context) error {
 		return err
 	}
 	defer lease.Release(ctx)
-	expiredRuns, err := s.store.RunsByID(ctx, expired)
+	expiredRuns, err := s.runsByID(ctx, expired)
 	if err != nil {
 		return err
 	}
@@ -2197,7 +2251,7 @@ func (s *Service) StartBackup(ctx context.Context, user types.Actor, request typ
 		if listErr != nil {
 			return nil, listErr
 		}
-		accepted, lookupErr := s.store.RunsByID(ctx, []string{request.ID})
+		accepted, lookupErr := s.runsByID(ctx, []string{request.ID})
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -2208,7 +2262,7 @@ func (s *Service) StartBackup(ctx context.Context, user types.Actor, request typ
 				return accepted[0], nil
 			}
 			if accepted[0].Status == types.SystemBackupStatusRunning {
-				return nil, errors.Join(errors.New("system backup was not started"), s.store.FailRun(ctx, request.ID, "Backup did not run"))
+				return nil, errors.Join(errors.New("system backup was not started"), s.failRun(ctx, request.ID, "Backup did not run"))
 			}
 			return nil, fmt.Errorf("system backup failed: %s", accepted[0].Error)
 		}
@@ -2226,7 +2280,7 @@ func (s *Service) StartBackup(ctx context.Context, user types.Actor, request typ
 	var recoveryKey string
 	var checkpoint systemBackupRecovery
 	if includeLocal {
-		prepared, prepareErr := s.prepareBackup(ctx, kit.Ternary(s.config.AgentEnabled, types.SystemBackupTriggerManager, types.SystemBackupTriggerManual), request)
+		prepared, prepareErr := s.prepareBackup(ctx, kit.Ternary(s.config.AgentEnabled, types.SystemBackupTriggerManager, types.SystemBackupTriggerManual), request, nil)
 		if prepareErr != nil {
 			lease.Release(ctx)
 			return nil, prepareErr
@@ -2246,7 +2300,7 @@ func (s *Service) StartBackup(ctx context.Context, user types.Actor, request typ
 		if holdErr := s.recoveryKeys.Set(ctx, backupInternal.RunKeyPrefix+run.ID, recoveryKey); holdErr != nil {
 			release(ctx)
 			if includeLocal {
-				return nil, errors.Join(holdErr, s.store.FailRun(context.WithoutCancel(ctx), run.ID, holdErr.Error()))
+				return nil, errors.Join(holdErr, s.failRun(context.WithoutCancel(ctx), run.ID, holdErr.Error()))
 			}
 			return nil, holdErr
 		}
@@ -2275,7 +2329,7 @@ func (s *Service) StartBackup(ctx context.Context, user types.Actor, request typ
 	if err != nil {
 		release(ctx)
 		if includeLocal {
-			return nil, errors.Join(err, s.recoveryKeys.Delete(context.WithoutCancel(ctx), backupInternal.RunKeyPrefix+run.ID), s.store.FailRun(context.WithoutCancel(ctx), run.ID, err.Error()))
+			return nil, errors.Join(err, s.recoveryKeys.Delete(context.WithoutCancel(ctx), backupInternal.RunKeyPrefix+run.ID), s.failRun(context.WithoutCancel(ctx), run.ID, err.Error()))
 		}
 		return nil, errors.Join(err, s.recoveryKeys.Delete(context.WithoutCancel(ctx), backupInternal.RunKeyPrefix+run.ID))
 	}
@@ -2343,12 +2397,12 @@ func (s *Service) prepareRemoteOnlyBackup(ctx context.Context, request types.Cre
 		defaults, s3DestinationID, destination = backupInternal.DestinationOptions{Local: policy.LocalEnabled, Remote: policy.S3Enabled}, policy.S3DestinationID, ""
 	}
 	selected, s3DestinationID, err := backupInternal.ResolveDestination(ctx, backupInternal.DestinationRequest{
-		Class:           common.ErrValidation,
-		S3Destinations:  s.s3Destinations,
-		Domain:          "system",
-		Destination:     string(destination),
-		S3DestinationID: s3DestinationID,
-		Default:         defaults,
+		Class:              common.ErrValidation,
+		RemoteDestinations: s.remoteDestinations,
+		Domain:             "system",
+		Destination:        string(destination),
+		S3DestinationID:    s3DestinationID,
+		Default:            defaults,
 	})
 	if err != nil {
 		return nil, "", systemBackupRecovery{}, err
@@ -2394,10 +2448,89 @@ func (s *Service) watchBackup(ctx context.Context, runID, instanceID string) {
 	if outcome.Status == types.RunStatusSucceeded {
 		return
 	}
-	if current, loadErr := s.store.Run(ctx, runID); loadErr == nil && current.Status == types.SystemBackupStatusRunning {
-		if failErr := s.store.FailRun(ctx, runID, cmp.Or(outcome.Message, "Backup did not run")); failErr != nil {
-			slog.WarnContext(ctx, "Failed to close a system backup whose workflow ended early", "runId", runID, "error", failErr)
-		}
+	if failErr := s.failRun(ctx, runID, cmp.Or(outcome.Message, "Backup did not run")); failErr != nil {
+		slog.WarnContext(ctx, "Failed to close a system backup whose workflow ended early", "runId", runID, "error", failErr)
+	}
+}
+
+func (s *Service) saveRun(ctx context.Context, run *types.SystemBackupRun) error {
+	return s.db.SaveSystemBackupRun(ctx, database.SaveSystemBackupRunParams{ //exhaustruct:enforce
+		Size:             run.Size,
+		Status:           run.Status,
+		Destination:      string(run.Destination),
+		LocalSnapshotID:  &run.LocalSnapshotID,
+		RemoteSnapshotID: &run.RemoteSnapshotID,
+		S3DestinationID:  &run.S3DestinationID,
+		Error:            &run.Error,
+		UpdatedAt:        new(time.Now().UTC()),
+		ID:               run.ID,
+	})
+}
+
+func (s *Service) failRun(ctx context.Context, runID, message string) error {
+	return s.db.FailSystemBackupRun(ctx, database.FailSystemBackupRunParams{ //exhaustruct:enforce
+		Error:     &message,
+		UpdatedAt: new(time.Now().UTC()),
+		ID:        runID,
+	})
+}
+
+func (s *Service) loadRun(ctx context.Context, id string) (*types.SystemBackupRun, error) {
+	run, err := s.db.GetSystemBackupRun(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, common.Classify(common.ErrNotFound, errors.New("system backup not found"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return new(runDTO(run, "")), nil
+}
+
+func (s *Service) runsByID(ctx context.Context, ids []string) ([]*types.SystemBackupRun, error) {
+	records, err := s.db.ListSystemBackupRunsByID(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]*types.SystemBackupRun, len(records))
+	for i, record := range records {
+		result[i] = new(runDTO(record, ""))
+	}
+	return result, nil
+}
+
+func runDTO(run database.SystemBackupRun, destinationName string) types.SystemBackupRun {
+	return types.SystemBackupRun{ //exhaustruct:enforce
+		RemoteAvailable:   nil,
+		ActivityID:        "",
+		ID:                run.ID,
+		Size:              run.Size,
+		CreatedAt:         run.CreatedAt,
+		Status:            run.Status,
+		Trigger:           run.Trigger,
+		Destination:       types.SystemBackupDestination(run.Destination),
+		LocalSnapshotID:   kit.FromPtr(run.LocalSnapshotID),
+		RemoteSnapshotID:  kit.FromPtr(run.RemoteSnapshotID),
+		S3DestinationID:   kit.FromPtr(run.S3DestinationID),
+		S3DestinationName: destinationName,
+		PolicyID:          kit.FromPtr(run.PolicyID),
+		Error:             kit.FromPtr(run.Error),
+	}
+}
+
+func runParams(run *types.SystemBackupRun) database.CreateSystemBackupRunParams {
+	return database.CreateSystemBackupRunParams{ //exhaustruct:enforce
+		ID:               run.ID,
+		Size:             run.Size,
+		CreatedAt:        run.CreatedAt.UTC(),
+		UpdatedAt:        new(time.Now().UTC()),
+		Status:           run.Status,
+		Trigger:          run.Trigger,
+		Destination:      string(run.Destination),
+		LocalSnapshotID:  &run.LocalSnapshotID,
+		RemoteSnapshotID: &run.RemoteSnapshotID,
+		S3DestinationID:  &run.S3DestinationID,
+		PolicyID:         &run.PolicyID,
+		Error:            &run.Error,
 	}
 }
 
@@ -2434,7 +2567,7 @@ func (s *Service) reconcileBackup(
 			Targets: []types.TargetOutcome{confirmed},
 		}, nil
 	}
-	run, err := s.store.Run(ctx, checkpoint.BackupID)
+	run, err := s.loadRun(ctx, checkpoint.BackupID)
 	if err != nil {
 		return outcome, err
 	}
@@ -2446,6 +2579,7 @@ func (s *Service) reconcileBackup(
 		return outcome, err
 	}
 	defer lease.Release(ctx)
+	defer s.remoteDestinations.Hold(run.S3DestinationID)()
 	dockerClient, err := s.dockerService.GetClient(ctx)
 	if err != nil {
 		return outcome, err
@@ -2504,7 +2638,7 @@ func (s *Service) reconcileBackup(
 		PolicyID:          run.PolicyID,
 		Error:             "",
 	}
-	if saveErr := s.store.SaveRun(ctx, run); saveErr != nil {
+	if saveErr := s.saveRun(ctx, run); saveErr != nil {
 		return outcome, saveErr
 	}
 	return confirm()
@@ -2540,6 +2674,27 @@ func (s *Service) observeBackupSnapshots(
 	if checkpoint.LocalEnabled {
 		if err := findStaged(); err != nil {
 			return staged, local, remote, err
+		}
+		if staged.ID != "" && run.LocalSnapshotID != staged.ID {
+			*run = types.SystemBackupRun{ //exhaustruct:enforce
+				RemoteAvailable:   run.RemoteAvailable,
+				ActivityID:        run.ActivityID,
+				ID:                run.ID,
+				Size:              staged.Size,
+				CreatedAt:         run.CreatedAt,
+				Status:            run.Status,
+				Trigger:           run.Trigger,
+				Destination:       run.Destination,
+				LocalSnapshotID:   staged.ID,
+				RemoteSnapshotID:  run.RemoteSnapshotID,
+				S3DestinationID:   run.S3DestinationID,
+				S3DestinationName: run.S3DestinationName,
+				PolicyID:          run.PolicyID,
+				Error:             run.Error,
+			}
+			if err := s.saveRun(ctx, run); err != nil {
+				return staged, local, remote, err
+			}
 		}
 	}
 	if !checkpoint.S3Enabled {
@@ -2595,7 +2750,7 @@ func (s *Service) runManualBackup(ctx context.Context, t flow.Task) (_ any, err 
 			return
 		}
 		if err != nil && !input.SkipLocal {
-			err = errors.Join(err, s.store.FailRun(ctx, runID, err.Error()))
+			err = errors.Join(err, s.failRun(ctx, runID, err.Error()))
 		}
 		err = errors.Join(err, s.recoveryKeys.Delete(ctx, backupInternal.RunKeyPrefix+runID))
 	}()
@@ -2633,7 +2788,7 @@ func (s *Service) runManualBackup(ctx context.Context, t flow.Task) (_ any, err 
 		}, key, input.SelectionMode, input.EnvironmentIDs)
 		return summary.outcome(types.SchedulerOutcome{Message: "Arcane system backup created successfully"})
 	}
-	run, err := s.store.Run(ctx, runID)
+	run, err := s.loadRun(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -2705,21 +2860,17 @@ func (s *Service) AggregateBackupHistory(ctx context.Context, params pagination.
 		SortBindings: historySortBindings(),
 	}, pages, pagination.QueryParams{
 		SearchQuery: params.SearchQuery,
-		SortParams: pagination.SortParams{
-			Sort:  params.Sort,
-			Order: kit.Ternary(params.Sort == "", pagination.SortDesc, params.Order),
-		},
-		Params:  params.Params,
-		Filters: params.Filters,
+		Sort:        params.Sort,
+		Order:       kit.Ternary(params.Sort == "", pagination.SortDesc, params.Order),
+		Params:      params.Params,
+		Filters:     params.Filters,
 	})
 	return types.Paginated[types.SystemVolumeBackupHistoryEntry]{
 		Success: true,
 		Data:    data,
 		Pagination: handlerutil.PaginationResponse(pagination.BuildResponse(total, total, pagination.QueryParams{
-			Params: pagination.Params{
-				Start: (page.CurrentPage - 1) * params.Limit,
-				Limit: params.Limit,
-			},
+			Start: (page.CurrentPage - 1) * params.Limit,
+			Limit: params.Limit,
 		})),
 		FailedEnvironments: collection.Failures,
 	}, nil
@@ -2761,13 +2912,85 @@ func compareHistoryEntries(key string, a, b types.SystemVolumeBackupHistoryEntry
 	}
 }
 
+func (s *Service) listHistory(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
+	var search *string
+	if term := strings.TrimSpace(params.Search); term != "" {
+		search = new("%" + term + "%")
+	}
+	backupTypes := pagination.FilterValues(params.Filters["type"])
+	resourceTypes := pagination.FilterValues(params.Filters["resourceType"])
+	statuses := pagination.FilterValues(params.Filters["status"])
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		var err error
+		if totalItems, err = s.db.CountBackupHistory(ctx, database.CountBackupHistoryParams{ //exhaustruct:enforce
+			VolumeOnly:    envcontext.IsDockerHostTarget(ctx),
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
+			Search:        search,
+			Types:         backupTypes,
+			ResourceTypes: resourceTypes,
+			Statuses:      statuses,
+		}); err != nil {
+			return nil, pagination.Response{}, err
+		}
+	}
+	sort := cmp.Or(params.Sort, "createdAt")
+	sort = strings.ToLower(sort[:1]) + sort[1:]
+	descending := params.Sort == "" || params.Order == pagination.SortDesc
+	offset, limit := params.OffsetLimit()
+	records, err := s.db.ListBackupHistory(ctx, database.ListBackupHistoryParams{ //exhaustruct:enforce
+		VolumeOnly:    envcontext.IsDockerHostTarget(ctx),
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
+		Search:        search,
+		Types:         backupTypes,
+		ResourceTypes: resourceTypes,
+		Statuses:      statuses,
+		SortDesc:      kit.Ternary(descending, sort, ""),
+		SortAsc:       kit.Ternary(descending, "", sort),
+		PageSize:      kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart:     int64(offset),
+	})
+	if err != nil {
+		return nil, pagination.Response{}, err
+	}
+	records, response := pagination.Page(params.Params, records, totalItems)
+	history := make([]types.SystemVolumeBackupHistoryEntry, len(records))
+	for i, record := range records {
+		history[i] = types.SystemVolumeBackupHistoryEntry{ //exhaustruct:enforce
+			EnvironmentID:     "",
+			EnvironmentName:   "",
+			RemoteAvailable:   nil,
+			ID:                record.ID,
+			Size:              record.Size,
+			CreatedAt:         record.CreatedAt,
+			Status:            record.Status,
+			Trigger:           record.Trigger,
+			Destination:       types.SystemBackupDestination(record.Destination),
+			Format:            record.Format,
+			LocalSnapshotID:   kit.FromPtr(record.LocalSnapshotID),
+			RemoteSnapshotID:  kit.FromPtr(record.RemoteSnapshotID),
+			RemoteInstanceID:  record.RemoteInstanceID,
+			S3DestinationID:   kit.FromPtr(record.S3DestinationID),
+			S3DestinationName: "",
+			PolicyID:          kit.FromPtr(record.PolicyID),
+			Error:             kit.FromPtr(record.Error),
+			Type:              types.BackupManagementType(record.Type),
+			ResourceType:      record.Type,
+			ResourceName:      record.ResourceName,
+			ResourceID:        record.ResourceID,
+			ResourceMissing:   record.ResourceMissing,
+		}
+	}
+	return history, response, nil
+}
+
 func (s *Service) ListBackupHistory(ctx context.Context, params pagination.QueryParams) ([]types.SystemVolumeBackupHistoryEntry, pagination.Response, error) {
-	history, page, err := s.store.ListHistory(ctx, params)
+	history, page, err := s.listHistory(ctx, params)
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("list backup history: %w", err)
 	}
-	destinations := s.s3Destinations.DestinationsByID(ctx)
-	remoteAvailable := backupInternal.RemoteSnapshotChecker(ctx, s.s3Destinations)
+	destinations := s.remoteDestinations.DestinationsByID(ctx)
+	remoteAvailable := backupInternal.RemoteSnapshotChecker(ctx, s.remoteDestinations)
 	instanceID := s.settingsService.GetSettingsConfig().InstanceID.Value
 	decorated := make([]types.SystemVolumeBackupHistoryEntry, 0, len(history))
 	for _, entry := range history {

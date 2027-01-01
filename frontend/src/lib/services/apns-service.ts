@@ -1,4 +1,4 @@
-import type { ApnsStatus } from '#lib/types/apns.js';
+import type { ApnsStatus } from '@getarcaneapp/types';
 
 import BaseAPIService from './api-service';
 

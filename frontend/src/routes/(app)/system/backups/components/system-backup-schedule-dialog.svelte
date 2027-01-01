@@ -1,30 +1,27 @@
 <script lang="ts">
+	import type {
+		GlobalProjectBackupOption,
+		GlobalProjectBackupPolicy,
+		RemoteDestination,
+		SystemBackupPolicy,
+		SystemVolumeBackupOption,
+		SystemVolumeBackupPolicy,
+		UpdateBackupPolicy,
+		UpdateGlobalProjectBackupPolicy,
+		UpdateSystemBackupPolicy,
+		UpdateSystemVolumeBackupPolicy
+	} from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 
 	import BackupPolicyDialog from '#lib/components/backup-policy-dialog.svelte';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { AlertIcon } from '#lib/icons/index.js';
 	import * as m from '#lib/paraglide/messages.js';
 	import { systemBackupOptionsQuery, systemProjectBackupOptionsQuery } from '#lib/query/backups.js';
 	import { systemBackupService } from '#lib/services/system-backup-service.js';
 	import { LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
-	import type {
-		UpdateBackupPolicy,
-		S3Destination,
-		SystemBackupPolicy,
-		SystemVolumeBackupOption,
-		SystemVolumeBackupPolicy,
-		SystemVolumeSelectionMode,
-		UpdateSystemBackupPolicy,
-		UpdateSystemVolumeBackupPolicy
-	} from '#lib/types/backup.js';
-	import type {
-		GlobalProjectBackupOption,
-		GlobalProjectBackupPolicy,
-		UpdateGlobalProjectBackupPolicy
-	} from '#lib/types/project.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { backupPolicyUpdateFromPolicy } from '#lib/utils/backups.js';
 
@@ -62,7 +59,7 @@
 		volumePolicies: SystemVolumeBackupPolicy[];
 		recoveryKeyStored: boolean;
 		localDockerDisabled?: boolean;
-		destinations: S3Destination[];
+		destinations: RemoteDestination[];
 		volumeOptions: SystemVolumeBackupOption[];
 		volumeOptionsLoading: boolean;
 		onLoadVolumeOptions: () => Promise<void>;
@@ -83,7 +80,7 @@
 		if (initialType === 'system') {
 			if (!policyId && localDockerDisabled) {
 				return {
-					selectionMode: 'blocklist' as SystemVolumeSelectionMode,
+					selectionMode: 'blocklist' as SystemBackupPolicy['selectionMode'],
 					selected: [LOCAL_DOCKER_ENVIRONMENT_ID],
 					ignoreAnonymous: true
 				};
@@ -108,10 +105,12 @@
 			ignoreAnonymous: policy?.ignoreAnonymous
 		};
 	});
-	let selectionMode = $state<SystemVolumeSelectionMode>(initialScope.selectionMode ?? 'all');
+	let selectionMode = $state<SystemBackupPolicy['selectionMode']>(initialScope.selectionMode ?? 'all');
 	let selected = $state.raw<string[]>([...(initialScope.selected ?? [])]);
 	let ignoreAnonymous = $state(initialScope.ignoreAnonymous ?? true);
-	let volumeSelectionMode = $state<SystemVolumeSelectionMode>(initialProjectPolicy?.volumeSelectionMode ?? 'all');
+	let volumeSelectionMode = $state<SystemBackupPolicy['selectionMode']>(
+		initialProjectPolicy?.volumeSelectionMode ?? 'all'
+	);
 	let selectedVolumes = $state.raw<string[]>((initialProjectPolicy?.volumes ?? []).map(projectVolumeValue));
 	const selectedSet = $derived(new Set(selected));
 	const systemOptionsQuery = createQuery(() => ({ ...systemBackupOptionsQuery(), enabled: backupType === 'system' }));
@@ -294,7 +293,6 @@
 		idPrefix="system-backup-policy"
 		policies={systemPolicies}
 		{policyId}
-		addTitle={m.system_backups_add_schedule()}
 		description={m.system_backups_schedule_type_description()}
 		enabledDescription={m.system_backups_enabled_description()}
 		enabledError={recoveryKeyStored ? null : m.system_backups_recovery_key_schedule_required()}
@@ -320,7 +318,6 @@
 		idPrefix="global-project-backup-policy"
 		policies={projectPolicies}
 		{policyId}
-		addTitle={m.system_backups_add_schedule()}
 		description={m.system_backups_schedule_type_description()}
 		enabledDescription={m.back_up_selected_projects_on_schedule()}
 		defaultSchedule="0 2 * * *"
@@ -348,7 +345,6 @@
 		idPrefix="system-volume-backup-policy"
 		policies={volumePolicies}
 		{policyId}
-		addTitle={m.system_backups_add_schedule()}
 		description={m.system_backups_schedule_type_description()}
 		enabledDescription={m.system_volume_backups_enabled_description()}
 		defaultSchedule="0 2 * * *"

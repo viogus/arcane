@@ -1,5 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { PaginatedRole, Role } from '@getarcaneapp/types';
+	import * as ArcaneTooltip from '@getarcaneapp/ui/arcane-tooltip';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
@@ -7,24 +11,19 @@
 	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { ShieldAlertIcon, TrashIcon, EditIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { roleService } from '#lib/services/role-service.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import type { Role } from '#lib/types/role.js';
+	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import {
 		BUILT_IN_ROLE_ADMIN,
-		BUILT_IN_ROLE_EDITOR,
 		BUILT_IN_ROLE_DEPLOYER,
+		BUILT_IN_ROLE_EDITOR,
 		BUILT_IN_ROLE_VIEWER
-	} from '#lib/types/role.js';
-	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
+	} from '#lib/types/ui/role.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
 
 	import { removeSelectedAction } from '../../remove-selected-action.js';
@@ -35,7 +34,7 @@
 		requestOptions = $bindable(),
 		onRetry
 	}: {
-		roles: Paginated<Role>;
+		roles: PaginatedRole;
 		selectedIds: string[];
 		requestOptions: SearchPaginationSortRequest;
 		onRetry: () => Promise<unknown>;
@@ -86,18 +85,30 @@
 		if (deletableSelectedIds.length === 0) return;
 		const ids = [...deletableSelectedIds];
 
+		const title =
+			ids.length === 1
+				? m.common_delete_title({ resource: m.common_role() })
+				: m.roles_delete_selected_title({ count: ids.length });
+		const success =
+			ids.length === 1
+				? m.common_delete_success({ resource: m.common_role() })
+				: m.common_bulk_delete_success({ count: ids.length, resource: m.roles_title() });
+		const failure =
+			ids.length === 1
+				? m.common_delete_failed({ resource: m.resource_role() })
+				: m.common_bulk_delete_failed({ count: ids.length, resource: m.roles_title() });
 		bulkConfirmAndRun({
 			ids,
-			title: m.roles_delete_selected_title({ count: ids.length }),
+			title,
 			message: m.roles_delete_message({ name: m.common_unknown() }),
 			confirmLabel: m.common_delete(),
 			destructive: true,
 			run: (roleId) => roleService.delete(roleId),
 			messages: {
-				success: (count) => m.common_bulk_delete_success({ count, resource: m.roles_title() }),
+				success: () => success,
 				partial: (success, total, failed) =>
 					m.common_bulk_delete_partial({ success, total, failed, resource: m.roles_title() }),
-				failure: () => m.common_bulk_delete_failed({ count: ids.length, resource: m.roles_title() })
+				failure: () => failure
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
 			onComplete: async ({ success }) => {
@@ -177,7 +188,7 @@
 	{#if item.description}
 		<span class="text-sm">{item.description}</span>
 	{:else}
-		<span class="text-muted-foreground">-</span>
+		<span class="text-muted-foreground">—</span>
 	{/if}
 {/snippet}
 
@@ -188,7 +199,11 @@
 {/snippet}
 
 {#snippet AssignedUsersCell({ item }: { item: Role })}
-	<span class="tabular-nums">{m.roles_assigned_users_count({ count: item.assignedUserCount })}</span>
+	<span class="tabular-nums">
+		{item.assignedUserCount === 1
+			? m.roles_assigned_users_count_one()
+			: m.roles_assigned_users_count({ count: item.assignedUserCount })}
+	</span>
 {/snippet}
 
 {#snippet PermissionsCell({ item }: { item: Role })}
@@ -232,7 +247,10 @@
 			},
 			{
 				label: m.roles_col_assigned_users(),
-				getValue: (item: Role) => m.roles_assigned_users_count({ count: item.assignedUserCount }),
+				getValue: (item: Role) => {
+					if (item.assignedUserCount === 1) return m.roles_assigned_users_count_one();
+					return m.roles_assigned_users_count({ count: item.assignedUserCount });
+				},
 				icon: ShieldAlertIcon,
 				iconVariant: 'gray' as const,
 				show: mobileFieldVisibility['assignedUsers'] ?? true

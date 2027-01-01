@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 
@@ -132,7 +132,8 @@ func RuntimeServiceFromContainer(catalog string, c mobyContainer.Summary, meta p
 			ContainerID:        c.ID,
 			CurrentContainerID: currentContainerID,
 		}),
-		ImageID: c.ImageID,
+		ImageID:       c.ImageID,
+		ExitedCleanly: strings.HasPrefix(c.Status, "Exited (0)"),
 	}
 }
 
@@ -154,6 +155,16 @@ func ProjectStatus(services []types.ProjectRuntimeService) string {
 
 	runningCount := 0
 	stoppedCount := 0
+	completedCount := 0
+
+	jobs := make(map[string]bool)
+	for _, svc := range services {
+		for dependency := range strings.SplitSeq(svc.ContainerLabels[api.DependenciesLabel], ",") {
+			if entry := strings.Split(dependency, ":"); len(entry) > 1 && entry[1] == composeTypes.ServiceConditionCompletedSuccessfully {
+				jobs[entry[0]] = true
+			}
+		}
+	}
 
 	for _, svc := range services {
 		state := strings.ToLower(strings.TrimSpace(svc.Status))
@@ -162,10 +173,13 @@ func ProjectStatus(services []types.ProjectRuntimeService) string {
 			runningCount++
 		case "exited", "stopped", "dead":
 			stoppedCount++
+			if svc.ExitedCleanly && jobs[svc.Name] {
+				completedCount++
+			}
 		}
 	}
 
-	if runningCount == len(services) {
+	if runningCount > 0 && runningCount+completedCount == len(services) {
 		return types.ProjectStatusRunning
 	}
 	if runningCount > 0 {
@@ -226,7 +240,12 @@ func (s *Service) ReconcileStatuses(ctx context.Context, records []types.Project
 	for _, p := range records {
 		var services []types.ProjectRuntimeService
 		for _, c := range snapshot.ProjectContainers(p) {
-			services = append(services, types.ProjectRuntimeService{Status: string(c.State)})
+			services = append(services, types.ProjectRuntimeService{
+				Name:            docker.ComposeServiceLabel(c.Labels),
+				Status:          string(c.State),
+				ContainerLabels: c.Labels,
+				ExitedCleanly:   strings.HasPrefix(c.Status, "Exited (0)"),
+			})
 		}
 		if status := LiveStatus(p.Status, nil, services); status != p.Status {
 			changed[p.ID] = status
@@ -319,6 +338,7 @@ func ApplyPresentation(ctx context.Context, projectsDir, catalog string, records
 				IconDarkURL:      localIcon.IconDarkURL,
 				ServiceConfig:    service.ServiceConfig,
 				RedeployDisabled: service.RedeployDisabled,
+				ExitedCleanly:    service.ExitedCleanly,
 			})
 		}
 		out = append(out, types.Project{ //exhaustruct:enforce
@@ -463,6 +483,7 @@ func (s *Service) DiscoveredUpdateRows(
 				Ports:           projects.FormatDockerPorts(c.Ports),
 				IconLightURL:    resolvedIcon.IconLightURL,
 				IconDarkURL:     resolvedIcon.IconDarkURL,
+				ExitedCleanly:   strings.HasPrefix(c.Status, "Exited (0)"),
 			})
 		}
 		checkServices := make([]types.ProjectRuntimeService, 0, len(projectContainers))
@@ -499,18 +520,14 @@ func (s *Service) DiscoveredUpdateRows(
 	return rows
 }
 
-func ApplyProjectTagsDBFilter(query *gorm.DB, filterValue string) *gorm.DB {
+func TagFilter(filterValue string) []string {
 	var names []string
 	for value := range strings.SplitSeq(filterValue, ",") {
 		if normalized, err := projects.NormalizeProjectTag(value); err == nil {
 			names = append(names, normalized)
 		}
 	}
-	names = kit.Unique(names)
-	if len(names) == 0 {
-		return query
-	}
-	return query.Where("EXISTS (SELECT 1 FROM project_tags WHERE project_tags.project_id = projects.id AND project_tags.name IN ?)", names)
+	return names
 }
 
 func IndexComposeContainers(containers []mobyContainer.Summary) ContainerIndex {

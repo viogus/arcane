@@ -1,15 +1,16 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import type { ColumnSpec } from '#lib/components/arcane-table/arcane-table.types.svelte.js';
 	import UniversalMobileCard from '#lib/components/arcane-table/cards/universal-mobile-card.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import MonoCell from '#lib/components/vulnerability/mono-cell.svelte';
 	import { ShieldCheckIcon, ImagesIcon, ClockIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
@@ -55,16 +56,19 @@
 		await queryClient.invalidateQueries({ queryKey: queryKeys.images.patchTargetsPrefix(environmentStore.shownKey) });
 	}
 
-	function lastPatchState(item: PatchTargetRow): { label: string; variant: 'green' | 'red' | 'blue' | 'amber' } | null {
+	function lastPatchState(
+		item: PatchTargetRow
+	): { label: string; variant: 'green' | 'red' | 'blue' | 'amber' | 'gray' } | null {
 		const patch = item.lastPatch;
 		if (!patch) return null;
 		if (patch.status === 'failed') return { label: m.common_failed(), variant: 'red' };
 		if (patch.status !== 'completed') return { label: m.common_running(), variant: 'blue' };
+		if (item.patchRemoved) return { label: m.removed(), variant: 'gray' };
 		const scan = item.lastPatchScan;
-		if (!scan || scan.status === 'pending' || scan.status === 'scanning') {
+		if (scan?.status === 'pending' || scan?.status === 'scanning') {
 			return { label: m.security_verify_scan_pending(), variant: 'blue' };
 		}
-		if (scan.status === 'failed') return { label: m.security_verify_failed(), variant: 'amber' };
+		if (scan?.status === 'failed') return { label: m.security_verify_failed(), variant: 'amber' };
 		return { label: m.common_success(), variant: 'green' };
 	}
 
@@ -84,7 +88,7 @@
 		...environmentColumns<PatchTargetRow>(),
 		{ id: 'imageName', accessorKey: 'imageRef', title: m.common_image(), sortable: true, cell: ImageCell },
 		{ accessorKey: 'fixableCount', title: m.security_fixable(), sortable: true, cell: FixableCell },
-		{ accessorKey: 'scanTime', title: m.security_last_scanned(), sortable: true, cell: ScannedCell },
+		{ accessorKey: 'scanTime', title: m.security_last_scanned(), sortable: true, cellComponent: RelativeTimeCell },
 		{ id: 'lastPatch', title: m.security_last_patch(), cell: LastPatchCell },
 		{ id: 'patchedRef', title: m.security_patched_ref(), cell: PatchedRefCell }
 	] satisfies ColumnSpec<PatchTargetRow>[]);
@@ -99,10 +103,10 @@
 </script>
 
 {#snippet PatchedRefCell({ item }: { item: PatchTargetRow })}
-	{#if item.lastPatch?.status === 'completed'}
+	{#if item.lastPatch?.status === 'completed' && !item.patchRemoved}
 		<MonoCell value={item.lastPatch.patchedRef} />
 	{:else}
-		<span class="text-xs text-muted-foreground">-</span>
+		<span class="text-xs text-muted-foreground">—</span>
 	{/if}
 {/snippet}
 
@@ -124,10 +128,6 @@
 	{:else}
 		<span class="text-xs text-muted-foreground">{m.security_no_fixable()}</span>
 	{/if}
-{/snippet}
-
-{#snippet ScannedCell({ item }: { item: PatchTargetRow })}
-	<span class="text-sm text-muted-foreground">{formatDateTimeShort(item.scanTime)}</span>
 {/snippet}
 
 {#snippet LastPatchCell({ item }: { item: PatchTargetRow })}
@@ -167,14 +167,15 @@
 		fields={[
 			{
 				label: m.security_last_scanned(),
-				getValue: (item) => formatDateTimeShort(item.scanTime),
+				getValue: (item) => item.scanTime,
+				type: 'date',
 				icon: ClockIcon,
 				iconVariant: 'gray',
 				show: mobileFieldVisibility['scanTime'] ?? true
 			},
 			{
 				label: m.security_last_patch(),
-				getValue: (item) => item.lastPatch?.patchedRef ?? m.security_not_patched(),
+				getValue: (item) => (item.patchRemoved ? '—' : (item.lastPatch?.patchedRef ?? m.security_not_patched())),
 				type: 'mono',
 				icon: ImagesIcon,
 				iconVariant: 'gray',

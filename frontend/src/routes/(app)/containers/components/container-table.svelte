@@ -1,15 +1,22 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { ContainerPaginatedResponse, ContainerSummary } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
+	import { Progress } from '@getarcaneapp/ui/progress';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { mode } from 'mode-watcher';
 	import { onDestroy, onMount } from 'svelte';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import type { GroupedData, SortState, TableViewMode } from '#lib/components/arcane-table/arcane-table.types.svelte';
 	import { iconBgClass, iconTextClass } from '#lib/components/arcane-table/cards/icon-variants.js';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import { containerStatusFilters } from '#lib/components/arcane-table/data.js';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import type { ColumnSpec, BulkAction } from '#lib/components/arcane-table/index.js';
@@ -21,11 +28,6 @@
 	import ImageUpdateItem from '#lib/components/image-update-item.svelte';
 	import { getUsageTone } from '#lib/components/metric-ring.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { Progress } from '#lib/components/ui/progress/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import {
 		PlayIcon,
 		StopIcon,
@@ -54,7 +56,6 @@
 	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import type { ContainerPaginatedResponse, ContainerSummary } from '#lib/types/container.js';
 	import type { ContainerListRequestOptions } from '#lib/types/ui/container.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { hasAnyLoadingState } from '#lib/utils/bulk-actions.js';
@@ -73,7 +74,7 @@
 		hasShownPermission,
 		rowKey
 	} from '#lib/utils/environments.js';
-	import { bytes, formatDateTimeShort } from '#lib/utils/formatting.js';
+	import { bytes } from '#lib/utils/formatting.js';
 	import { quadletUnitHref } from '#lib/utils/podman.js';
 	import { userPreferenceState } from '#lib/utils/user-preferences.js';
 
@@ -318,7 +319,7 @@
 		item: ContainerSummary,
 		field: 'networkRxBytesPerSecond' | 'networkTxBytesPerSecond'
 	): string {
-		if (item.state !== 'running') return m.common_na();
+		if (item.state !== 'running') return '—';
 		const rate = (resourceSortActive ? item.resourceSample : statsManager.getSample(rowKey(item)))?.[field];
 		if (rate !== undefined) return m.bytes_per_second({ value: bytes.format(rate) ?? '' });
 		if (resourceSortActive ? !item.resourceSample : statsManager.hasError(rowKey(item))) return m.common_unavailable();
@@ -516,7 +517,7 @@
 			title: m.common_created(),
 			sortable: !groupByProject,
 			card: 'hidden',
-			cell: CreatedCell,
+			cellComponent: RelativeTimeCell,
 			hidden: true
 		},
 		{
@@ -656,7 +657,7 @@
 {#snippet IPAddressCell({ item, view }: { item: ContainerSummary; view: TableViewMode })}
 	{const ipAddresses = $derived(getContainerIpAddresses(item))}
 	{#if view === 'grid'}
-		<span class="font-mono">{ipAddresses.length > 0 ? ipAddresses.join(', ') : m.common_na()}</span>
+		<span class="font-mono">{ipAddresses.length > 0 ? ipAddresses.join(', ') : '—'}</span>
 	{:else if ipAddresses.length > 0}
 		<div class="space-y-0.5">
 			{#each ipAddresses as ipAddress (ipAddress)}
@@ -664,7 +665,7 @@
 			{/each}
 		</div>
 	{:else}
-		<span class="font-mono text-sm">{m.common_na()}</span>
+		<span class="font-mono text-sm">—</span>
 	{/if}
 {/snippet}
 
@@ -676,7 +677,7 @@
 			{/each}
 		</span>
 	{:else}
-		<span class="font-mono text-xs">{m.common_na()}</span>
+		<span class="font-mono text-xs">—</span>
 	{/if}
 {/snippet}
 
@@ -1000,12 +1001,6 @@
 	{@render ContainerUpdateItem(item)}
 {/snippet}
 
-{#snippet CreatedCell({ item }: { item: ContainerSummary })}
-	<span class="text-sm">
-		{item.created ? formatDateTimeShort(Temporal.Instant.fromEpochMilliseconds(item.created * 1000)) : m.common_na()}
-	</span>
-{/snippet}
-
 {#snippet ContainerMobileName(item: ContainerRow)}
 	<ContainerTableName
 		name={displayedContainerName(item)}
@@ -1096,7 +1091,7 @@
 			{
 				label: m.cpu_usage(),
 				getValue: (item: ContainerSummary) => {
-					if (item.state !== 'running') return m.common_na();
+					if (item.state !== 'running') return '—';
 					if (resourceSortActive) {
 						const cpu = item.resourceSample?.cpuPercent;
 						return cpu === undefined ? m.common_unavailable() : `${cpu.toFixed(1)}%`;
@@ -1112,7 +1107,7 @@
 			{
 				label: m.memory_usage(),
 				getValue: (item: ContainerSummary) => {
-					if (item.state !== 'running') return m.common_na();
+					if (item.state !== 'running') return '—';
 					if (resourceSortActive) {
 						const usage = item.resourceSample?.memoryUsageBytes;
 						return usage === undefined ? m.common_unavailable() : bytes.format(usage);
@@ -1144,7 +1139,7 @@
 			(mobileFieldVisibility['created'] ?? false)
 				? {
 						label: m.common_created(),
-						getValue: (item) => formatDateTimeShort(Temporal.Instant.fromEpochMilliseconds(item.created * 1000)),
+						getValue: (item) => item.created,
 						icon: ClockIcon
 					}
 				: undefined
@@ -1407,7 +1402,7 @@
 				{m.project()}
 			</DropdownMenu.CheckboxItem>
 			<DropdownMenu.CheckboxItem checked={groupByEnvironment} onCheckedChange={(v) => setGroupByEnvironment(!!v)}>
-				{m.environment()}
+				{m.agent()}
 			</DropdownMenu.CheckboxItem>
 		</DropdownMenu.Content>
 	</DropdownMenu.Root>

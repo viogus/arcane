@@ -1,24 +1,23 @@
 <script lang="ts" generics="T extends { id: string; createdAt: string; updatedAt: string }">
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import type { Snippet } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import type { ColumnSpec, MobileFieldVisibility } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import { LabelBadges } from '#lib/components/badges/index.js';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { CalendarIcon, EditIcon, LockIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
+	import type { Paginated, SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import type { EnvironmentPage, EnvironmentRow } from '#lib/utils/environments.js';
-	import { formatRelativeTime } from '#lib/utils/formatting.js';
 	import type { KvTableResource } from '#lib/utils/swarm-kv.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -91,8 +90,8 @@
 		{ id: 'name', accessorFn: resource.name, title: m.common_name(), sortable: true, cell: NameCell },
 		...driverColumns,
 		{ id: 'labels', accessorFn: resource.labels, title: m.common_labels(), cell: LabelsCell },
-		{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cell: TimeCell },
-		{ accessorKey: 'updatedAt', title: m.common_updated(), sortable: true, cell: TimeCell }
+		{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cellComponent: RelativeTimeCell },
+		{ accessorKey: 'updatedAt', title: m.common_updated(), sortable: true, cellComponent: RelativeTimeCell }
 	] satisfies ColumnSpec<KvRow>[]);
 
 	const mobileFieldSpecs = {
@@ -118,15 +117,11 @@
 {/snippet}
 
 {#snippet DriverCell({ item }: { item: KvRow })}
-	<span class="text-sm text-muted-foreground">{resource.driver?.value(item) || '-'}</span>
+	<span class="text-sm text-muted-foreground">{resource.driver?.value(item) || '—'}</span>
 {/snippet}
 
 {#snippet LabelsCell({ item }: { item: KvRow })}
 	<LabelBadges labels={resource.labels(item)} />
-{/snippet}
-
-{#snippet TimeCell({ value }: { value: unknown })}
-	<span class="text-sm">{formatRelativeTime(String(value ?? '')) || m.common_unknown()}</span>
 {/snippet}
 
 {#snippet MobileCard({ item, mobileFieldVisibility }: { item: KvRow; mobileFieldVisibility: MobileFieldVisibility })}
@@ -152,7 +147,7 @@
 			(mobileFieldVisibility['createdAt'] ?? true)
 				? {
 						label: m.common_created(),
-						getValue: (item: KvRow) => formatRelativeTime(item.createdAt) || m.common_unknown(),
+						getValue: (item: KvRow) => item.createdAt,
 						icon: CalendarIcon
 					}
 				: undefined

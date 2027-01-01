@@ -1,5 +1,6 @@
+import type { Activity } from '@getarcaneapp/types';
+
 import { m } from '#lib/paraglide/messages.js';
-import type { Activity, ActivityStatus } from '#lib/types/activity.js';
 import type { ActivityGroup } from '#lib/types/ui/activity.js';
 import { formatDate, plainDateFromInstant } from '#lib/utils/formatting.js';
 
@@ -26,7 +27,7 @@ export function activityGroupMembers(group: ActivityGroup): Activity[] {
 	return group.items.filter((item) => item.type !== 'job_run');
 }
 
-export function activityGroupStatus(group: ActivityGroup): ActivityStatus {
+export function activityGroupStatus(group: ActivityGroup): Activity['status'] {
 	return group.kind === 'batch' ? group.status : group.activity.status;
 }
 
@@ -40,10 +41,10 @@ export function activityGroupTarget(group: ActivityGroup): string {
 
 export function activityGroupEnvironment(group: ActivityGroup): string {
 	const lead = activityGroupLead(group);
-	return lead.sourceEnvironmentName || lead.sourceEnvironmentId || lead.environmentId;
+	return lead.sourceEnvironmentName || lead.sourceEnvironmentId || lead.environmentId || '';
 }
 
-export function isActiveActivityStatus(status: ActivityStatus): boolean {
+export function isActiveActivityStatus(status: Activity['status']): boolean {
 	return status === 'running' || status === 'queued';
 }
 
@@ -52,7 +53,7 @@ export function findActivityGroup(groups: ActivityGroup[], key: string): Activit
 }
 
 function dayLabel(value: string, date: Temporal.PlainDate | undefined, today: Temporal.PlainDate | undefined): string {
-	if (!date || !today) return m.common_na();
+	if (!date || !today) return '—';
 	const daysAgo = date.until(today, { largestUnit: 'day' }).days;
 	if (daysAgo === 0) return m.activity_day_today();
 	if (daysAgo === 1) return m.activity_day_yesterday();

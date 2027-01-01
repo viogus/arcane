@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { ResolvedPathname } from '$app/types';
+	import type { Category, PermissionsManifest, User } from '@getarcaneapp/types';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { onMount } from 'svelte';
 
@@ -24,14 +25,13 @@
 		BackupIcon,
 		VolumesIcon,
 		ClockIcon,
+		ConnectionIcon,
+		PaletteIcon,
 		type IconType
 	} from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { settingsCategoriesQuery } from '#lib/query/settings.js';
 	import { settingsSearchService } from '#lib/services/settings-search.js';
-	import type { Category } from '#lib/types/category.js';
-	import type { PermissionsManifest } from '#lib/types/role.js';
-	import type { User } from '#lib/types/user.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { canReachAccessSurfaceUrl } from '#lib/utils/auth.js';
 	import { normalizeCategory } from '#lib/utils/category-page.js';
@@ -90,7 +90,9 @@
 		remoteenvironment: AgentIcon,
 		backup: BackupIcon,
 		volumes: VolumesIcon,
-		clock: ClockIcon
+		clock: ClockIcon,
+		connection: ConnectionIcon,
+		palette: PaletteIcon
 	};
 
 	const categoryMessages: Record<string, { title: () => string; description: () => string }> = {
@@ -150,13 +152,21 @@
 			title: m.security,
 			description: m.settings_category_security_description
 		},
-		s3destinations: {
-			title: m.s3_destinations_title,
-			description: m.s3_destinations_description
+		remotedestinations: {
+			title: m.remote_destinations_title,
+			description: m.remote_destinations_description
 		},
 		systembackups: {
 			title: m.system_backups_title,
 			description: m.system_backups_description
+		},
+		branding: {
+			title: m.branding,
+			description: m.branding_description
+		},
+		connectivity: {
+			title: m.connectivity,
+			description: m.connectivity_description
 		}
 	};
 
@@ -218,6 +228,16 @@
 			.filter((group) => group.categories.length > 0);
 	});
 
+	const searchResults = $derived.by((): NormalizedCategory[] => {
+		const query = categorySearch.searchQuery.trim().toLowerCase();
+		return [
+			...categorySearch.searchResults.map(normalize),
+			...[...navOnlyCategories, ...extraCategories].filter(({ title, description }) =>
+				`${title}\n${description}`.toLowerCase().includes(query)
+			)
+		];
+	});
+
 	const searchAdapter = {
 		get searchQuery() {
 			return categorySearch.searchQuery;
@@ -229,7 +249,7 @@
 			return categorySearch.showSearchResults;
 		},
 		get searchResults() {
-			return categorySearch.searchResults.map(normalize);
+			return searchResults;
 		},
 		get isSearching() {
 			return categorySearch.isSearching;
@@ -258,10 +278,14 @@
 	categorySearch={searchAdapter}
 >
 	{#snippet resultsHeading()}
-		{m.settings_search_results({
-			query: categorySearch.searchQuery,
-			count: categorySearch.searchResults.length
-		})}
+		{searchResults.length === 1
+			? m.settings_search_results_one({
+					query: categorySearch.searchQuery
+				})
+			: m.settings_search_results({
+					query: categorySearch.searchQuery,
+					count: searchResults.length
+				})}
 	{/snippet}
 	{#snippet moreKeywords(count: number)}
 		{m.count_more({ count })}

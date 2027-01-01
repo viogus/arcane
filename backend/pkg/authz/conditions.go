@@ -100,6 +100,21 @@ var (
 		},
 	}
 
+	// The value is the kind of target the discovery sync destroys.
+	GitOpsDiscoverPruneConditions = PermissionConditions{
+		{
+			In:         ConditionInBody,
+			Field:      "discoverPrune",
+			Value:      "project",
+			Permission: PermProjectsDelete,
+		}, {
+			In:         ConditionInBody,
+			Field:      "discoverPrune",
+			Value:      "swarm_stack",
+			Permission: PermSwarmStacksDelete,
+		},
+	}
+
 	VolumeUploadRestoreConditions = PermissionConditions{
 		{
 			In:         ConditionInBody,
@@ -133,6 +148,21 @@ var (
 			Field:      "kind",
 			Value:      types.UploadKindProjectArchive,
 			Permission: PermProjectsCreate,
+		},
+	}
+
+	UploadDownloadConditions = PermissionConditions{
+		{
+			In:         ConditionInPath,
+			Field:      "kind",
+			Value:      types.UploadKindVolumeBackup,
+			Permission: PermVolumesBackup,
+		},
+		{
+			In:         ConditionInPath,
+			Field:      "kind",
+			Value:      types.UploadKindProjectArchive,
+			Permission: PermProjectsExport,
 		},
 	}
 

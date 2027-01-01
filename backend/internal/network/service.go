@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -141,7 +142,7 @@ func (s *NetworkService) CreateNetwork(ctx context.Context, name string, options
 	if strings.TrimSpace(name) == "" {
 		return nil, common.Classify(common.ErrBadRequest, errors.New("network name is required"))
 	}
-	defer s.eventService.BeginDockerResourceSuppressionWindow("network", "", name)()
+	defer s.eventService.Correlation.BeginResourceWindow("network", "", name)()
 	response, err := s.dockerService.Call(ctx, dockerInternal.TimeoutNetwork, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NetworkCreateResult, error) {
 		return dockerClient.NetworkCreate(ctx, name, options)
 	})
@@ -187,7 +188,7 @@ func (s *NetworkService) RemoveNetwork(ctx context.Context, id string, user type
 	})
 	networkName := kit.Ternary(err == nil, networkInfo.Network.Name, id)
 
-	defer s.eventService.BeginDockerResourceSuppressionWindow("network", id, networkName)()
+	defer s.eventService.Correlation.BeginResourceWindow("network", id, networkName)()
 	if _, networkRemoveErr := s.dockerService.Call(ctx, dockerInternal.TimeoutNetwork, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.NetworkRemoveResult, error) {
 		return dockerClient.NetworkRemove(ctx, id, mobyClient.NetworkRemoveOptions{})
 	}); networkRemoveErr != nil {
@@ -262,6 +263,9 @@ func (s *NetworkService) ConnectContainer(ctx context.Context, networkID string,
 				"containerId": req.ContainerID,
 			},
 		}, networkConnectErr)
+		if message := networkConnectErr.Error(); strings.Contains(message, "already exists in network") || strings.Contains(message, "already connected to network") {
+			return common.NewAPIError("the container is already connected to this network", common.APIErrorCodeConflict, http.StatusConflict)
+		}
 		return fmt.Errorf("failed to connect container to network: %w", networkConnectErr)
 	}
 
@@ -304,6 +308,9 @@ func (s *NetworkService) DisconnectContainer(ctx context.Context, networkID stri
 				"containerId": req.ContainerID,
 			},
 		}, networkDisconnectErr)
+		if strings.Contains(networkDisconnectErr.Error(), "is not connected to") {
+			return common.NewAPIError("the container is not connected to this network", common.APIErrorCodeConflict, http.StatusConflict)
+		}
 		return fmt.Errorf("failed to disconnect container from network: %w", networkDisconnectErr)
 	}
 

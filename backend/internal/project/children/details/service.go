@@ -28,7 +28,6 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	imageInternal "getarcane.dev/arcane/v3/internal/image"
-	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/iconcatalog"
 	"getarcane.dev/arcane/v3/pkg/imageref"
@@ -143,7 +142,8 @@ func (s *Service) ComposeServices(
 				ContainerID:        c.ID,
 				CurrentContainerID: currentContainerID,
 			}),
-			ImageID: imageIDs[c.ID],
+			ImageID:       imageIDs[c.ID],
+			ExitedCleanly: strings.HasPrefix(c.Status, "Exited (0)"),
 		})
 		have[c.Service] = true
 	}
@@ -212,12 +212,15 @@ func (s *Service) ContainerUpdateInfo(ctx context.Context, services []types.Proj
 	return scoped
 }
 
-func (s *Service) ServiceUpdateRecords(ctx context.Context, projectIDs []string) []imageupdateInternal.ImageUpdateRecord {
+func (s *Service) ServiceUpdateRecords(ctx context.Context, projectIDs []string) []database.ImageUpdate {
 	if len(projectIDs) == 0 {
 		return nil
 	}
-	var records []imageupdateInternal.ImageUpdateRecord
-	if err := s.db.WithContext(ctx).Where("environment_id = ? AND project_id <> ? AND project_id IN ?", envcontext.EnvironmentIDOrDefault(ctx), "", projectIDs).Find(&records).Error; err != nil {
+	records, err := s.db.ListProjectImageUpdates(ctx, database.ListProjectImageUpdatesParams{
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
+		ProjectIds:    projectIDs,
+	})
+	if err != nil {
 		slog.WarnContext(ctx, "failed to fetch project service update checks", "error", err)
 		return nil
 	}

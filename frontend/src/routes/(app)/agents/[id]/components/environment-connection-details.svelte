@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import type { Environment } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as Collapsible from '@getarcaneapp/ui/collapsible';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { createSubscriber } from 'svelte/reactivity';
 
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as Collapsible from '#lib/components/ui/collapsible/index.js';
 	import {
 		ArrowDownIcon,
 		EnvironmentsIcon,
@@ -14,8 +16,6 @@
 		ShieldCheckIcon
 	} from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Environment, EnvironmentStatus } from '#lib/types/environment.js';
-	import { cn } from '#lib/utils.js';
 	import {
 		bytes,
 		formatDateTimeShort,
@@ -29,7 +29,7 @@
 		currentStatus
 	}: {
 		environment: Environment;
-		currentStatus: EnvironmentStatus;
+		currentStatus: Environment['status'];
 	} = $props();
 
 	// Relative times keep ticking between data refreshes; 10s keeps second-level labels close without a per-second render.
@@ -235,8 +235,8 @@
 			{@render stat(m.environments_agent_stat_open_streams(), String(environment.agentOpenStreams ?? 0))}
 			{#if tunnelStats}
 				{@render stat(m.streams_opened(), String(tunnelStats.streamsOpened))}
-				{@render stat(m.data_received(), bytes.format(tunnelStats.bytesIn) ?? '-')}
-				{@render stat(m.data_sent(), bytes.format(tunnelStats.bytesOut) ?? '-')}
+				{@render stat(m.data_received(), bytes.format(tunnelStats.bytesIn) ?? '—')}
+				{@render stat(m.data_sent(), bytes.format(tunnelStats.bytesOut) ?? '—')}
 				{@render stat(m.reconnects(), String(Math.max(tunnelStats.sessions - 1, 0)))}
 			{/if}
 			{@render stat(m.environments_agent_stat_mode(), m.environments_agent_mode_persistent())}
@@ -304,6 +304,7 @@
 		width: 8px;
 		height: 8px;
 		border-radius: 9999px;
+		corner-shape: round;
 		background: var(--packet);
 		box-shadow: 0 0 8px var(--packet);
 		opacity: 0;

@@ -1,4 +1,9 @@
 <script lang="ts">
+	import type { EnvironmentRef } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
+	import { Textarea } from '@getarcaneapp/ui/textarea';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
@@ -8,14 +13,9 @@
 	import LabelsField from '#lib/components/sheets/labels-field.svelte';
 	import { describeExisting } from '#lib/components/sheets/sheet-description.js';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
-	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import { InfoIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { swarmService } from '#lib/services/swarm-service.js';
-	import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
 	import type { SwarmKvSummary } from '#lib/types/ui/swarm.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -66,7 +66,11 @@
 
 	const description = $derived(
 		existing
-			? describeExisting([existing.spec.Name, existing.spec.Driver?.Name], existing.createdAt, existing.updatedAt)
+			? describeExisting(
+					[existing.spec.Name, 'Driver' in existing.spec ? existing.spec.Driver?.Name : undefined],
+					existing.createdAt,
+					existing.updatedAt
+				)
 			: resource.subtitle()
 	);
 
@@ -195,7 +199,7 @@
 			onSubmit={handleSubmit}
 			submitDisabled={submitting}
 			submitLoading={submitting}
-			submitLabel={existing ? m.common_save_changes() : resource.createLabel()}
+			submitLabel={existing ? m.common_save_changes() : undefined}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,8 +30,10 @@ import (
 	"kit.getarcane.app/concurrency"
 
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
@@ -79,6 +82,7 @@ type (
 		SettingsService    *settingsInternal.SettingsService
 		KVService          *kvInternal.KVService
 		RegistryService    *registryInternal.ContainerRegistryService
+		ImageService       *imageInternal.ImageService
 		EnvironmentService *environmentInternal.EnvironmentService
 		Tunnels            *agent.TunnelRegistry
 	}
@@ -98,7 +102,7 @@ const (
 )
 
 var (
-	ErrClusterManagerUnreachable = common.Classify(common.ErrUnavailable, errors.New("a swarm manager environment is unreachable; retry enrollment"))
+	ErrClusterManagerUnreachable = common.Classify(common.ErrUnavailable, errors.New("a swarm manager agent is unreachable; retry enrollment"))
 
 	taskPagination = pagination.Config[types.SwarmTaskSummary]{
 		SearchAccessors: []pagination.SearchAccessor[types.SwarmTaskSummary]{
@@ -151,6 +155,7 @@ func NewSwarmService(p SwarmServiceParams) *SwarmService {
 		PaginateServices: s.services.PaginateSummaries,
 		ForceUpdate:      s.services.ForceUpdateService,
 		RegistryAuth:     p.RegistryService.GetRegistryAuthForImage,
+		UpdateInfoByRefs: p.ImageService.GetUpdateInfoByImageRefs,
 		SettingsService:  p.SettingsService,
 	})
 	s.configs = configs.NewService(p.DockerService, s.ensureSwarmManager)
@@ -209,7 +214,7 @@ func (s *SwarmService) FindClusterManagerEnvironment(ctx context.Context, cluste
 	}
 	// A paired manager whose tunnel is down must make its workers retry, not enroll standalone.
 	pairedOffline := false
-	remotes = slices.DeleteFunc(remotes, func(env environmentInternal.Environment) bool {
+	remotes = slices.DeleteFunc(remotes, func(env database.Environment) bool {
 		if len(managerIDs) > 0 && !slices.Contains(managerIDs, kit.FromPtr(env.PairedSwarmManagerID)) {
 			return true
 		}
@@ -264,8 +269,30 @@ func (s *SwarmService) StreamServiceLogs(ctx context.Context, serviceID string, 
 	return s.services.StreamServiceLogs(ctx, serviceID, logsChan, opts)
 }
 
+func (s *SwarmService) InspectService(ctx context.Context, serviceID string) (mobySwarm.Service, error) {
+	return s.services.InspectService(ctx, serviceID)
+}
+
+func (s *SwarmService) UpdateServiceImage(ctx context.Context, service mobySwarm.Service, image string) (*types.SwarmServiceUpdateResponse, error) {
+	return s.services.UpdateServiceImage(ctx, service, image)
+}
+
+func (s *SwarmService) ServiceTaskNames(ctx context.Context, serviceID string) (map[string]string, error) {
+	filters := make(mobyClient.Filters).Add("service", serviceID)
+	tasks, _, err := s.listTasksPaginatedWithFilters(ctx, filters, pagination.QueryParams{Limit: -1})
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(tasks))
+	for _, task := range tasks {
+		slot := kit.Ternary(task.Slot == 0, "", "."+strconv.Itoa(task.Slot))
+		names[task.ID] = task.ServiceName + slot + "@" + task.NodeName
+	}
+	return names, nil
+}
+
 func (s *SwarmService) IsEnabled(ctx context.Context) (bool, error) {
-	enabled, err := s.kvService.GetBool(ctx, KVKeySwarmEnabled, false)
+	enabled, err := s.kvService.GetTyped(ctx, KVKeySwarmEnabled, false, strconv.ParseBool)
 	if err != nil {
 		return false, fmt.Errorf("failed to read swarm enabled state: %w", err)
 	}
@@ -287,6 +314,7 @@ func (s *SwarmService) GetStatus(ctx context.Context) (types.SwarmRuntimeStatus,
 		Enabled:       info.Swarm.LocalNodeState == mobySwarm.LocalNodeStateActive && strings.TrimSpace(info.Swarm.NodeID) != "",
 		ClusterID:     kit.FromPtr(info.Swarm.Cluster).ID,
 		ManagerNodeID: kit.Ternary(info.Swarm.ControlAvailable, info.Swarm.NodeID, ""),
+		Locked:        info.Swarm.LocalNodeState == mobySwarm.LocalNodeStateLocked,
 	}, nil
 }
 
@@ -295,6 +323,9 @@ func (s *SwarmService) AggregateStatus(ctx context.Context) (types.ApiResponse[t
 		return types.SwarmRuntimeStatus{
 			Enabled: slices.ContainsFunc(environments, func(environment types.EnvironmentData[types.SwarmRuntimeStatus]) bool {
 				return environment.Data.Enabled
+			}),
+			Locked: slices.ContainsFunc(environments, func(environment types.EnvironmentData[types.SwarmRuntimeStatus]) bool {
+				return environment.Data.Locked
 			}),
 		}
 	})
@@ -347,6 +378,8 @@ func (s *SwarmService) InitSwarm(ctx context.Context, environmentID string, req 
 		return nil, err
 	}
 
+	spec.EncryptionConfig.AutoLockManagers = spec.EncryptionConfig.AutoLockManagers || req.AutoLockManagers
+
 	defaultAddrPool := make([]netip.Prefix, 0, len(req.DefaultAddrPool))
 	for _, raw := range req.DefaultAddrPool {
 		prefix, parsePrefixErr := netip.ParsePrefix(raw)
@@ -358,16 +391,15 @@ func (s *SwarmService) InitSwarm(ctx context.Context, environmentID string, req 
 
 	initResult, err := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.SwarmInitResult, error) {
 		return dockerClient.SwarmInit(ctx, mobyClient.SwarmInitOptions{
-			ListenAddr:       cmp.Or(strings.TrimSpace(req.ListenAddr), defaultSwarmListenAddr),
-			AdvertiseAddr:    req.AdvertiseAddr,
-			DataPathAddr:     req.DataPathAddr,
-			DataPathPort:     req.DataPathPort,
-			ForceNewCluster:  req.ForceNewCluster,
-			Spec:             spec,
-			AutoLockManagers: req.AutoLockManagers,
-			Availability:     req.Availability,
-			DefaultAddrPool:  defaultAddrPool,
-			SubnetSize:       req.SubnetSize,
+			ListenAddr:      cmp.Or(strings.TrimSpace(req.ListenAddr), defaultSwarmListenAddr),
+			AdvertiseAddr:   req.AdvertiseAddr,
+			DataPathAddr:    req.DataPathAddr,
+			DataPathPort:    req.DataPathPort,
+			ForceNewCluster: req.ForceNewCluster,
+			Spec:            spec,
+			Availability:    req.Availability,
+			DefaultAddrPool: defaultAddrPool,
+			SubnetSize:      req.SubnetSize,
 		})
 	})
 	if err != nil {
@@ -417,7 +449,7 @@ func (s *SwarmService) LeaveSwarm(ctx context.Context, environmentID string, req
 		}
 		return s.environmentService.RecordSwarmRole(ctx, env, "")
 	}
-	if _, err := s.ensureSwarmActive(ctx); err != nil {
+	if _, err := s.ensureSwarmActive(ctx); err != nil && (!req.Force || !errors.Is(err, common.ErrSwarmLocked)) {
 		return err
 	}
 
@@ -447,6 +479,8 @@ func (s *SwarmService) UnlockSwarm(ctx context.Context, req types.SwarmUnlockReq
 	}); swarmUnlockErr != nil {
 		return fmt.Errorf("failed to unlock swarm: %w", swarmUnlockErr)
 	}
+
+	s.persistSwarmEnabledState(ctx, true)
 
 	return nil
 }
@@ -662,6 +696,9 @@ func (s *SwarmService) ensureSwarmActive(ctx context.Context) (mobyClient.SwarmS
 			ControlAvailable: info.Swarm.ControlAvailable,
 		}
 	}
+	if status.NodeState == mobySwarm.LocalNodeStateLocked {
+		return mobyClient.SwarmStatus{}, common.ErrSwarmLocked
+	}
 	if status.NodeState != mobySwarm.LocalNodeStateActive {
 		return mobyClient.SwarmStatus{}, common.Classify(common.ErrSwarmNotEnabled, errors.New("Swarm mode is not enabled")) //nolint:staticcheck // Preserve the existing error message.
 	}
@@ -700,7 +737,7 @@ func (s *SwarmService) SyncSwarmEnabledState(ctx context.Context) error {
 
 	enabled := info.Swarm.LocalNodeState == mobySwarm.LocalNodeStateActive && strings.TrimSpace(info.Swarm.NodeID) != ""
 
-	if setBoolErr := s.kvService.SetBool(ctx, KVKeySwarmEnabled, enabled); setBoolErr != nil {
+	if setBoolErr := s.kvService.Set(ctx, KVKeySwarmEnabled, strconv.FormatBool(enabled)); setBoolErr != nil {
 		return fmt.Errorf("persist swarm enabled state: %w", setBoolErr)
 	}
 
@@ -708,7 +745,7 @@ func (s *SwarmService) SyncSwarmEnabledState(ctx context.Context) error {
 }
 
 func (s *SwarmService) persistSwarmEnabledState(ctx context.Context, enabled bool) {
-	if err := s.kvService.SetBool(ctx, KVKeySwarmEnabled, enabled); err != nil {
+	if err := s.kvService.Set(ctx, KVKeySwarmEnabled, strconv.FormatBool(enabled)); err != nil {
 		slog.WarnContext(ctx, "Failed to persist swarm enabled state", "enabled", enabled, "error", err)
 	}
 }

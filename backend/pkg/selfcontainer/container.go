@@ -27,15 +27,20 @@ const (
 	HiddenResourceLabel   = "com.getarcaneapp.arcane.hidden"
 	LabelArcaneUpgrader   = "com.getarcaneapp.arcane.upgrader"
 	UpgraderAlias         = "arcane-upgrader"
+	TrivyAlias            = "arcane-trivy"
+	// UpgradeImageIDEnv gives the upgrader the image the manager already pulled.
+	UpgradeImageIDEnv = "ARCANE_UPGRADE_IMAGE_ID"
 )
 
-func UpgraderNetworking(networkMode mobyContainer.NetworkMode) *mobyNetwork.NetworkingConfig {
+// HelperNetworking gives a helper container a stable alias on its user-defined
+// network, so a socket proxy can allow it by hostname.
+func HelperNetworking(networkMode mobyContainer.NetworkMode, alias string) *mobyNetwork.NetworkingConfig {
 	if networkMode == "" || !networkMode.IsUserDefined() {
 		return nil
 	}
 	return &mobyNetwork.NetworkingConfig{
 		EndpointsConfig: map[string]*mobyNetwork.EndpointSettings{
-			string(networkMode): {Aliases: []string{UpgraderAlias}},
+			string(networkMode): {Aliases: []string{alias}},
 		},
 	}
 }
@@ -80,30 +85,13 @@ func HelperSecurityOpt(
 }
 
 func RunningInContainer() bool {
-	return runningInContainer(os.Getenv, func(path string) bool {
-		_, err := os.Stat(path)
-		return err == nil
-	}, cgroup.CurrentContainerID)
-}
-
-func runningInContainer(getenv func(string) string, pathExists func(string) bool, detectID func() (string, error)) bool {
-	if inContainer, ok := kit.ParseBool(getenv("ARCANE_IN_CONTAINER")); ok && inContainer {
+	if inContainer, ok := kit.ParseBool(os.Getenv("ARCANE_IN_CONTAINER")); ok && inContainer {
 		return true
 	}
-	if strings.TrimSpace(getenv("container")) != "" {
+	if !slices.Contains([]string{"", "lxc", "lxc-libvirt", "systemd-nspawn"}, strings.TrimSpace(os.Getenv("container"))) {
 		return true
 	}
-	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if pathExists(marker) {
-			return true
-		}
-	}
-	if detectID != nil {
-		if id, err := detectID(); err == nil && strings.TrimSpace(id) != "" {
-			return true
-		}
-	}
-	return false
+	return cgroup.IsDockerContainer()
 }
 
 func FindArcaneContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client) string {

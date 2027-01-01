@@ -1,6 +1,10 @@
-import type { MessageResponse } from '#lib/types/base.js';
-import type { ProjectWorkspaceUpdateManifest } from '#lib/types/project.js';
-import type { Workspace, WorkspaceFileContent } from '#lib/types/workspace.js';
+import type {
+	MessageResponse,
+	ProjectWorkspaceUpdateManifest,
+	Workspace,
+	WorkspaceFileContent
+} from '@getarcaneapp/types';
+
 import { createWorkspaceFormData } from '#lib/utils/workspace-files.js';
 
 import BaseAPIService from './api-service';

@@ -28,11 +28,13 @@ jobs:
         module:
           - name: backend
             path: backend
+            runner: depot-ubuntu-24.04-8
             timeout: 30
             gcc: true
             cgo_enabled: '1'
           - name: cli
             path: cli
+            runner: depot-ubuntu-latest
             timeout: 10
             gcc: false
             cgo_enabled: '1'
@@ -41,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Just
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
           tool: just
 
@@ -49,14 +51,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module.path }}/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-
+          cache: true
+          cache-dependency-path: |
+            ${{ matrix.module.path }}/go.sum
+            just/test.just
 
       - name: Install GCC
         if: matrix.module.gcc
@@ -64,17 +62,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
 
-      - name: Download modules
-        run: just deps install go
-
       - name: Run unit tests
         env:
           CGO_ENABLED: ${{ matrix.module.cgo_enabled }}
         run: just test ${{ matrix.module.name }}
-
-      - name: Lint protobuf definitions
-        if: matrix.module.name == 'backend'
-        run: just lint proto
 
       - name: Upload coverage artifact
         if: always()
@@ -104,14 +95,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module.name }}/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-${{ matrix.module.name }}-
+          cache: true
+          cache-dependency-path: |
+            ${{ matrix.module.name }}/go.sum
+            .golangci.yml
 
       - name: Run Golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
@@ -120,6 +107,72 @@ jobs:
           args: ${{ matrix.module.args }}
           working-directory: ${{ matrix.module.name }}
           only-new-issues: false
+
+  query-check:
+    name: Query Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -h localhost -U postgres" --health-interval 2s --health-retries 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Just
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: just
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: just/settings.just
+
+      - name: Check queries on Postgres
+        env:
+          SQLC_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+        run: just test queries
+
+  go-checks:
+    name: ${{ matrix.check.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - name: Proto Linter
+            recipe: lint proto
+            cache: just/lint.just
+          - name: Frontend Types Check
+            recipe: generate types --check
+            cache: '*/go.sum'
+          - name: Windows Build
+            recipe: build single windows lint windows
+            cache: backend/go.sum
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Just
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: just
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: ${{ matrix.check.cache }}
+
+      - name: Run check
+        run: just ${{ matrix.check.recipe }}
 
   frontend-linter:
     name: Frontend Linter
@@ -135,14 +188,14 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
           run-install: true
 
       - name: Setup Just
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
           tool: just
 
@@ -199,18 +252,18 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
           run-install: false
 
       - name: Install E2E test dependencies
-        run: vp -C tests install
+        run: vp -C packages/tests install
 
       - name: Pull test images
         run: |
-          version="$(vp -C tests exec node -p 'require("playwright/package.json").version')"
+          version="$(vp -C packages/tests exec node -p 'require("playwright/package.json").version')"
           docker pull "$PLAYWRIGHT_DOCKER_IMAGE_REPOSITORY:v$version-noble"
           docker pull public.ecr.aws/nginx/nginx:stable-alpine
           docker pull public.ecr.aws/docker/library/busybox:1.37
@@ -220,7 +273,7 @@ jobs:
 
       - name: Run Playwright E2E tests
         timeout-minutes: 35
-        run: vp -C tests test run ${{ matrix.database.test_projects }}
+        run: vp -C packages/tests test run ${{ matrix.database.test_projects }}
         env:
           COMPOSE_FILE: ${{ matrix.database.compose_file }}
           E2E_BASE_URL: http://localhost:${{ matrix.database.port }}
@@ -231,10 +284,10 @@ jobs:
         with:
           name: playwright-report-${{ matrix.database.name }}
           path: |
-            tests/.report
-            !tests/.report/auth/**
-            !tests/.report/bin/**
-            !tests/.report/cli/**
+            packages/tests/.report
+            !packages/tests/.report/auth/**
+            !packages/tests/.report/bin/**
+            !packages/tests/.report/cli/**
           include-hidden-files: true
           retention-days: 15
 
@@ -256,7 +309,7 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
@@ -266,20 +319,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: cli/go.mod
-          cache: false
-
-      - name: Cache Go modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: arcane-go-${{ runner.os }}-${{ github.job }}-${{ hashFiles('go.work.sum', '*/go.sum') }}
-          restore-keys: arcane-go-${{ runner.os }}-${{ github.job }}-
+          cache: true
+          cache-dependency-path: cli/go.sum
 
       - name: Install Playwright test dependencies
-        run: vp -C tests install
+        run: vp -C packages/tests install
 
       - name: Run CLI E2E tests
-        run: vp -C tests test run --project=cli
+        run: vp -C packages/tests test run --project=cli
         env:
           COMPOSE_FILE: setup/compose.yaml
           E2E_BASE_URL: http://localhost:3000
@@ -292,9 +339,9 @@ jobs:
         with:
           name: playwright-report-cli
           path: |
-            tests/.report
-            !tests/.report/auth/**
-            !tests/.report/bin/**
-            !tests/.report/cli/**
+            packages/tests/.report
+            !packages/tests/.report/auth/**
+            !packages/tests/.report/bin/**
+            !packages/tests/.report/cli/**
           include-hidden-files: true
           retention-days: 15

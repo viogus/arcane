@@ -1,4 +1,7 @@
 <script lang="ts">
+	import type { SwarmServiceInspect } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+
 	import {
 		DetailMetaStrip,
 		DetailSection,
@@ -6,10 +9,8 @@
 		KeyValueGrid,
 		type DetailMetaItem
 	} from '#lib/components/resource-detail/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { ConnectionIcon, LayersIcon, VolumesIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { SwarmServiceInspect } from '#lib/types/swarm.js';
 	import { SWARM_STACK_LABEL } from '#lib/utils/docker.js';
 	import {
 		capitalizeFirstLetter,
@@ -29,7 +30,7 @@
 
 	const stackName = $derived(labels?.[SWARM_STACK_LABEL] || '');
 	const nodes = $derived((service?.nodes as string[]) || []);
-	const versionIndex = $derived(service?.version?.index ?? service?.version?.Index ?? 0);
+	const versionIndex = $derived(service?.version?.Index ?? 0);
 	const updateStatus = $derived(service?.updateStatus);
 	const updateState = $derived(typeof updateStatus?.['State'] === 'string' ? updateStatus['State'] : '');
 	const updateMessage = $derived(typeof updateStatus?.['Message'] === 'string' ? updateStatus['Message'] : '');
@@ -48,8 +49,8 @@
 		}
 	});
 	const metaItems = $derived<DetailMetaItem[]>([
-		{ icon: VolumesIcon, value: truncateImageDigest(serviceImage) || m.common_na(), mono: true },
-		{ icon: LayersIcon, label: m.swarm_stack(), value: stackName || m.common_na() }
+		{ icon: VolumesIcon, value: truncateImageDigest(serviceImage) || '—', mono: true },
+		{ icon: LayersIcon, label: m.swarm_stack(), value: stackName || '—' }
 	]);
 </script>
 
@@ -65,16 +66,16 @@
 			<KeyValueCard label={m.common_version()} valueTitle={m.common_click_to_select()}>{versionIndex}</KeyValueCard>
 
 			<KeyValueCard label={m.common_created()} valueFormat="text">
-				{formatRelativeTime(service.createdAt) || m.common_na()}
+				{formatRelativeTime(service.createdAt) || '—'}
 				<div class="text-xs font-normal text-muted-foreground">
-					{formatDateTimeShort(service.createdAt) || m.common_na()}
+					{formatDateTimeShort(service.createdAt) || '—'}
 				</div>
 			</KeyValueCard>
 
 			<KeyValueCard label={m.common_updated()} valueFormat="text">
-				{formatRelativeTime(service.updatedAt) || m.common_na()}
+				{formatRelativeTime(service.updatedAt) || '—'}
 				<div class="text-xs font-normal text-muted-foreground">
-					{formatDateTimeShort(service.updatedAt) || m.common_na()}
+					{formatDateTimeShort(service.updatedAt) || '—'}
 				</div>
 			</KeyValueCard>
 
@@ -89,7 +90,7 @@
 						{/each}
 					</div>
 				{:else}
-					{m.common_na()}
+					—
 				{/if}
 			</KeyValueCard>
 
@@ -103,7 +104,7 @@
 					</div>
 					{#if updateCompletedAt}
 						<div class="text-xs text-muted-foreground">
-							{formatRelativeTime(updateCompletedAt) || m.common_na()}
+							{formatRelativeTime(updateCompletedAt) || '—'}
 						</div>
 					{/if}
 				</KeyValueCard>

@@ -1,22 +1,23 @@
 <script lang="ts">
 	import { refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { DeploymentSnippet, Environment, FeatureDisabledError } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { CopyButton } from '@getarcaneapp/ui/copy-button';
+	import { Switch } from '@getarcaneapp/ui/switch';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import { ActionButtonGroup, type ActionButton } from '#lib/components/action-button-group/index.js';
 	import AgentCommandBlock from '#lib/components/agent-command-block.svelte';
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import MetricsHistoryPanel from '#lib/components/metrics/metrics-history-panel.svelte';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
 	import type { TabItem } from '#lib/components/tab-bar/index.js';
-	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { featureDefinitions } from '#lib/config/features.js';
 	import { useEasyJoinCandidates } from '#lib/hooks/use-easy-join-candidates.svelte.js';
 	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
@@ -39,12 +40,10 @@
 	import { settingsService } from '#lib/services/settings-service.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { featureStore } from '#lib/stores/features.store.svelte.js';
-	import type { DeploymentSnippet, Environment } from '#lib/types/environment.js';
-	import type { FeatureID } from '#lib/types/features.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { createDashboardWidget, pinDashboardAction } from '#lib/utils/dashboard-layout.js';
-	import { isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
+	import { getEnvironmentStatusLabel, isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { createSettingsForm } from '#lib/utils/settings-form.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -342,7 +341,7 @@
 		await refreshEnvironment();
 	}
 
-	function featureOverrideMessage(id: FeatureID): string {
+	function featureOverrideMessage(id: FeatureDisabledError['feature']): string {
 		switch (id) {
 			case 'dockerDiskUsage':
 				return m.setting_lock_env_description({ envName: 'ARCANE_DOCKER_DISK_USAGE_ENABLED' });
@@ -357,7 +356,7 @@
 		}
 	}
 
-	function featureSwitchDisabled(id: FeatureID): boolean {
+	function featureSwitchDisabled(id: FeatureDisabledError['feature']): boolean {
 		return (
 			!isCurrentlyOnline ||
 			!settings ||
@@ -594,14 +593,7 @@
 					{#if !environment.enabled}
 						{m.environments_warning_disabled()}
 					{:else if !isCurrentlyOnline}
-						{m.common_status()}:
-						{#if currentStatus === 'pending'}
-							{m.common_pending()}
-						{:else if currentStatus === 'error'}
-							{m.common_error()}
-						{:else}
-							{m.common_offline()}
-						{/if}
+						{m.common_status()}: {getEnvironmentStatusLabel(currentStatus)}
 					{:else if !settings}
 						{m.environments_warning_no_settings()}
 					{/if}
@@ -610,6 +602,7 @@
 		</div>
 	{/if}
 	{#if generatedEnrollment}
+		{const commands = $derived((showMTLSDownloads && generatedEnrollment.mtls) || generatedEnrollment)}
 		<div class="rounded-lg border border-success/30 bg-success/10 p-4 text-success">
 			<div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
 				<div class="min-w-0 flex-1 space-y-2">
@@ -623,9 +616,11 @@
 					<p class="text-sm">{m.enrollment_token_single_use_description()}</p>
 					<AgentCommandBlock
 						dockerRunLabel={m.docker_run_command()}
-						dockerRun={generatedEnrollment.dockerRun}
+						dockerRun={commands.dockerRun}
 						dockerComposeLabel={m.common_docker_compose()}
-						dockerCompose={generatedEnrollment.dockerCompose}
+						dockerCompose={commands.dockerCompose}
+						installCommandLabel={m.interactive_installer()}
+						installCommand={commands.installCommand}
 					/>
 				</div>
 

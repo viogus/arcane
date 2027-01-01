@@ -1,15 +1,15 @@
 <script lang="ts">
+	import type { ImageSearchResult } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import * as InputGroup from '@getarcaneapp/ui/input-group';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { toast } from 'svelte-sonner';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
-	import * as InputGroup from '#lib/components/ui/input-group/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import { SearchIcon, DownloadIcon, VerifiedCheckIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { imageService } from '#lib/services/image-service.js';
-	import type { ImageSearchResult } from '#lib/types/image.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { destinationEnvironmentId } from '#lib/utils/environments.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -179,7 +179,11 @@
 							<p class="line-clamp-2 text-sm text-muted-foreground">
 								{result.description || m.common_no_description()}
 							</p>
-							<p class="text-xs text-muted-foreground">{m.images_search_stars({ count: result.starCount })}</p>
+							<p class="text-xs text-muted-foreground">
+								{result.starCount === 1
+									? m.images_search_stars_one()
+									: m.images_search_stars({ count: result.starCount })}
+							</p>
 						</div>
 						<ArcaneButton
 							action="pull"

@@ -2,6 +2,8 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import type { ContainerDetails, MessageResponse, Project, ProjectDeployOptions } from '@getarcaneapp/types';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
@@ -9,7 +11,6 @@
 	import type { ActionButton } from '#lib/components/action-button-group/types.js';
 	import { confirmProjectRedeploy } from '#lib/components/deploy-split-button/confirm-redeploy.js';
 	import DeployOptionsMenuItems from '#lib/components/deploy-split-button/deploy-options-menu-items.svelte';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
 	import { TerminalIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
@@ -19,9 +20,6 @@
 	import { deployOptionsStore } from '#lib/stores/deploy-options.store.svelte.js';
 	import { environmentStore, LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
 	import { operationWatchStore, type OperationWatch } from '#lib/stores/operation-watch.store.svelte.js';
-	import type { MessageResponse } from '#lib/types/base.js';
-	import type { ContainerDetails } from '#lib/types/container.js';
-	import type { Project, ProjectDeployOptions } from '#lib/types/project.js';
 	import { activityToastOptions, activityIdFromStreamFrame, extractActivityId } from '#lib/utils/activity-toast.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -294,9 +292,9 @@
 			const originPathname = page.url.pathname;
 			const originEnv = page.url.searchParams.get('env');
 			let title = m.common_remove_title({ resource: m.resource_container() });
-			let message = m.common_confirm_removal_message({ type: m.container() });
+			let message = m.common_remove_confirm({ resource: name ?? id });
 			if (type === 'project') {
-				title = m.common_destroy_title({ resource: m.resource_project() });
+				title = m.common_destroy_title({ resource: name ?? id });
 				message = m.common_confirm_destroy_message({ type: m.project() });
 			}
 			openConfirmDialog({
@@ -372,7 +370,7 @@
 		}
 		if (type === 'container') {
 			openConfirmDialog({
-				title: m.common_redeploy_title({ resource: m.resource_container() }),
+				title: m.common_redeploy_title({ resource: name ?? id }),
 				message: m.container_confirm_redeploy_message(),
 				confirm: {
 					label: m.common_redeploy(),
@@ -381,7 +379,8 @@
 			});
 			return;
 		}
-		confirmProjectRedeploy((policy) => handleRedeploy(watch, target, policy));
+		const project = queryClient.getQueryData<Project>(queryKeys.projects.detail(environmentId, id));
+		confirmProjectRedeploy(name ?? id, project, (policy) => handleRedeploy(watch, target, policy));
 	}
 
 	async function handleRedeploy(watch: boolean, target: ActionTarget, pullPolicy?: ProjectDeployOptions['pullPolicy']) {

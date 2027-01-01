@@ -1,20 +1,20 @@
 <script lang="ts">
+	import type { EnvironmentRef, SwarmServiceSpec } from '@getarcaneapp/types';
+	import * as Accordion from '@getarcaneapp/ui/accordion';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+	import * as Select from '@getarcaneapp/ui/select';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import KeyValueEditor from '#lib/components/form/key-value-editor.svelte';
 	import RowListEditor from '#lib/components/form/row-list-editor.svelte';
 	import LabelsAccordionItem from '#lib/components/sheets/labels-accordion-item.svelte';
-	import * as Accordion from '#lib/components/ui/accordion/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
-	import * as Select from '#lib/components/ui/select/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
 	import { getSwarmServiceModeLabel } from '#lib/utils/docker.js';
 	import { portText } from '#lib/utils/port-schema.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
@@ -31,7 +31,7 @@
 		environmentPermission?: string;
 		title: string;
 		description: string;
-		submitLabel: string;
+		submitLabel?: string;
 		submitAction?: 'save' | 'create' | 'update';
 		initialSpec: string;
 		isLoading: boolean;
@@ -49,37 +49,6 @@
 		TargetPort?: number;
 		PublishedPort?: number;
 		Protocol?: string;
-	};
-
-	type SwarmServiceSpecRaw = {
-		Name?: string;
-		Mode?: {
-			Replicated?: {
-				Replicas?: number;
-			};
-			Global?: Record<string, unknown>;
-			ReplicatedJob?: {
-				MaxConcurrent?: number;
-				TotalCompletions?: number;
-			};
-			GlobalJob?: Record<string, unknown>;
-		};
-		TaskTemplate?: {
-			ContainerSpec?: {
-				Image?: string;
-				Command?: string[];
-				Args?: string[];
-				Dir?: string;
-				User?: string;
-				Hostname?: string;
-				Env?: string[];
-				Mounts?: SwarmServiceMountRaw[];
-			};
-		};
-		Labels?: Record<string, string>;
-		EndpointSpec?: {
-			Ports?: SwarmServicePortRaw[];
-		};
 	};
 
 	const required = (field: () => string) => m.common_field_required({ field: field() });
@@ -184,19 +153,19 @@
 
 	let specParseError = $state<string | null>(null);
 
-	function parseInitialSpec(specText: string): SwarmServiceSpecRaw | null {
+	function parseInitialSpec(specText: string): SwarmServiceSpec | null {
 		if (!specText.trim()) return null;
 
 		try {
 			const parsed = JSON.parse(specText) as unknown;
-			return asRecord(parsed) as SwarmServiceSpecRaw;
+			return asRecord(parsed) as SwarmServiceSpec;
 		} catch (error) {
 			specParseError = error instanceof Error ? error.message : String(error);
 			return null;
 		}
 	}
 
-	function createFormValues(spec: SwarmServiceSpecRaw | null): ServiceEditorFormValues {
+	function createFormValues(spec: SwarmServiceSpec | null): ServiceEditorFormValues {
 		const containerSpec = spec?.TaskTemplate?.ContainerSpec ?? {};
 		const serviceMode = spec?.Mode ?? {};
 		let mode: ServiceEditorMode = 'replicated';

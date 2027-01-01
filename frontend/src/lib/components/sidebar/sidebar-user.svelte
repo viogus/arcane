@@ -1,21 +1,19 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { User } from '@getarcaneapp/types';
+	import * as Avatar from '@getarcaneapp/ui/avatar';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 
-	import * as Avatar from '#lib/components/ui/avatar/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import * as Sidebar from '#lib/components/ui/sidebar/index.js';
-	import { useSidebar } from '#lib/components/ui/sidebar/index.js';
-	import { EditIcon, LogoutIcon, SettingsIcon, UserIcon } from '#lib/icons/index.js';
+	import { LogoutIcon, SettingsIcon, UserIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
-	import type { User } from '#lib/types/user.js';
 
 	let {
 		user,
 		isCollapsed,
 		autoLoginEnabled = false
 	}: { user: User; isCollapsed: boolean; autoLoginEnabled?: boolean } = $props();
-	const sidebar = useSidebar();
 
 	const displayLabel = $derived(user.displayName || user.username);
 
@@ -98,11 +96,6 @@
 				<DropdownMenu.Item href={resolve('/(app)/account?tab=preferences')}>
 					<SettingsIcon class="size-4 shrink-0 text-muted-foreground" />
 					<span>{m.account_preferences()}</span>
-				</DropdownMenu.Item>
-
-				<DropdownMenu.Item onSelect={() => (sidebar.editing = true)}>
-					<EditIcon class="size-4 shrink-0 text-muted-foreground" />
-					<span>{m.customize_sidebar()}</span>
 				</DropdownMenu.Item>
 
 				{#if !autoLoginEnabled}

@@ -1,11 +1,11 @@
 <script lang="ts">
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
 	import { SvelteSet } from 'svelte/reactivity';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import ResourceList from '#lib/components/form/resource-list.svelte';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	const events = $derived([
 		{
@@ -43,6 +43,11 @@
 			key: 'eventMetricsAlert',
 			label: m.notifications_event_metrics_alert_label(),
 			description: m.notifications_event_metrics_alert_description()
+		},
+		{
+			key: 'eventRiskAlert',
+			label: m.risk_score_alert(),
+			description: m.risk_score_alert_description()
 		},
 		{
 			key: 'eventContainerOom',

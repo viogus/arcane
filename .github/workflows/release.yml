@@ -58,10 +58,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Setup git-cliff
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - name: Setup git-cliff and Just
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
-          tool: git-cliff@2.14.2
+          tool: git-cliff@2.14.2,just
 
       - name: Calculate next version
         id: version
@@ -79,6 +79,18 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Preparing release v$version from $(git rev-parse HEAD)." >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Setup Go
+        if: steps.version.outputs.tag != ''
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: '*/go.sum'
+
+      - name: Generate types
+        if: steps.version.outputs.tag != ''
+        run: just generate types
+
       - name: Update version files and changelog
         if: steps.version.outputs.tag != ''
         env:
@@ -90,8 +102,10 @@ jobs:
           jq --arg version "$VERSION" --arg revision "$(git rev-parse HEAD)" --arg build_time "$build_time" \
             '.version = $version | .revision = $revision | .buildTime = $build_time' .arcane.json > "$RUNNER_TEMP/arcane.json"
           mv "$RUNNER_TEMP/arcane.json" .arcane.json
-          jq --tab --arg version "$VERSION" '.version = $version' frontend/package.json > "$RUNNER_TEMP/package.json"
-          mv "$RUNNER_TEMP/package.json" frontend/package.json
+          for package in frontend packages/types packages/ui; do
+            jq --tab --arg version "$VERSION" '.version = $version' "$package/package.json" > "$RUNNER_TEMP/package.json"
+            mv "$RUNNER_TEMP/package.json" "$package/package.json"
+          done
           git cliff --prepend CHANGELOG.md --tag "$RELEASE_TAG" --unreleased
 
       - name: Request App Token
@@ -121,7 +135,7 @@ jobs:
           git config user.email "$bot_id+$bot_name@users.noreply.github.com"
           gh auth setup-git
 
-          git add .arcane.json frontend/package.json CHANGELOG.md
+          git add .arcane.json frontend/package.json packages/types packages/ui/package.json CHANGELOG.md
           git commit -m "release: $VERSION"
           for tag in "$RELEASE_TAG" "cli/$RELEASE_TAG" "types/$RELEASE_TAG" "backend/$RELEASE_TAG"; do
             git tag -a "$tag" -m "$VERSION"
@@ -164,7 +178,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Just
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
           tool: just
 
@@ -175,16 +189,11 @@ jobs:
           key: arcane-pnpm-${{ runner.os }}-${{ github.job }}-${{ hashFiles('pnpm-lock.yaml') }}
 
       - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         with:
           node-version: 26
           cache: false
           run-install: true
-
-      - name: Set up Depot CLI
-        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
-        with:
-          configure-docker: true
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -250,12 +259,12 @@ jobs:
             gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --draft
           fi
 
-      - name: Run GoReleaser
+      - name: Build release with GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser-pro
           version: '~> v2'
-          args: release --clean --skip=validate
+          args: release --prepare --clean --skip=validate
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
@@ -266,14 +275,39 @@ jobs:
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-          DISCORD_WEBHOOK_ID: ${{ secrets.DISCORD_WEBHOOK_ID }}
-          DISCORD_WEBHOOK_TOKEN: ${{ secrets.DISCORD_WEBHOOK_TOKEN }}
-          NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
-          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
           NODE_VERSION: ${{ steps.frontend-versions.outputs.node_version }}
           SVELTEKIT_VERSION: ${{ steps.frontend-versions.outputs.sveltekit_version }}
           OPENAI_BASE_URL: https://openrouter.ai/api/v1
           OPENAI_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+      - name: Set up Depot CLI
+        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
+        with:
+          configure-docker: true
+
+      - name: Publish release with GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser-pro
+          version: '~> v2'
+          args: publish
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          NEXUS_USERNAME: ${{ secrets.NEXUS_USERNAME }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+
+      - name: Save GoReleaser state for the announcement
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: goreleaser-state
+          path: |
+            dist/ctx.json
+            dist/artifacts.json
+          if-no-files-found: error
+          overwrite: true
 
       - name: Resolve canonical image digests
         id: digests
@@ -348,9 +382,55 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
 
+  move-tags:
+    name: Move image tags
+    needs: [prepare, build, publish-images]
+    runs-on: depot-ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Login to registries
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry-auth: |
+            - registry: ghcr.io
+              username: '${{ github.repository_owner }}'
+              password: '${{ secrets.GITHUB_TOKEN }}'
+            - registry: docker.io
+              username: '${{ secrets.DOCKER_USER }}'
+              password: '${{ secrets.DOCKER_PAT }}'
+            - registry: quay.io
+              username: '${{ secrets.QUAY_USERNAME }}'
+              password: '${{ secrets.QUAY_TOKEN }}'
+            - registry: public.ecr.aws
+              username: '${{ secrets.ECR_PUBLIC_ACCESS_KEY_ID }}'
+              password: '${{ secrets.ECR_PUBLIC_SECRET_ACCESS_KEY }}'
+        env:
+          AWS_REGION: us-east-1
+
+      - name: Setup ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+        with:
+          version: 1.5.0
+
+      - name: Move tags on every registry
+        env:
+          MANAGER_DIGEST: ${{ needs.build.outputs.manager-digest }}
+          AGENT_DIGEST: ${{ needs.build.outputs.agent-digest }}
+          IMAGE_VERSION: ${{ needs.build.outputs.version }}
+          IMAGE_CHANNEL: release
+        run: bash scripts/ci/publish-images.sh move-tags
+
   publish:
     name: Publish release
-    needs: [prepare, build, publish-images]
+    needs: [prepare, move-tags]
     runs-on: depot-ubuntu-latest
 
     steps:
@@ -372,6 +452,64 @@ jobs:
         run: |
           gh release edit "$RELEASE_TAG" --draft=false
           echo "Published [$RELEASE_TAG](https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG)." >> "$GITHUB_STEP_SUMMARY"
+
+  announce:
+    name: Announce release
+    needs: publish
+    runs-on: depot-ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Download GoReleaser state
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: goreleaser-state
+          path: dist
+
+      - name: Announce release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser-pro
+          version: '~> v2'
+          args: announce
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
+          DISCORD_WEBHOOK_ID: ${{ secrets.DISCORD_WEBHOOK_ID }}
+          DISCORD_WEBHOOK_TOKEN: ${{ secrets.DISCORD_WEBHOOK_TOKEN }}
+
+  publish-npm:
+    name: Publish npm package (${{ matrix.package }})
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [types, ui]
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          node-version: 26
+          cache: false
+          run-install: false
+
+      - name: Install dependencies
+        run: vp -C packages/${{ matrix.package }} install --frozen-lockfile
+
+      - name: Publish
+        working-directory: packages/${{ matrix.package }}
+        run: vp pm publish --provenance --no-git-checks
 
   update-website-release-assets:
     needs: publish

@@ -1,16 +1,16 @@
 <script lang="ts">
 	import { refreshAll } from '$app/navigation';
+	import * as Command from '@getarcaneapp/ui/command';
+	import * as Popover from '@getarcaneapp/ui/popover';
+	import * as Tooltip from '@getarcaneapp/ui/tooltip';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { mergeProps } from 'bits-ui';
 
-	import * as Command from '#lib/components/ui/command/index.js';
-	import * as Popover from '#lib/components/ui/popover/index.js';
-	import * as Tooltip from '#lib/components/ui/tooltip/index.js';
 	import { ArrowsUpDownIcon, CheckIcon, EnvironmentsIcon, FilterIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { environmentColor } from '#lib/stores/environment-colors.store.svelte.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import { cn } from '#lib/utils.js';
-	import { isEnvironmentOnline } from '#lib/utils/docker.js';
+	import { getEnvironmentStatusLabel, isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
 
 	let { mobile = false, isCollapsed = false }: { mobile?: boolean; isCollapsed?: boolean } = $props();
 
@@ -67,7 +67,9 @@
 		></span>
 		<span class="min-w-0 flex-1 truncate">{environment.name}</span>
 		{#if !isEnvironmentOnline(environment)}
-			<span class="shrink-0 text-xs text-muted-foreground">{m.common_offline()}</span>
+			<span class="shrink-0 text-xs text-muted-foreground">
+				{getEnvironmentStatusLabel(resolveEnvironmentStatus(environment))}
+			</span>
 		{/if}
 	</Command.Item>
 {/snippet}

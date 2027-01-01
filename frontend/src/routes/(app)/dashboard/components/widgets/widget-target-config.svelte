@@ -1,24 +1,25 @@
 <script lang="ts">
+	import type { DashboardWidgetConfig, EnvironmentRef } from '@getarcaneapp/types';
+	import { Label } from '@getarcaneapp/ui/label';
 	import { createQuery, keepPreviousData, skipToken, useQueryClient } from '@tanstack/svelte-query';
 
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import SearchableSelect from '#lib/components/form/searchable-select.svelte';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { containerListQuery } from '#lib/query/containers.js';
 	import { projectListQuery } from '#lib/query/projects.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
-	import { environmentStore, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-	import type { DashboardResourceKind } from '#lib/types/user.js';
+	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
+	import { throwIfAllFailed } from '#lib/utils/environments.js';
 
 	import { getContainerDisplayName } from '../../../containers/container-table.helpers';
 	import { RESOURCE_KINDS } from './resource-kinds';
 	import type { WidgetFormState } from './widget-sheet.svelte';
 
-	type TargetKind = Extract<DashboardResourceKind, 'containers' | 'projects'>;
+	type TargetKind = Extract<NonNullable<DashboardWidgetConfig['resourceKind']>, 'containers' | 'projects'>;
 	type ResourceItem = { value: string; label: string };
 
 	const PICKER_LIMIT = 50;
@@ -55,9 +56,11 @@
 		const request = { search: term || undefined, pagination: { page: 1, limit: PICKER_LIMIT } };
 		if (resourceKind === 'projects') {
 			const page = await queryClient.fetchQuery(projectListQuery(target.id, [target], request));
+			throwIfAllFailed(page.failedEnvironments ?? [], 1);
 			return page.data.map((project) => ({ value: project.id, label: project.name }));
 		}
 		const page = await queryClient.fetchQuery(containerListQuery(target.id, [target], request));
+		throwIfAllFailed(page.failedEnvironments ?? [], 1);
 		return page.data.map((container) => ({ value: container.id, label: getContainerDisplayName(container) }));
 	}
 

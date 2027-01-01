@@ -39,6 +39,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/startup"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -945,7 +946,7 @@ func (s *DockerClientService) GetAllContainers(ctx context.Context) ([]mobyConta
 	return containers, running, stopped, total, nil
 }
 
-func (s *DockerClientService) GetAllImages(ctx context.Context) ([]mobyImage.Summary, types.ImageUsageCounts, error) {
+func (s *DockerClientService) GetAllImages(ctx context.Context, visibleOnly bool) ([]mobyImage.Summary, types.ImageUsageCounts, error) {
 	g, groupCtx := errgroup.WithContext(ctx)
 
 	var images []mobyImage.Summary
@@ -969,6 +970,9 @@ func (s *DockerClientService) GetAllImages(ctx context.Context) ([]mobyImage.Sum
 		return nil, types.ImageUsageCounts{}, err
 	}
 
+	if visibleOnly {
+		images = VisibleImages(images, false)
+	}
 	return images, CountImageUsage(images, containers, time.Now()), nil
 }
 
@@ -1000,6 +1004,49 @@ func InUseImageIDs(containers []mobyContainer.Summary) map[string]struct{} {
 	}
 
 	return inUseImageIDs
+}
+
+// IsInternalImage reports whether Arcane runs the image for its own work, such as volume helpers and backups.
+func IsInternalImage(tags []string) bool {
+	return slices.ContainsFunc(tags, volumes.IsToolsImage)
+}
+
+// VisibleImages drops the untagged build layers that docker images hides, and internal images unless asked for.
+func VisibleImages(images []mobyImage.Summary, includeInternal bool) []mobyImage.Summary {
+	parents := make(map[string]bool, len(images))
+	for _, img := range images {
+		parents[img.ParentID] = true
+	}
+	return slices.DeleteFunc(slices.Clone(images), func(img mobyImage.Summary) bool {
+		named := slices.ContainsFunc(slices.Concat(img.RepoTags, img.RepoDigests), func(ref string) bool { return !strings.HasPrefix(ref, "<none>") })
+		return (parents[img.ID] && !named) || (!includeInternal && IsInternalImage(img.RepoTags))
+	})
+}
+
+// KeepsOnPrune reports whether prune must leave an unused image with these tags alone.
+func (s *DockerClientService) KeepsOnPrune(ctx context.Context, tags []string) bool {
+	return IsInternalImage(tags) && !s.settingsService.GetBoolSetting(ctx, "pruneInternalImages")
+}
+
+// BuildImageUsageMap names what uses each image: the swarm stack or project a container belongs to, else the container.
+func BuildImageUsageMap(containers []mobyContainer.Summary, projectIDByName map[string]string) map[string][]types.ImageUsedBy {
+	usageMap := make(map[string][]types.ImageUsedBy)
+	for _, c := range containers {
+		if c.ImageID == "" {
+			continue
+		}
+		user := types.ImageUsedBy{Type: "container", Name: cmp.Or(docker.ContainerNameFromNames(c.Names), c.ID), ID: c.ID}
+		if stackName := c.Labels[types.SwarmStackNamespaceLabel]; stackName != "" {
+			user = types.ImageUsedBy{Type: "stack", Name: stackName}
+		} else if projectName := docker.ComposeProjectLabel(c.Labels); projectName != "" {
+			user = types.ImageUsedBy{Type: "project", Name: projectName, ID: projectIDByName[projectName]}
+		}
+		if !slices.Contains(usageMap[c.ImageID], user) {
+			usageMap[c.ImageID] = append(usageMap[c.ImageID], user)
+		}
+	}
+
+	return usageMap
 }
 
 func CountImageUsage(images []mobyImage.Summary, containers []mobyContainer.Summary, now time.Time) types.ImageUsageCounts {

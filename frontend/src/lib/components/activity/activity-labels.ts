@@ -1,6 +1,7 @@
+import type { Activity } from '@getarcaneapp/types';
+
 import { jobNameLabel, jobStatusLabel } from '#lib/components/job-card/job-status.js';
 import { m } from '#lib/paraglide/messages.js';
-import type { Activity, ActivityStatus, ActivityType } from '#lib/types/activity.js';
 import { parseInstant } from '#lib/utils/formatting.js';
 
 const statusDisplay = new Map(
@@ -10,7 +11,7 @@ const statusDisplay = new Map(
 		success: { label: m.common_success, accentClass: 'bg-success' },
 		failed: { label: m.common_failed, accentClass: 'bg-destructive' },
 		cancelled: { label: m.activity_status_cancelled, accentClass: 'bg-muted-foreground/40' }
-	} satisfies Record<ActivityStatus, { label: () => string; accentClass: string }>)
+	} satisfies Record<Activity['status'], { label: () => string; accentClass: string }>)
 );
 
 const typeDisplay = new Map(
@@ -41,7 +42,7 @@ const typeDisplay = new Map(
 		auto_update: m.auto_update,
 		system_prune: m.activity_type_system_prune,
 		resource_action: m.activity_type_resource_action
-	} satisfies Record<ActivityType, () => string>)
+	} satisfies Record<Activity['type'], () => string>)
 );
 
 const resourceActionDisplay = new Map<string, () => string>(
@@ -103,15 +104,15 @@ export function activityTarget(activity: Activity): string {
 	return activity.type === 'job_run' ? '' : activity.resourceName || activity.resourceId || '';
 }
 
-export function activityStatusLabel(status: ActivityStatus): string {
+export function activityStatusLabel(status: Activity['status']): string {
 	return statusDisplay.get(status)?.label() as string;
 }
 
-export function activityTypeLabel(type: ActivityType): string {
+export function activityTypeLabel(type: Activity['type']): string {
 	return typeDisplay.get(type)?.() as string;
 }
 
-export function activityStatusAccentClass(status: ActivityStatus): string {
+export function activityStatusAccentClass(status: Activity['status']): string {
 	return statusDisplay.get(status)?.accentClass as string;
 }
 
@@ -126,7 +127,7 @@ export function activityDurationLabel(activity: Activity | null | undefined): st
 	const durationMs =
 		activity?.durationMs ?? (startedAt ? startedAt.until(Temporal.Now.instant()).total('milliseconds') : 0);
 	if (!durationMs || Number.isNaN(durationMs)) {
-		return m.common_na();
+		return '—';
 	}
 	if (durationMs < 1000) {
 		return m.activity_duration_ms({ ms: Math.max(0, Math.round(durationMs)) });

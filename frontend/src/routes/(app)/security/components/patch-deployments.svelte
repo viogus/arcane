@@ -1,22 +1,22 @@
 <script lang="ts">
+	import type { DecidePatchDeploymentAction, EnvironmentRef, PatchDeployment } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { createQueries, queryOptions, useQueryClient } from '@tanstack/svelte-query';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import type { ColumnSpec } from '#lib/components/arcane-table/arcane-table.types.svelte.js';
 	import UniversalMobileCard from '#lib/components/arcane-table/cards/universal-mobile-card.svelte';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import MonoCell from '#lib/components/vulnerability/mono-cell.svelte';
 	import { CheckIcon, CloseIcon, ImagesIcon, LayersIcon, RefreshIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isPermanentError, retryTransient } from '#lib/query/metrics.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { imageService } from '#lib/services/image-service.js';
-	import { environmentStore, type EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-	import type { PatchDecision, PatchDeployment } from '#lib/types/imagepatch.js';
+	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -132,7 +132,7 @@
 		return row.status === 'pending' && hasPermission('image-updates:apply', row.environmentId);
 	}
 
-	function decide(targets: Deployment[], action: PatchDecision) {
+	function decide(targets: Deployment[], action: DecidePatchDeploymentAction) {
 		const first = targets[0];
 		if (!first) return;
 		const target = { workload: first.workload, environment: first.environmentName };
@@ -147,6 +147,9 @@
 		if (targets.length > 1) {
 			const counts = { count: targets.length, agents: agents.size };
 			message = action === 'approve' ? m.approve_selected_patches(counts) : m.reject_selected_patches(counts);
+			if (agents.size === 1) {
+				message = action === 'approve' ? m.approve_selected_patches_one(counts) : m.reject_selected_patches_one(counts);
+			}
 		}
 		bulkConfirmAndRun({
 			ids: targets.map(rowKey),

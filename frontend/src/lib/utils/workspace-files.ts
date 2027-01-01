@@ -1,13 +1,13 @@
+import type {
+	WorkspaceFileChange,
+	WorkspaceFileChange as WorkspaceFileChangeDto,
+	WorkspaceFileEntry,
+	WorkspaceFileEntry as WorkspaceFileDto
+} from '@getarcaneapp/types';
 import { toast } from 'svelte-sonner';
 
 import type { CodeLanguage } from '#lib/components/code-editor/analysis/types.js';
 import { m } from '#lib/paraglide/messages.js';
-import type {
-	WorkspaceFileChange as WorkspaceFileChangeDto,
-	WorkspaceFileChangeOperation,
-	WorkspaceFileEntry as WorkspaceFileDto,
-	WorkspaceReadOnlyReason
-} from '#lib/types/workspace.js';
 import { tryCatch, trySync } from '#lib/utils/try-catch.js';
 
 export interface WorkspaceDisplayEntry extends Omit<
@@ -17,7 +17,7 @@ export interface WorkspaceDisplayEntry extends Omit<
 	modTime?: string;
 	editable?: boolean;
 	isSymlink?: boolean;
-	readOnlyReason?: WorkspaceReadOnlyReason | 'restore_pending';
+	readOnlyReason?: NonNullable<WorkspaceFileEntry['readOnlyReason']> | 'restore_pending';
 	content?: string;
 	mimeType?: string;
 	protected?: boolean;
@@ -26,7 +26,7 @@ export interface WorkspaceDisplayEntry extends Omit<
 }
 
 export type WorkspaceDisplayFileChange = Omit<WorkspaceFileChangeDto, 'operation'> & {
-	operation: WorkspaceFileChangeOperation | 'restore_file';
+	operation: WorkspaceFileChange['operation'] | 'restore_file';
 };
 
 export function buildWorkspaceMultipartUpdate<T extends WorkspaceDisplayFileChange>(
@@ -252,7 +252,10 @@ export async function readWorkspaceUpload(
 	return { binary: false, content: decoded.data };
 }
 
-export function workspaceReadOnlyMessage(reason: WorkspaceReadOnlyReason | undefined, maxFileSizeMb: number): string {
+export function workspaceReadOnlyMessage(
+	reason: NonNullable<WorkspaceFileEntry['readOnlyReason']> | undefined,
+	maxFileSizeMb: number
+): string {
 	if (reason === 'binary') return m.workspace_binary_readonly();
 	if (reason === 'too_large') return m.workspace_large_readonly({ maxFileSizeMb });
 	if (reason === 'symlink') return m.workspace_symlink_readonly();
@@ -313,8 +316,10 @@ const WORKSPACE_LANGUAGE_EXTENSIONS: Partial<Record<string, CodeLanguage>> = {
 	yaml: 'yaml',
 	yml: 'yaml',
 	json: 'json',
+	ini: 'ini',
 	toml: 'toml',
 	dockerfile: 'dockerfile',
+	containerfile: 'dockerfile',
 	sh: 'shell',
 	bash: 'shell',
 	zsh: 'shell',
@@ -349,7 +354,7 @@ export function workspaceFileLanguage(relativePath: string): CodeLanguage {
 	if (['yaml', 'yml', 'json', 'toml'].includes(extension) && lower.includes('.')) {
 		return WORKSPACE_LANGUAGE_EXTENSIONS[extension] ?? 'plaintext';
 	}
-	if (basename === 'dockerfile' || basename.startsWith('dockerfile.')) return 'dockerfile';
+	if (['dockerfile', 'containerfile'].includes(basename.split('.', 1)[0] ?? '')) return 'dockerfile';
 	if (!lower.includes('.') || !Object.hasOwn(WORKSPACE_LANGUAGE_EXTENSIONS, extension)) return 'plaintext';
 	return WORKSPACE_LANGUAGE_EXTENSIONS[extension] ?? 'plaintext';
 }

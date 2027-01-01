@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/database"
 )
 
 // invalidTargetError reports invalid environment connection settings as an HTTP 400 instead of a 500.
@@ -79,7 +80,7 @@ func isLocalSocketDockerHost(host string) bool {
 // validateEnvironmentTargetInternal rejects ambiguous or malformed connection settings on create.
 // An environment points at either an agent API URL or a Docker API endpoint, never both; an agent
 // environment needs no API URL here because create generates one when the caller omits it.
-func validateEnvironmentTargetInternal(env *Environment) error {
+func validateEnvironmentTargetInternal(env *database.Environment) error {
 	host := env.DockerHostURL()
 	if host == "" {
 		return nil
@@ -91,7 +92,7 @@ func validateEnvironmentTargetInternal(env *Environment) error {
 	}
 	env.DockerHost = &normalized
 
-	if strings.TrimSpace(env.ApiUrl) != "" {
+	if strings.TrimSpace(env.ApiURL) != "" {
 		return invalidTargetErrorf("a Docker host environment cannot also have an API URL")
 	}
 	if env.AccessToken != nil && strings.TrimSpace(*env.AccessToken) != "" {
@@ -104,7 +105,7 @@ func validateEnvironmentTargetInternal(env *Environment) error {
 // binding consistent with it. Switching an environment to a docker host drops the agent URL, token
 // and key binding, since the manager talks to the daemon directly and no agent is involved; an
 // environment that keeps its docker host must not gain an agent URL or token.
-func applyDockerHostUpdateInternal(updates map[string]any, current *Environment) error {
+func applyDockerHostUpdateInternal(updates map[string]any, current *database.Environment) error {
 	raw, hasDockerHost := updates["docker_host"]
 	currentHost := current.DockerHostURL()
 
@@ -120,7 +121,7 @@ func applyDockerHostUpdateInternal(updates map[string]any, current *Environment)
 		if apiURL, isString := updates["api_url"].(string); isString && strings.TrimSpace(apiURL) != "" {
 			return invalidTargetErrorf("a Docker host environment cannot also have an API URL")
 		}
-		if _, ok := updates["api_url"]; !ok && strings.TrimSpace(current.ApiUrl) != "" {
+		if _, ok := updates["api_url"]; !ok && strings.TrimSpace(current.ApiURL) != "" {
 			return invalidTargetErrorf("a Docker host environment cannot also have an API URL")
 		}
 		if token, isString := updates["access_token"].(string); isString && strings.TrimSpace(token) != "" {
@@ -142,7 +143,7 @@ func applyDockerHostUpdateInternal(updates map[string]any, current *Environment)
 	if normalized == "" {
 		// Clearing the binding needs an agent target to fall back to.
 		apiURL, _ := updates["api_url"].(string)
-		if strings.TrimSpace(apiURL) == "" && strings.TrimSpace(current.ApiUrl) == "" {
+		if strings.TrimSpace(apiURL) == "" && strings.TrimSpace(current.ApiURL) == "" {
 			return invalidTargetErrorf("clearing the Docker host requires an API URL")
 		}
 		return nil

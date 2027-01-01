@@ -31,6 +31,10 @@ See [FORK.md](./FORK.md).
 
 **Contracts and clients.** Put shared API contracts in `types/`. Keep persistence models in the backend. When a response changes, check both the Svelte UI in `frontend/src/` and the Cobra commands in `cli/pkg/`. Keep CLI commands focused on input, API calls, and output.
 
+**Types package.** `just generate types` writes the TypeScript API types to `packages/types`, which ships as `@getarcaneapp/types`. Never edit them by hand.
+
+**UI package.** Shared components live in `packages/ui` and ship to plugins as `@getarcaneapp/ui`. Keep app stores, services, SvelteKit imports, and Paraglide out of it. Add text to `labels.ts` and map it in [ui-labels.ts](frontend/src/lib/config/ui-labels.ts).
+
 **Environments.** Check local, remote, and edge agent behavior. Local Docker is environment `"0"`. In a `load` function, call `await parent()` before reading `environmentStore` or requesting `/agents/{id}/...`. Redirect away from environment-specific detail pages when the environment changes.
 
 **Permissions.** Enforce access in backend middleware. Check UI navigation and action visibility separately. Use `PermissionSet.IsGlobalAdmin()` or `isGlobalAdmin` for global admin checks. Never infer access from a role ID.
@@ -38,7 +42,7 @@ See [FORK.md](./FORK.md).
 ## Code conventions
 
 - Follow the surrounding code and [lint rules](.golangci.yml). Use keyed Go literals and mark full mappings with `//exhaustruct:enforce`. Use `encoding/json/v2` and context-aware logging.
-- Keep Goose migrations in `backend/internal/database/migrations`. Use raw SQL, cover SQLite and Postgres, and test both directions in `database_test.go`.
+- Keep Goose migrations in `backend/internal/database/migrations`. Name the file `NNNNN_name.common.sql` when the SQL is the same on both databases, or add a `.sqlite.sql` and a `.postgres.sql` file when it differs. Test both directions in `database_test.go`.
 - Use ordinary jobs for single operations and `backend/internal/scheduler/flow` for multi-step, fan-out, or resumable work.
 - Use Svelte 5 runes, precise TypeScript, and existing `BaseAPIService` clients. Show the server's error message. Give streams and polling an inline unavailable state.
 - Use Paraglide for all visible text. Reuse existing keys or append new snake_case keys to [en.json](frontend/messages/en.json) only. Crowdin handles translations.

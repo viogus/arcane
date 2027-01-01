@@ -1,4 +1,8 @@
 <script lang="ts">
+	import type { GitRepository, GitRepositoryBody } from '@getarcaneapp/types';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
+	import * as Select from '@getarcaneapp/ui/select';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
@@ -6,13 +10,8 @@
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import SwitchWithLabel from '#lib/components/form/labeled-switch.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
-	import * as Select from '#lib/components/ui/select/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { gitCredentialsQuery } from '#lib/query/git-repositories.js';
-	import type { GitRepository } from '#lib/types/gitops.js';
-	import type { GitRepositoryCreate, GitRepositoryUpdate } from '#lib/types/ui/gitops.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
@@ -23,7 +22,7 @@
 		clearSshKey?: boolean;
 		clearSigningKey?: boolean;
 		repositoryToEdit: GitRepository | null;
-		onSubmit: (detail: { repository: GitRepositoryCreate | GitRepositoryUpdate; isEditMode: boolean }) => void;
+		onSubmit: (detail: { repository: GitRepositoryBody; isEditMode: boolean }) => void;
 		isLoading: boolean;
 	};
 
@@ -130,7 +129,7 @@
 		inputs.sshKey.error = null;
 	}
 
-	function repositoryFields(values: RepositoryForm, id = ''): GitRepositoryCreate {
+	function repositoryFields(values: RepositoryForm, id = ''): GitRepositoryBody {
 		const authType = values.authType;
 		return {
 			name: values.name,
@@ -154,7 +153,7 @@
 		if (credentialId && !saved) return;
 		const fields = repositoryFields(data, credentialId);
 		const payload = isEditMode
-			? changedFields(repositoryFields(formData, repositoryToEdit?.credentialId), fields)
+			? changedFields(repositoryFields(formData, repositoryToEdit?.credentialId ?? undefined), fields)
 			: fields;
 		if (payload.credentialId === '') payload.authType = fields.authType;
 		if (hasToken && clearToken) payload.token = '';
@@ -184,7 +183,7 @@
 	onOpenChange={handleOpenChange}
 	variant="sheet"
 	title={isEditMode ? m.git_repository_edit_title() : m.git_repository_add_title()}
-	description={isEditMode ? m.common_edit_description() : m.common_add_description()}
+	description={repositoryToEdit ? repositoryToEdit.name : m.add_git_repository_for_syncs()}
 	contentClass="sm:max-w-md"
 >
 	<form id="git-repository-form" onsubmit={preventDefault(handleSubmit)} class="grid gap-4 py-6">
@@ -396,9 +395,7 @@
 			submitForm="git-repository-form"
 			submitDisabled={isLoading || (!!credentialId && !saved)}
 			submitLoading={isLoading}
-			submitLabel={
-				isEditMode ? m.common_save_changes() : m.common_add_button({ resource: m.resource_repository_cap() })
-			}
+			submitLabel={isEditMode ? m.common_save_changes() : m.common_add()}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

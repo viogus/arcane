@@ -1,4 +1,4 @@
-import type { Action } from '#lib/components/arcane-button/index.js';
+import type { Action } from '@getarcaneapp/ui/arcane-button';
 
 export interface ConfirmDialogOptions {
 	title: string;
@@ -15,6 +15,7 @@ export interface ConfirmDialogOptions {
 		id: string;
 		label: string;
 		initialState?: boolean;
+		disabled?: boolean;
 	}>;
 }
 

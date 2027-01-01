@@ -25,21 +25,20 @@
 </script>
 
 <script lang="ts">
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import * as Select from '#lib/components/ui/select/index.js';
+	import type { Environment, Role, RoleAssignment } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Checkbox } from '@getarcaneapp/ui/checkbox';
+	import { Input } from '@getarcaneapp/ui/input';
+	import * as Select from '@getarcaneapp/ui/select';
+
 	import { CloseIcon } from '#lib/icons/index.js';
-	import type { Environment } from '#lib/types/environment.js';
 	import {
-		type ResourceScopeType,
-		type Role,
 		BUILT_IN_ROLE_ADMIN,
-		BUILT_IN_ROLE_EDITOR,
 		BUILT_IN_ROLE_DEPLOYER,
+		BUILT_IN_ROLE_EDITOR,
 		BUILT_IN_ROLE_VIEWER
-	} from '#lib/types/role.js';
+	} from '#lib/types/ui/role.js';
 	import {
 		buildGlobalEnvironmentOptions,
 		createRoleEnvironmentLabelers,
@@ -187,7 +186,7 @@
 
 	{#if assignments.length === 0}
 		<p class="py-4 text-center text-sm text-muted-foreground">
-			{m.users_role_assignments_description()}
+			{m.account_no_roles()}
 		</p>
 	{/if}
 
@@ -279,7 +278,7 @@
 								updateAssignment(index, { resourceType: undefined, resourceId: undefined });
 							} else {
 								updateAssignment(index, {
-									resourceType: v as ResourceScopeType,
+									resourceType: v as NonNullable<RoleAssignment['resourceType']>,
 									resourceId: assignment.resourceId ?? ''
 								});
 							}

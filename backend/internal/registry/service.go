@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/v2"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"reflect"
@@ -19,8 +21,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -40,7 +44,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
-	"gorm.io/gorm"
 
 	mobyRegistry "github.com/moby/moby/api/types/registry"
 	mobyClient "github.com/moby/moby/client"
@@ -88,12 +91,13 @@ type (
 		Username      string
 		Token         string
 		ServerAddress string
+		Insecure      bool
 	}
 
 	cachedEnabledRegistry struct {
 		credErr    error
 		credential *resolvedRegistryCredential
-		registry   ContainerRegistry
+		registry   database.ContainerRegistry
 		version    uint64
 	}
 
@@ -145,7 +149,7 @@ type (
 		cache                   *cache.Cache[string, string]
 		digestFailures          *cache.Cache[string, error]
 		configCache             *cache.Cache[string, *v1.ConfigFile]
-		enabledRegistries       *cache.Cache[struct{}, []cachedEnabledRegistry]
+		enabledRegistries       *cache.Cache[uint64, []cachedEnabledRegistry]
 		ecrCredentials          *cache.Cache[ecrCredentialCacheKey, resolvedRegistryCredential]
 		registryPings           *cache.Cache[string, *transport.Challenge]
 		authTransports          *cache.Cache[string, http.RoundTripper]
@@ -157,6 +161,7 @@ type (
 		browse                  *browse.Service
 		ecrRefreshGroup         singleflight.Group
 		configVersion           atomic.Uint64
+		syncMu                  sync.Mutex
 	}
 
 	ContainerRegistryServiceParams struct {
@@ -206,15 +211,13 @@ func NewContainerRegistryService(p ContainerRegistryServiceParams) *ContainerReg
 	rawHTTPClient := p.HTTPClient
 	if rawHTTPClient == nil {
 		rawHTTPClient = httpx.NewHTTPClient(httpx.ClientConfig{
-			TransportConfig: httpx.TransportConfig{
-				MaxIdleConnsPerHost: registryMaxIdleConnsPerHost,
-			},
-			Timeout: timeouts.DefaultRegistry,
+			MaxIdleConnsPerHost: registryMaxIdleConnsPerHost,
+			Timeout:             timeouts.DefaultRegistry,
 		})
 	}
 	// Trace a copy so the injected client keeps its raw transport.
 	distributionHTTPClient := &http.Client{
-		Transport:     otelhttp.NewTransport(rawHTTPClient.Transport),
+		Transport:     arcaneregistry.GuardedTransport{Inner: otelhttp.NewTransport(rawHTTPClient.Transport)},
 		CheckRedirect: rawHTTPClient.CheckRedirect,
 		Jar:           rawHTTPClient.Jar,
 		Timeout:       rawHTTPClient.Timeout,
@@ -258,7 +261,7 @@ func NewContainerRegistryService(p ContainerRegistryServiceParams) *ContainerReg
 			Capacity: registryConfigCacheCapacity,
 			TTL:      versionLabelCacheTTL,
 		},
-		enabledRegistries: &cache.Cache[struct{}, []cachedEnabledRegistry]{
+		enabledRegistries: &cache.Cache[uint64, []cachedEnabledRegistry]{
 			Capacity: 1,
 			TTL:      registryEnabledCacheTTL,
 		},
@@ -313,50 +316,67 @@ func NewContainerRegistryService(p ContainerRegistryServiceParams) *ContainerReg
 	return service
 }
 
-func (s *ContainerRegistryService) GetAllRegistries(ctx context.Context) ([]ContainerRegistry, error) {
-	var registries []ContainerRegistry
-	if err := s.db.WithContext(ctx).Find(&registries).Error; err != nil {
+func (s *ContainerRegistryService) GetAllRegistries(ctx context.Context) ([]database.ContainerRegistry, error) {
+	registries, err := s.db.ListAllContainerRegistries(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to get container registries: %w", err)
 	}
 	return registries, nil
 }
 
 func (s *ContainerRegistryService) GetRegistriesPaginated(ctx context.Context, params pagination.QueryParams) ([]types.ContainerRegistry, pagination.Response, error) {
-	var registries []ContainerRegistry
-	out, paginationResp, err := params.PaginateSortAndMapDB[ContainerRegistry, types.ContainerRegistry](
-		pagination.ApplyBooleanFilter(
-			pagination.ApplyBooleanFilter(
-				pagination.ApplyLikeSearch(s.db.WithContext(ctx).Model(&ContainerRegistry{}), params.Search, "url LIKE ? OR username LIKE ? OR COALESCE(description, '') LIKE ?"),
-				"enabled", params.Filters["enabled"],
-			),
-			"insecure", params.Filters["insecure"],
-		),
-		&registries,
-	)
+	search := kit.Ternary(strings.TrimSpace(params.Search) != "", new("%"+strings.TrimSpace(params.Search)+"%"), nil)
+	enabled := pagination.BooleanFilter(params.Filters["enabled"])
+	insecure := pagination.BooleanFilter(params.Filters["insecure"])
+
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		var err error
+		totalItems, err = s.db.CountContainerRegistries(ctx, database.CountContainerRegistriesParams{
+			Search:   search,
+			Enabled:  enabled,
+			Insecure: insecure,
+		})
+		if err != nil {
+			return nil, pagination.Response{}, fmt.Errorf("failed to list container registries: %w", err)
+		}
+	}
+	offset, limit := params.OffsetLimit()
+	registries, err := s.db.ListContainerRegistries(ctx, database.ListContainerRegistriesParams{
+		Search:    search,
+		Enabled:   enabled,
+		Insecure:  insecure,
+		SortDesc:  kit.Ternary(params.Order == pagination.SortDesc, params.Sort, ""),
+		SortAsc:   kit.Ternary(params.Order == pagination.SortDesc, "", params.Sort),
+		PageSize:  kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart: int64(offset),
+	})
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to list container registries: %w", err)
 	}
+	registries, paginationResp := pagination.Page(params.Params, registries, totalItems)
 
+	out := make([]types.ContainerRegistry, len(registries))
+	for i := range registries {
+		out[i] = toAPIRegistry(&registries[i])
+	}
 	return out, paginationResp, nil
 }
 
-func (s *ContainerRegistryService) GetRegistryByID(ctx context.Context, id string) (*ContainerRegistry, error) {
-	var registryRecord ContainerRegistry
-	if err := s.db.WithContext(ctx).Where("id = ?", id).First(&registryRecord).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, common.ErrContainerRegistryNotFound
-		}
+func (s *ContainerRegistryService) GetRegistryByID(ctx context.Context, id string) (*database.ContainerRegistry, error) {
+	registryRecord, err := s.db.GetContainerRegistry(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, common.ErrContainerRegistryNotFound
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to get container registry: %w", err)
 	}
 	return &registryRecord, nil
 }
 
-func (s *ContainerRegistryService) CreateRegistry(ctx context.Context, req types.ContainerRegistry, submitted map[string]bool) (*ContainerRegistry, error) {
+func (s *ContainerRegistryService) CreateRegistry(ctx context.Context, req types.ContainerRegistry, submitted map[string]bool) (*database.ContainerRegistry, error) {
 	if err := normalization.Normalize(&req); err != nil {
 		return nil, err
-	}
-	if strings.TrimSpace(req.URL) == "" {
-		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "url", Err: errors.New("registry URL is required")})
 	}
 	registryType, err := NormalizeRegistryType(req.RegistryType)
 	if err != nil {
@@ -399,8 +419,9 @@ func (s *ContainerRegistryService) CreateRegistry(ctx context.Context, req types
 		return nil, fmt.Errorf("failed to encrypt AWS secret access key: %w", err)
 	}
 
-	registryRecord := &ContainerRegistry{
-		URL:                req.URL,
+	registryRecord := &database.ContainerRegistry{
+		ID:                 uuid.New().String(),
+		URL:                cmp.Or(strings.TrimSpace(req.URL), arcaneregistry.DefaultRegistryDomain),
 		Username:           kit.Ternary(registryType == RegistryTypeECR, "", req.Username),
 		Token:              encryptedToken,
 		Description:        req.Description,
@@ -408,31 +429,65 @@ func (s *ContainerRegistryService) CreateRegistry(ctx context.Context, req types
 		Enabled:            kit.Ternary(submitted["enabled"], req.Enabled, true),
 		RegistryType:       registryType,
 		RepositoryNames:    repositoryNames,
-		AWSAccessKeyID:     kit.Ternary(registryType == RegistryTypeECR, req.AWSAccessKeyID, ""),
-		AWSSecretAccessKey: encryptedSecret,
-		AWSRegion:          kit.Ternary(registryType == RegistryTypeECR, req.AWSRegion, ""),
+		AWSAccessKeyID:     new(kit.Ternary(registryType == RegistryTypeECR, req.AWSAccessKeyID, "")),
+		AWSSecretAccessKey: &encryptedSecret,
+		AWSRegion:          new(kit.Ternary(registryType == RegistryTypeECR, req.AWSRegion, "")),
+		ECRToken:           new(""),
 		CreatedAt:          time.Now(),
-		UpdatedAt:          time.Now(),
+		UpdatedAt:          new(time.Now().UTC()),
 	}
-	if createRegistryErr := s.db.WithContext(ctx).Create(registryRecord).Error; createRegistryErr != nil {
+	if createRegistryErr := s.db.SaveContainerRegistry(ctx, database.SaveContainerRegistryParams(*registryRecord)); createRegistryErr != nil {
 		return nil, fmt.Errorf("failed to create registry: %w", createRegistryErr)
 	}
 	s.invalidateRegistryConfig()
 	return registryRecord, nil
 }
 
-func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string, req types.ContainerRegistry, submitted map[string]bool) (*ContainerRegistry, error) {
+func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string, req types.ContainerRegistry, submitted map[string]bool) (*database.ContainerRegistry, error) {
 	if err := normalization.Normalize(&req); err != nil {
 		return nil, err
-	}
-	if submitted["url"] && strings.TrimSpace(req.URL) == "" {
-		return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "url", Err: errors.New("registry URL is required")})
 	}
 	registryRecord, err := s.GetRegistryByID(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	updated, err := updateRegistry(ctx, s.db.Queries, registryRecord, req, submitted)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.InTx(ctx, func(tx *database.Queries) error {
+			current, currentErr := tx.GetContainerRegistryForUpdate(ctx, id)
+			if errors.Is(currentErr, sql.ErrNoRows) {
+				return common.ErrContainerRegistryNotFound
+			}
+			if currentErr != nil {
+				return fmt.Errorf("failed to get container registry: %w", currentErr)
+			}
+			if (submitted["username"] || req.Token != "" || req.AWSAccessKeyID != "" || req.AWSSecretAccessKey != "") &&
+				(current.URL != registryRecord.URL ||
+					current.RegistryType != registryRecord.RegistryType ||
+					current.Username != registryRecord.Username ||
+					current.Token != registryRecord.Token ||
+					kit.FromPtr(current.AWSAccessKeyID) != kit.FromPtr(registryRecord.AWSAccessKeyID) ||
+					kit.FromPtr(current.AWSSecretAccessKey) != kit.FromPtr(registryRecord.AWSSecretAccessKey)) {
+				return common.ErrContainerRegistryConflict
+			}
+			updated, currentErr = updateRegistry(ctx, tx, &current, req, submitted)
+			return currentErr
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateRegistryConfig()
+	return updated, nil
+}
 
+func updateRegistry(
+	ctx context.Context,
+	queries *database.Queries,
+	registryRecord *database.ContainerRegistry,
+	req types.ContainerRegistry,
+	submitted map[string]bool,
+) (*database.ContainerRegistry, error) {
 	if submitted["registryType"] {
 		nextType, typeErr := NormalizeRegistryType(req.RegistryType)
 		if typeErr != nil {
@@ -443,13 +498,14 @@ func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string
 		}
 	}
 
+	registryURL := kit.Ternary(submitted["url"], cmp.Or(strings.TrimSpace(req.URL), arcaneregistry.DefaultRegistryDomain), registryRecord.URL)
 	if targetErr := validation.ValidateCredentialTargetChange(
 		"registry URL",
 		registryRecord.URL,
-		kit.Ternary(submitted["url"], &req.URL, nil),
+		&registryURL,
 		normalizeRegistryServerAddress,
 		kit.Ternary(registryRecord.RegistryType == RegistryTypeECR,
-			map[string]bool{"awsAccessKeyId": registryRecord.AWSAccessKeyID != "", "awsSecretAccessKey": registryRecord.AWSSecretAccessKey != ""},
+			map[string]bool{"awsAccessKeyId": kit.FromPtr(registryRecord.AWSAccessKeyID) != "", "awsSecretAccessKey": kit.FromPtr(registryRecord.AWSSecretAccessKey) != ""},
 			map[string]bool{"token": registryRecord.Token != ""},
 		),
 		kit.Ternary(registryRecord.RegistryType == RegistryTypeECR,
@@ -465,10 +521,10 @@ func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string
 		return nil, err
 	}
 
-	awsAccessKeyID := kit.Ternary(submitted["awsAccessKeyId"], req.AWSAccessKeyID, registryRecord.AWSAccessKeyID)
+	awsAccessKeyID := kit.Ternary(submitted["awsAccessKeyId"], req.AWSAccessKeyID, kit.FromPtr(registryRecord.AWSAccessKeyID))
 	if registryRecord.RegistryType == RegistryTypeECR {
 		if endpointErr := validateECRRegistryEndpoint(
-			kit.Ternary(submitted["url"], req.URL, registryRecord.URL),
+			registryURL,
 			kit.Ternary(submitted["insecure"], req.Insecure, registryRecord.Insecure),
 		); endpointErr != nil {
 			return nil, endpointErr
@@ -476,11 +532,11 @@ func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string
 		if req.AWSSecretAccessKey != "" && strings.TrimSpace(awsAccessKeyID) == "" {
 			return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "awsAccessKeyId", Err: errors.New("AWS Access Key ID is required")})
 		}
-		if strings.TrimSpace(kit.Ternary(submitted["awsRegion"], req.AWSRegion, registryRecord.AWSRegion)) == "" {
+		if strings.TrimSpace(kit.Ternary(submitted["awsRegion"], req.AWSRegion, kit.FromPtr(registryRecord.AWSRegion))) == "" {
 			return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "awsRegion", Err: errors.New("AWS Region is required")})
 		}
 		if strings.TrimSpace(awsAccessKeyID) != "" &&
-			req.AWSSecretAccessKey == "" && registryRecord.AWSSecretAccessKey == "" {
+			req.AWSSecretAccessKey == "" && kit.FromPtr(registryRecord.AWSSecretAccessKey) == "" {
 			return nil, common.Classify(common.ErrValidation, &types.FieldError{Field: "awsSecretAccessKey", Err: errors.New("AWS Secret Access Key is required")})
 		}
 	} else if strings.TrimSpace(kit.Ternary(submitted["username"], req.Username, registryRecord.Username)) == "" {
@@ -500,9 +556,10 @@ func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string
 		return nil, fmt.Errorf("failed to encrypt AWS secret access key: %w", err)
 	}
 
-	updated := ContainerRegistry{ //exhaustruct:enforce
-		BaseModel:       registryRecord.BaseModel,
-		URL:             kit.Ternary(submitted["url"], req.URL, registryRecord.URL),
+	clearECRToken := registryRecord.RegistryType == RegistryTypeECR && (submitted["awsAccessKeyId"] || submitted["awsSecretAccessKey"] || submitted["awsRegion"])
+	updated := &database.ContainerRegistry{ //exhaustruct:enforce
+		ID:              registryRecord.ID,
+		URL:             registryURL,
 		Username:        kit.Ternary(registryRecord.RegistryType != RegistryTypeECR && submitted["username"], req.Username, registryRecord.Username),
 		Token:           cmp.Or(encryptedToken, registryRecord.Token),
 		Description:     kit.Ternary(submitted["description"], req.Description, registryRecord.Description),
@@ -510,40 +567,64 @@ func (s *ContainerRegistryService) UpdateRegistry(ctx context.Context, id string
 		Enabled:         kit.Ternary(submitted["enabled"], req.Enabled, registryRecord.Enabled),
 		RegistryType:    registryRecord.RegistryType,
 		RepositoryNames: kit.Ternary(submitted["repositoryNames"], repositoryNames, registryRecord.RepositoryNames),
-		AWSAccessKeyID:  kit.Ternary(registryRecord.RegistryType == RegistryTypeECR, awsAccessKeyID, registryRecord.AWSAccessKeyID),
+		AWSAccessKeyID:  new(kit.Ternary(registryRecord.RegistryType == RegistryTypeECR, awsAccessKeyID, kit.FromPtr(registryRecord.AWSAccessKeyID))),
 		// No static key: the default AWS credential chain applies, so drop any stored secret.
-		AWSSecretAccessKey: kit.Ternary(
+		AWSSecretAccessKey: new(kit.Ternary(
 			registryRecord.RegistryType == RegistryTypeECR && strings.TrimSpace(awsAccessKeyID) == "",
 			"",
-			cmp.Or(encryptedSecret, registryRecord.AWSSecretAccessKey),
-		),
-		AWSRegion: kit.Ternary(registryRecord.RegistryType == RegistryTypeECR && submitted["awsRegion"], req.AWSRegion, registryRecord.AWSRegion),
-		ECRToken: kit.Ternary(
-			registryRecord.RegistryType == RegistryTypeECR && (submitted["awsAccessKeyId"] || submitted["awsSecretAccessKey"] || submitted["awsRegion"]),
-			"",
-			registryRecord.ECRToken,
-		),
-		ECRTokenGeneratedAt: kit.Ternary(
-			registryRecord.RegistryType == RegistryTypeECR && (submitted["awsAccessKeyId"] || submitted["awsSecretAccessKey"] || submitted["awsRegion"]),
-			nil,
-			registryRecord.ECRTokenGeneratedAt,
-		),
-		CreatedAt: registryRecord.CreatedAt,
-		UpdatedAt: time.Now(),
+			cmp.Or(encryptedSecret, kit.FromPtr(registryRecord.AWSSecretAccessKey)),
+		)),
+		AWSRegion:           new(kit.Ternary(registryRecord.RegistryType == RegistryTypeECR && submitted["awsRegion"], req.AWSRegion, kit.FromPtr(registryRecord.AWSRegion))),
+		ECRToken:            kit.Ternary(clearECRToken, nil, registryRecord.ECRToken),
+		ECRTokenGeneratedAt: kit.Ternary(clearECRToken, nil, registryRecord.ECRTokenGeneratedAt),
+		CreatedAt:           registryRecord.CreatedAt,
+		UpdatedAt:           new(time.Now().UTC()),
 	}
-	if updateRegistryErr := s.db.WithContext(ctx).Save(&updated).Error; updateRegistryErr != nil {
-		return nil, fmt.Errorf("failed to update registry: %w", updateRegistryErr)
+	previousRepositoryNames, err := json.Marshal(registryRecord.RepositoryNames)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode repository names: %w", err)
 	}
-	s.invalidateRegistryConfig()
-	return &updated, nil
+	count, err := queries.UpdateContainerRegistry(ctx, database.UpdateContainerRegistryParams{ //exhaustruct:enforce
+		ID:                         updated.ID,
+		RegistryType:               updated.RegistryType,
+		URL:                        updated.URL,
+		Username:                   updated.Username,
+		Token:                      updated.Token,
+		Description:                updated.Description,
+		Insecure:                   updated.Insecure,
+		Enabled:                    updated.Enabled,
+		RepositoryNames:            updated.RepositoryNames,
+		AWSAccessKeyID:             updated.AWSAccessKeyID,
+		AWSSecretAccessKey:         updated.AWSSecretAccessKey,
+		AWSRegion:                  updated.AWSRegion,
+		ClearECRToken:              clearECRToken,
+		UpdatedAt:                  updated.UpdatedAt,
+		PreviousURL:                registryRecord.URL,
+		PreviousUsername:           registryRecord.Username,
+		PreviousToken:              registryRecord.Token,
+		PreviousDescription:        registryRecord.Description,
+		PreviousInsecure:           registryRecord.Insecure,
+		PreviousEnabled:            registryRecord.Enabled,
+		PreviousRepositoryNames:    string(previousRepositoryNames),
+		PreviousAWSAccessKeyID:     registryRecord.AWSAccessKeyID,
+		PreviousAWSSecretAccessKey: registryRecord.AWSSecretAccessKey,
+		PreviousAWSRegion:          registryRecord.AWSRegion,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to update registry: %w", err)
+	}
+	if count == 0 {
+		return nil, fmt.Errorf("failed to update registry: %w", sql.ErrNoRows)
+	}
+	return updated, nil
 }
 
 func (s *ContainerRegistryService) DeleteRegistry(ctx context.Context, id string) error {
-	result := s.db.WithContext(ctx).Where("id = ?", id).Delete(&ContainerRegistry{})
-	if result.Error != nil {
-		return fmt.Errorf("failed to delete container registry: %w", result.Error)
+	deleted, err := s.db.DeleteContainerRegistry(ctx, id)
+	if err != nil {
+		return fmt.Errorf("failed to delete container registry: %w", err)
 	}
-	if result.RowsAffected == 0 {
+	if deleted == 0 {
 		return common.ErrContainerRegistryNotFound
 	}
 	s.invalidateRegistryConfig()
@@ -562,10 +643,9 @@ func (s *ContainerRegistryService) invalidateRegistryConfig() {
 }
 
 func (s *ContainerRegistryService) loadEnabledRegistryEntries(ctx context.Context) ([]cachedEnabledRegistry, error) {
-	entries, _, err := s.enabledRegistries.GetOrLoad(struct{}{}, func(struct{}) ([]cachedEnabledRegistry, bool, error) {
-		version := s.configVersion.Load()
-		var registries []ContainerRegistry
-		if queryErr := s.db.WithContext(ctx).Where("enabled = ?", true).Find(&registries).Error; queryErr != nil {
+	entries, _, err := s.enabledRegistries.GetOrLoad(s.configVersion.Load(), func(version uint64) ([]cachedEnabledRegistry, bool, error) {
+		registries, queryErr := s.db.ListEnabledContainerRegistries(ctx)
+		if queryErr != nil {
 			return nil, false, fmt.Errorf("failed to get enabled container registries: %w", queryErr)
 		}
 		cached := make([]cachedEnabledRegistry, len(registries))
@@ -648,6 +728,35 @@ func (s *ContainerRegistryService) GetRegistryAuthsForImage(ctx context.Context,
 	}
 }
 
+func (s *ContainerRegistryService) AllowPlainHTTPForImage(ctx context.Context, imageRef string) context.Context {
+	entries, err := s.loadEnabledRegistryEntries(ctx)
+	if err != nil {
+		return ctx
+	}
+	candidates, err := arcaneregistry.MatchingForImage(imageRef, entries, func(entry cachedEnabledRegistry) string { return entry.registry.URL })
+	if err != nil {
+		return ctx
+	}
+	for _, candidate := range candidates {
+		if credential, credErr := s.resolveCachedCredential(ctx, candidate); credErr == nil && credential != nil {
+			return arcaneregistry.AllowPlainHTTP(ctx, credential.Insecure)
+		}
+	}
+	return arcaneregistry.AllowPlainHTTP(ctx, true)
+}
+
+func (s *ContainerRegistryService) IsInsecureHost(ctx context.Context, host string) bool {
+	entries, err := s.loadEnabledRegistryEntries(ctx)
+	if err != nil {
+		return false
+	}
+	entries = slices.DeleteFunc(slices.Clone(entries), func(entry cachedEnabledRegistry) bool {
+		entryHost, _ := arcaneregistry.SplitRegistryURL(entry.registry.URL)
+		return entryHost != host
+	})
+	return len(entries) > 0 && !slices.ContainsFunc(entries, func(entry cachedEnabledRegistry) bool { return !entry.registry.Insecure })
+}
+
 func (s *ContainerRegistryService) GetAllRegistryAuthConfigs(ctx context.Context) (map[string]mobyRegistry.AuthConfig, error) {
 	entries, err := s.loadEnabledRegistryEntries(ctx)
 	if err != nil {
@@ -712,7 +821,7 @@ func (s *ContainerRegistryService) GetRegistryPullUsage(ctx context.Context) (ty
 	return types.ContainerRegistryPullUsageResponse{Registries: results}, nil
 }
 
-func (s *ContainerRegistryService) buildRegistryPullUsage(ctx context.Context, reg ContainerRegistry, pullCounts map[string]string) types.ContainerRegistryPullUsage {
+func (s *ContainerRegistryService) buildRegistryPullUsage(ctx context.Context, reg database.ContainerRegistry, pullCounts map[string]string) types.ContainerRegistryPullUsage {
 	credential, credErr := func() (*resolvedRegistryCredential, error) {
 		if kitregistry.Normalize(reg.URL) != "docker.io" || !reg.Enabled || reg.RegistryType != RegistryTypeGeneric {
 			return nil, nil
@@ -862,7 +971,7 @@ func (s *ContainerRegistryService) getCachedRateLimit(ctx context.Context, regis
 	return &entry.RateLimit, entry.CheckedAt, true
 }
 
-func (s *ContainerRegistryService) TestRegistry(ctx context.Context, registryURL, username, token string) (testErr error) {
+func (s *ContainerRegistryService) TestRegistry(ctx context.Context, registryURL, username, token string, insecure bool) (testErr error) {
 	ctx, span := otel.Tracer(logging.InstrumentationName).Start(ctx, "registry.test_credentials", trace.WithAttributes(
 		attribute.String("arcane.registry.host", kitregistry.Normalize(registryURL)),
 	))
@@ -882,18 +991,52 @@ func (s *ContainerRegistryService) TestRegistry(ctx context.Context, registryURL
 		ServerAddress: normalizeRegistryServerAddress(registryURL),
 	})
 	if err != nil {
+		plainHTTP := strings.Contains(err.Error(), "server gave HTTP response to HTTPS client")
+		if plainHTTP && !insecure {
+			return arcaneregistry.ErrPlainHTTPPassword
+		}
+		if insecure && (plainHTTP || strings.Contains(err.Error(), "connection refused")) {
+			return s.testInsecureRegistry(ctx, registryURL, authn.AuthConfig{Username: strings.TrimSpace(username), Password: strings.TrimSpace(token)})
+		}
 		return fmt.Errorf("registry login failed: %w", err)
 	}
 
 	return nil
 }
 
-func (s *ContainerRegistryService) TestECRRegistry(ctx context.Context, reg *ContainerRegistry) error {
+func (s *ContainerRegistryService) testInsecureRegistry(ctx context.Context, registryURL string, credential authn.AuthConfig) error {
+	host, _ := arcaneregistry.SplitRegistryURL(registryURL)
+	reg, err := name.NewRegistry(host, name.StrictValidation, name.Insecure)
+	if err != nil {
+		return fmt.Errorf("invalid registry URL %q: %w", registryURL, err)
+	}
+	ctx, cancel := context.WithTimeout(arcaneregistry.AllowPlainHTTP(ctx, true), timeouts.DefaultRegistry)
+	defer cancel()
+	authorized, err := transport.NewWithContext(ctx, reg, authn.FromConfig(credential), s.baseRegistryTransport, nil)
+	if err != nil {
+		return fmt.Errorf("registry login failed: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reg.Scheme()+"://"+reg.RegistryStr()+"/v2/", http.NoBody)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Transport: authorized}).Do(req)
+	if err != nil {
+		return fmt.Errorf("registry login failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if statusErr := transport.CheckError(resp, http.StatusOK); statusErr != nil {
+		return fmt.Errorf("registry login failed: %w", statusErr)
+	}
+	return nil
+}
+
+func (s *ContainerRegistryService) TestECRRegistry(ctx context.Context, reg *database.ContainerRegistry) error {
 	ecrUser, ecrPass, err := s.GetOrRefreshECRToken(ctx, reg)
 	if err != nil {
 		return fmt.Errorf("failed to obtain ECR token: %w", err)
 	}
-	return s.TestRegistry(ctx, reg.URL, ecrUser, ecrPass)
+	return s.TestRegistry(ctx, reg.URL, ecrUser, ecrPass, false)
 }
 
 // WithFreshImageDigests makes ImageDigest calls under ctx read the registry instead of cached digests,
@@ -1128,6 +1271,8 @@ func classifyDigestError(err error) error {
 	_, isNetErr := errors.AsType[net.Error](err)
 	dnsErr, isDNSErr := errors.AsType[*net.DNSError](err)
 	switch {
+	case errors.Is(err, arcaneregistry.ErrPlainHTTPPassword):
+		return common.Classify(common.ErrBadRequest, arcaneregistry.ErrPlainHTTPPassword)
 	case strings.Contains(strings.ToLower(err.Error()), "tls handshake timeout"):
 		// Checked before the net.Error case so a joined daemon timeout is not reported as unavailable.
 		return common.Classify(common.ErrTimeout, err)
@@ -1214,7 +1359,7 @@ func registryOperationAcrossEndpoints[T any](
 		budget := kit.Ternary(hasDeadline, time.Until(deadline), timeouts.DefaultRegistry)
 		mirrorCtx, cancel := context.WithTimeout(ctx, budget/time.Duration(len(endpoints)-i))
 		// Mirrors are anonymous pull-through caches; never forward upstream credentials to a mirror host.
-		value, mirrorErr := fetch(mirrorCtx, mirror, nil)
+		value, mirrorErr := fetch(arcaneregistry.AllowPlainHTTP(mirrorCtx, true), mirror, nil)
 		cancel()
 		if mirrorErr == nil {
 			return value, &types.ContainerRegistryDigestResult{AuthMethod: "anonymous", AuthRegistry: registryHost}, nil
@@ -1362,6 +1507,10 @@ func registryOperationWithCredentials[T any](
 			Username:      strings.TrimSpace(cred.Username),
 			Token:         strings.TrimSpace(cred.Token),
 			ServerAddress: normalizeRegistryServerAddress(cred.URL),
+			Insecure: slices.ContainsFunc(entries, func(entry cachedEnabledRegistry) bool {
+				entryHost, entryNamespace := arcaneregistry.SplitRegistryURL(entry.registry.URL)
+				return entry.registry.Insecure && entryHost == host && entryNamespace == namespace
+			}),
 		}
 		allCandidates = append(allCandidates, registryCredentialCandidate{
 			external: &resolved,
@@ -1405,7 +1554,7 @@ func registryOperationWithCredentials[T any](
 		}
 
 		lastResult = &types.ContainerRegistryDigestResult{AuthMethod: "credential", AuthUsername: credential.Username, AuthRegistry: registryHost, UsedCredential: true}
-		value, fetchErr := fetch(ctx, credential)
+		value, fetchErr := fetch(arcaneregistry.AllowPlainHTTP(ctx, credential.Insecure), credential)
 		if fetchErr == nil {
 			return value, lastResult, nil
 		}
@@ -1425,7 +1574,7 @@ func registryOperationWithCredentials[T any](
 			"error", lastErr.Error())
 	}
 
-	value, err := fetch(ctx, nil)
+	value, err := fetch(arcaneregistry.AllowPlainHTTP(ctx, true), nil)
 	switch {
 	case err == nil:
 		return value, &types.ContainerRegistryDigestResult{AuthMethod: "anonymous", AuthRegistry: registryHost}, nil
@@ -1454,7 +1603,7 @@ func (k ecrCredentialCacheKey) refreshKey() string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *ContainerRegistryService) credentialForRegistry(ctx context.Context, reg *ContainerRegistry, version uint64) (*resolvedRegistryCredential, error) {
+func (s *ContainerRegistryService) credentialForRegistry(ctx context.Context, reg *database.ContainerRegistry, version uint64) (*resolvedRegistryCredential, error) {
 	if reg.RegistryType == RegistryTypeECR {
 		credential, err := s.ecrCredentialForRegistry(ctx, reg, version)
 		if err != nil {
@@ -1466,13 +1615,13 @@ func (s *ContainerRegistryService) credentialForRegistry(ctx context.Context, re
 	return decryptGenericRegistryCredential(reg)
 }
 
-func (s *ContainerRegistryService) ecrCredentialForRegistry(ctx context.Context, reg *ContainerRegistry, version uint64) (*resolvedRegistryCredential, error) {
+func (s *ContainerRegistryService) ecrCredentialForRegistry(ctx context.Context, reg *database.ContainerRegistry, version uint64) (*resolvedRegistryCredential, error) {
 	cacheKey := ecrCredentialCacheKey{ //exhaustruct:enforce
 		registryID:         reg.ID,
 		url:                reg.URL,
-		awsRegion:          reg.AWSRegion,
-		awsAccessKeyID:     reg.AWSAccessKeyID,
-		awsSecretAccessKey: reg.AWSSecretAccessKey,
+		awsRegion:          kit.FromPtr(reg.AWSRegion),
+		awsAccessKeyID:     kit.FromPtr(reg.AWSAccessKeyID),
+		awsSecretAccessKey: kit.FromPtr(reg.AWSSecretAccessKey),
 		version:            version,
 		insecure:           reg.Insecure,
 	}
@@ -1501,7 +1650,7 @@ func (s *ContainerRegistryService) ecrCredentialForRegistry(ctx context.Context,
 	return &credential, nil
 }
 
-func decryptGenericRegistryCredential(reg *ContainerRegistry) (*resolvedRegistryCredential, error) {
+func decryptGenericRegistryCredential(reg *database.ContainerRegistry) (*resolvedRegistryCredential, error) {
 	if strings.TrimSpace(reg.Username) == "" || reg.Token == "" {
 		return nil, nil
 	}
@@ -1517,6 +1666,7 @@ func decryptGenericRegistryCredential(reg *ContainerRegistry) (*resolvedRegistry
 		Username:      strings.TrimSpace(reg.Username),
 		Token:         strings.TrimSpace(token),
 		ServerAddress: normalizeRegistryServerAddress(reg.URL),
+		Insecure:      reg.Insecure,
 	}, nil
 }
 
@@ -1524,16 +1674,19 @@ func (s *ContainerRegistryService) SyncRegistries(ctx context.Context, syncItems
 	if err := normalization.Normalize(&syncItems); err != nil {
 		return err
 	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	defer s.invalidateRegistryConfig()
 	existingRegistries, err := s.GetAllRegistries(ctx)
 	if err != nil {
 		return err
 	}
-	existingMap := make(map[string]ContainerRegistry, len(existingRegistries))
+	existingMap := make(map[string]database.ContainerRegistry, len(existingRegistries))
 	for _, existing := range existingRegistries {
 		existingMap[existing.ID] = existing
 	}
 
+	var changed []database.SaveContainerRegistryParams
 	for _, item := range syncItems {
 		registryType, typeErr := NormalizeRegistryType(item.RegistryType)
 		if typeErr != nil {
@@ -1546,7 +1699,7 @@ func (s *ContainerRegistryService) SyncRegistries(ctx context.Context, syncItems
 		}
 
 		existing, exists := existingMap[item.ID]
-		credential := kit.Ternary(registryType == RegistryTypeGeneric, existing.Token, existing.AWSSecretAccessKey)
+		credential := kit.Ternary(registryType == RegistryTypeGeneric, existing.Token, kit.FromPtr(existing.AWSSecretAccessKey))
 		credentialChanged, applyErr := update.ApplyEncrypted(&credential, kit.Ternary(registryType == RegistryTypeGeneric, item.Token, item.AWSSecretAccessKey))
 		if applyErr != nil {
 			return fmt.Errorf("failed to apply credential for registry %s: %w", item.ID, applyErr)
@@ -1555,7 +1708,7 @@ func (s *ContainerRegistryService) SyncRegistries(ctx context.Context, syncItems
 		if exists && registryType == existing.RegistryType && !credentialChanged &&
 			kit.Ternary(registryType == RegistryTypeGeneric,
 				existing.Username == item.Username,
-				existing.AWSAccessKeyID == item.AWSAccessKeyID && existing.AWSRegion == item.AWSRegion,
+				kit.FromPtr(existing.AWSAccessKeyID) == item.AWSAccessKeyID && kit.FromPtr(existing.AWSRegion) == item.AWSRegion,
 			) &&
 			existing.URL == item.URL &&
 			kit.PointerToOption(existing.Description) == kit.PointerToOption(item.Description) &&
@@ -1565,46 +1718,51 @@ func (s *ContainerRegistryService) SyncRegistries(ctx context.Context, syncItems
 			continue
 		}
 
-		if syncErr := kit.Ternary(exists, s.db.WithContext(ctx).Save, s.db.WithContext(ctx).Create)(&ContainerRegistry{ //exhaustruct:enforce
-			BaseModel:          database.BaseModel{ID: item.ID, CreatedAt: existing.BaseModel.CreatedAt, UpdatedAt: existing.BaseModel.UpdatedAt},
-			URL:                item.URL,
-			Username:           kit.Ternary(registryType == RegistryTypeGeneric, item.Username, ""),
-			Token:              kit.Ternary(registryType == RegistryTypeGeneric, credential, ""),
-			Description:        item.Description,
-			Insecure:           item.Insecure,
-			Enabled:            item.Enabled,
-			RegistryType:       registryType,
-			RepositoryNames:    repositoryNames,
-			AWSAccessKeyID:     kit.Ternary(registryType == RegistryTypeGeneric, "", item.AWSAccessKeyID),
-			AWSSecretAccessKey: kit.Ternary(registryType == RegistryTypeGeneric, "", credential),
-			AWSRegion:          kit.Ternary(registryType == RegistryTypeGeneric, "", item.AWSRegion),
-			ECRToken: kit.Ternary(
-				registryType == RegistryTypeGeneric || credentialChanged || existing.AWSAccessKeyID != item.AWSAccessKeyID || existing.AWSRegion != item.AWSRegion,
-				"",
-				existing.ECRToken,
-			),
-			ECRTokenGeneratedAt: kit.Ternary(
-				registryType == RegistryTypeGeneric || credentialChanged || existing.AWSAccessKeyID != item.AWSAccessKeyID || existing.AWSRegion != item.AWSRegion,
-				nil,
-				existing.ECRTokenGeneratedAt,
-			),
-			CreatedAt: cmp.Or(existing.CreatedAt, time.Now()),
-			UpdatedAt: time.Now(),
-		}).Error; syncErr != nil {
-			return fmt.Errorf("failed to sync registry %s: %w", item.ID, syncErr)
+		changed = append(changed, database.SaveContainerRegistryParams{ //exhaustruct:enforce
+			ID:                  cmp.Or(item.ID, uuid.New().String()),
+			URL:                 item.URL,
+			Username:            kit.Ternary(registryType == RegistryTypeGeneric, item.Username, ""),
+			Token:               kit.Ternary(registryType == RegistryTypeGeneric, credential, ""),
+			Description:         item.Description,
+			Insecure:            item.Insecure,
+			Enabled:             item.Enabled,
+			RegistryType:        registryType,
+			RepositoryNames:     repositoryNames,
+			AWSAccessKeyID:      new(kit.Ternary(registryType == RegistryTypeGeneric, "", item.AWSAccessKeyID)),
+			AWSSecretAccessKey:  new(kit.Ternary(registryType == RegistryTypeGeneric, "", credential)),
+			AWSRegion:           new(kit.Ternary(registryType == RegistryTypeGeneric, "", item.AWSRegion)),
+			ECRToken:            new(""),
+			ECRTokenGeneratedAt: nil,
+			CreatedAt:           cmp.Or(existing.CreatedAt, time.Now()),
+			UpdatedAt:           new(time.Now().UTC()),
+		})
+	}
+
+	var removed []string
+	for id := range existingMap {
+		if !slices.ContainsFunc(syncItems, func(item types.ContainerRegistrySync) bool { return item.ID == id }) {
+			removed = append(removed, id)
 		}
 	}
 
-	for id := range existingMap {
-		if slices.ContainsFunc(syncItems, func(item types.ContainerRegistrySync) bool { return item.ID == id }) {
-			continue
+	apply := func(queries *database.Queries) error {
+		for _, record := range changed {
+			if syncErr := queries.SaveContainerRegistry(ctx, record); syncErr != nil {
+				return fmt.Errorf("failed to sync registry %s: %w", record.ID, syncErr)
+			}
 		}
-		// Already gone is the desired state for sync.
-		if deleteErr := s.DeleteRegistry(ctx, id); deleteErr != nil && !errors.Is(deleteErr, common.ErrNotFound) {
-			return deleteErr
+		for _, id := range removed {
+			// Already gone is the desired state for sync.
+			if _, deleteErr := queries.DeleteContainerRegistry(ctx, id); deleteErr != nil {
+				return fmt.Errorf("failed to delete container registry: %w", deleteErr)
+			}
 		}
+		return nil
 	}
-	return nil
+	if len(changed)+len(removed) < 2 {
+		return apply(s.db.Queries)
+	}
+	return s.db.InTx(ctx, apply)
 }
 
 func NormalizeRegistryType(value string) (string, error) {
@@ -1618,7 +1776,7 @@ func NormalizeRegistryType(value string) (string, error) {
 	}
 }
 
-// normalizeRepositoryNames returns a non-nil slice so GORM always serializes a JSON array.
+// normalizeRepositoryNames returns a non-nil slice so the database always stores a JSON array.
 func normalizeRepositoryNames(raw []string) (database.StringSlice, error) {
 	for _, name := range kit.Unique(kit.TrimNonEmpty(raw)) {
 		// A repository name is only a path, so placeholder domain and tag segments make it a full reference.
@@ -1637,13 +1795,13 @@ func normalizeRegistryServerAddress(registryURL string) string {
 	)
 }
 
-func (s *ContainerRegistryService) ListToolsImageVersions(ctx context.Context, host string) (types.ToolsImageVersions, error) {
-	image := volumes.ToolsImage{Registry: host}.Reference()
+func (s *ContainerRegistryService) ListToolsImageVersions(ctx context.Context, tools volumes.ToolsImage) (types.ToolsImageVersions, error) {
+	image := tools.Reference()
 	tags, err := s.ListImageTags(ctx, image, nil)
 	if err != nil {
 		return types.ToolsImageVersions{}, err
 	}
-	versions := slices.DeleteFunc(tags, func(tag string) bool { return !volumes.IsToolsVersion(tag) })
+	versions := slices.DeleteFunc(tags, func(tag string) bool { return !volumes.IsToolsVersion(tag) && !volumes.IsRusticVersion(tag) })
 	semver.Sort(versions)
 	slices.Reverse(versions)
 
@@ -1694,13 +1852,13 @@ func (s *ContainerRegistryService) ListImageTags(ctx context.Context, imageRef s
 	return tags, err
 }
 
-func (s *ContainerRegistryService) GetOrRefreshECRToken(ctx context.Context, reg *ContainerRegistry) (string, string, error) {
+func (s *ContainerRegistryService) GetOrRefreshECRToken(ctx context.Context, reg *database.ContainerRegistry) (string, string, error) {
 	cacheKey := ecrCredentialCacheKey{ //exhaustruct:enforce
 		registryID:         reg.ID,
 		url:                reg.URL,
-		awsRegion:          reg.AWSRegion,
-		awsAccessKeyID:     reg.AWSAccessKeyID,
-		awsSecretAccessKey: reg.AWSSecretAccessKey,
+		awsRegion:          kit.FromPtr(reg.AWSRegion),
+		awsAccessKeyID:     kit.FromPtr(reg.AWSAccessKeyID),
+		awsSecretAccessKey: kit.FromPtr(reg.AWSSecretAccessKey),
 		version:            s.configVersion.Load(),
 		insecure:           reg.Insecure,
 	}
@@ -1708,12 +1866,12 @@ func (s *ContainerRegistryService) GetOrRefreshECRToken(ctx context.Context, reg
 	return username, password, err
 }
 
-func (s *ContainerRegistryService) getOrRefreshECRToken(ctx context.Context, reg *ContainerRegistry, cacheKey ecrCredentialCacheKey) (string, string, time.Time, error) {
+func (s *ContainerRegistryService) getOrRefreshECRToken(ctx context.Context, reg *database.ContainerRegistry, cacheKey ecrCredentialCacheKey) (string, string, time.Time, error) {
 	if endpointErr := validateECRRegistryEndpoint(reg.URL, reg.Insecure); endpointErr != nil {
 		return "", "", time.Time{}, endpointErr
 	}
-	if reg.ECRTokenGeneratedAt != nil && time.Since(reg.ECRTokenGeneratedAt.UTC()) < ecrTokenTTL && reg.ECRToken != "" {
-		if decrypted, decErr := crypto.Decrypt(reg.ECRToken); decErr == nil && strings.TrimSpace(decrypted) != "" {
+	if reg.ECRTokenGeneratedAt != nil && time.Since(reg.ECRTokenGeneratedAt.UTC()) < ecrTokenTTL && kit.FromPtr(reg.ECRToken) != "" {
+		if decrypted, decErr := crypto.Decrypt(kit.FromPtr(reg.ECRToken)); decErr == nil && strings.TrimSpace(decrypted) != "" {
 			return "AWS", decrypted, reg.ECRTokenGeneratedAt.UTC(), nil
 		}
 	}
@@ -1725,18 +1883,18 @@ func (s *ContainerRegistryService) getOrRefreshECRToken(ctx context.Context, reg
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultRegistry)
 		defer cancel()
 		// Without a static access key, the default AWS credential chain applies (env, shared config, ECS task role, EC2 instance profile).
-		secretKey, decErr := crypto.Decrypt(kit.Ternary(strings.TrimSpace(reg.AWSAccessKeyID) != "", reg.AWSSecretAccessKey, ""))
+		secretKey, decErr := crypto.Decrypt(kit.Ternary(strings.TrimSpace(kit.FromPtr(reg.AWSAccessKeyID)) != "", kit.FromPtr(reg.AWSSecretAccessKey), ""))
 		if decErr != nil {
 			return nil, fmt.Errorf("failed to decrypt AWS secret key for registry %s: %w", reg.URL, decErr)
 		}
-		if strings.TrimSpace(reg.AWSAccessKeyID) != "" && strings.TrimSpace(secretKey) == "" {
+		if strings.TrimSpace(kit.FromPtr(reg.AWSAccessKeyID)) != "" && strings.TrimSpace(secretKey) == "" {
 			return nil, fmt.Errorf("AWS secret access key is empty for registry %s", reg.URL)
 		}
 
 		cfg, cfgErr := config.LoadDefaultConfig(refreshCtx,
-			config.WithRegion(reg.AWSRegion),
-			kit.Ternary(strings.TrimSpace(reg.AWSAccessKeyID) != "",
-				config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(reg.AWSAccessKeyID, strings.TrimSpace(secretKey), "")),
+			config.WithRegion(kit.FromPtr(reg.AWSRegion)),
+			kit.Ternary(strings.TrimSpace(kit.FromPtr(reg.AWSAccessKeyID)) != "",
+				config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(kit.FromPtr(reg.AWSAccessKeyID), strings.TrimSpace(secretKey), "")),
 				func(*config.LoadOptions) error { return nil },
 			),
 		)
@@ -1766,8 +1924,8 @@ func (s *ContainerRegistryService) getOrRefreshECRToken(ctx context.Context, reg
 			return nil, fmt.Errorf("failed to encrypt ECR token for registry %s: %w", reg.URL, encErr)
 		}
 		generatedAt := time.Now().UTC()
-		*reg = ContainerRegistry{ //exhaustruct:enforce
-			BaseModel:           reg.BaseModel,
+		*reg = database.ContainerRegistry{ //exhaustruct:enforce
+			ID:                  reg.ID,
 			URL:                 reg.URL,
 			Username:            reg.Username,
 			Token:               reg.Token,
@@ -1779,19 +1937,22 @@ func (s *ContainerRegistryService) getOrRefreshECRToken(ctx context.Context, reg
 			AWSAccessKeyID:      reg.AWSAccessKeyID,
 			AWSSecretAccessKey:  reg.AWSSecretAccessKey,
 			AWSRegion:           reg.AWSRegion,
-			ECRToken:            encryptedToken,
+			ECRToken:            &encryptedToken,
 			ECRTokenGeneratedAt: &generatedAt,
 			CreatedAt:           reg.CreatedAt,
 			UpdatedAt:           reg.UpdatedAt,
 		}
 		if reg.ID != "" {
-			if saveErr := s.db.WithContext(context.WithoutCancel(ctx)).Model(&ContainerRegistry{}).
-				Where("id = ? AND url = ? AND aws_region = ? AND aws_access_key_id = ? AND aws_secret_access_key = ?",
-					reg.ID, reg.URL, reg.AWSRegion, reg.AWSAccessKeyID, reg.AWSSecretAccessKey).
-				Updates(map[string]any{
-					"ecr_token":              reg.ECRToken,
-					"ecr_token_generated_at": *reg.ECRTokenGeneratedAt,
-				}).Error; saveErr != nil {
+			if saveErr := s.db.SetContainerRegistryECRToken(context.WithoutCancel(ctx), database.SetContainerRegistryECRTokenParams{ //exhaustruct:enforce
+				ID:                  reg.ID,
+				URL:                 reg.URL,
+				AWSRegion:           reg.AWSRegion,
+				AWSAccessKeyID:      reg.AWSAccessKeyID,
+				AWSSecretAccessKey:  reg.AWSSecretAccessKey,
+				ECRToken:            reg.ECRToken,
+				ECRTokenGeneratedAt: reg.ECRTokenGeneratedAt,
+				UpdatedAt:           new(time.Now().UTC()),
+			}); saveErr != nil {
 				// Non-fatal: the token is still usable for this call.
 				slog.WarnContext(ctx, "failed to persist ECR token to database", "registry", reg.URL, "error", saveErr)
 			}

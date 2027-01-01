@@ -1,10 +1,15 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { KubeGenerateRequest } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Checkbox } from '@getarcaneapp/ui/checkbox';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import CodePanel from '#lib/components/code-panel.svelte';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
@@ -12,17 +17,13 @@
 	import SearchableSelect from '#lib/components/form/searchable-select.svelte';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import EmptyState from '#lib/components/states/empty-state.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
 	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { ArrowLeftIcon, CloseIcon, LayersIcon, TerminalIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { podmanKubeGenerateSourcesQuery, podmanKubeNetworksQuery } from '#lib/query/podman.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { podmanService } from '#lib/services/podman-service.js';
-	import { type KubeGenerateType, PODMAN_KUBE_GENERATE_TYPES } from '#lib/types/podman.js';
+	import { PODMAN_KUBE_GENERATE_TYPES } from '#lib/types/ui/podman.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { templateBtnClass } from '#lib/utils/compose-flow.js';
@@ -45,7 +46,7 @@
 	let start = $state(true);
 	let replace = $state(false);
 	let generateOpen = $state(false);
-	let generateType = $state<KubeGenerateType>('pod');
+	let generateType = $state<NonNullable<KubeGenerateRequest['type']>>('pod');
 	let generateService = $state(false);
 	const loading = $state({ play: false, down: false, generate: false });
 
@@ -131,21 +132,30 @@
 			setLoadingState: (value) => (loading.play = value),
 			onSuccess: async (report) => {
 				if ((report.pods ?? []).some((pod) => (pod.containerErrors ?? []).length > 0)) {
-					toast.error(m.podman_kube_play_partial({ count: report.pods?.length ?? 0 }));
+					toast.error(
+						report.pods?.length === 1
+							? m.podman_kube_play_partial_one()
+							: m.podman_kube_play_partial({ count: report.pods?.length ?? 0 })
+					);
 				} else {
 					settledYaml = playYaml;
-					toast.success(m.podman_kube_play_success({ count: report.pods?.length ?? 0 }));
+					toast.success(
+						report.pods?.length === 1
+							? m.podman_kube_play_success_one()
+							: m.podman_kube_play_success({ count: report.pods?.length ?? 0 })
+					);
 				}
 				await invalidatePods(targetId);
 				if (targetId !== environmentId) return;
+				const podLines = (report.pods ?? []).flatMap((pod) => {
+					const id = pod.id.slice(0, 12);
+					const count = pod.containers?.length ?? 0;
+					const created =
+						count === 1 ? m.podman_kube_pod_created_one({ id }) : m.podman_kube_pod_created({ id, count });
+					return [created, ...(pod.containerErrors ?? [])];
+				});
 				updateSelection({
-					resultLines: [
-						...(report.pods ?? []).flatMap((pod) => [
-							m.podman_kube_pod_created({ id: pod.id.slice(0, 12), count: pod.containers?.length ?? 0 }),
-							...(pod.containerErrors ?? [])
-						]),
-						...(report.volumes ?? []).map((volume) => volume.name)
-					]
+					resultLines: [...podLines, ...(report.volumes ?? []).map((volume) => volume.name)]
 				});
 			}
 		});
@@ -172,7 +182,11 @@
 						message: m.podman_kube_down_failed(),
 						setLoadingState: (value) => (loading.down = value),
 						onSuccess: async (report) => {
-							toast.success(m.podman_kube_down_success({ count: report.rmReport?.length ?? 0 }));
+							toast.success(
+								report.rmReport?.length === 1
+									? m.podman_kube_down_success_one()
+									: m.podman_kube_down_success({ count: report.rmReport?.length ?? 0 })
+							);
 							await invalidatePods(targetId);
 							if (targetId !== environmentId) return;
 							updateSelection({
@@ -250,7 +264,9 @@
 
 <div class="flex h-full min-h-0 flex-col">
 	<div class="sticky top-0 mb-2 border-b">
-		<div class="mx-auto flex h-16 max-w-full items-center justify-between gap-4 px-6">
+		<div
+			class="mx-auto flex min-h-16 max-w-full flex-wrap items-center justify-between gap-x-4 gap-y-2 px-2 py-2 sm:px-6"
+		>
 			<div class="flex items-center gap-4">
 				<ArcaneButton
 					action="base"
@@ -263,12 +279,12 @@
 				<div class="hidden h-4 w-px bg-border sm:block"></div>
 				<div class="hidden items-center gap-2 sm:flex">
 					<LayersIcon class="size-4 text-muted-foreground" />
-					<h1 class="text-sm font-semibold">{m.podman_kube_title()}</h1>
+					<h1 class="text-2xl font-semibold">{m.podman_kube_title()}</h1>
 				</div>
 			</div>
 
 			{#if podmanEnvs.length > 0}
-				<div class="flex items-center gap-2">
+				<div class="flex flex-wrap items-center gap-2">
 					<EnvironmentDestinationSelect
 						bind:value={() => environmentId, (value) => (picked = value)}
 						permission="podman-kube:create"
@@ -374,7 +390,7 @@
 		<SelectWithLabel
 			id="kube-generate-type"
 			label={m.common_type()}
-			bind:value={() => generateType, (value) => (generateType = value as KubeGenerateType)}
+			bind:value={() => generateType, (value) => (generateType = value as NonNullable<KubeGenerateRequest['type']>)}
 			options={PODMAN_KUBE_GENERATE_TYPES.map((type) => ({ label: type, value: type }))}
 		/>
 		<LabeledSwitch id="kube-generate-service" label={m.podman_kube_generate_service()} bind:checked={generateService} />

@@ -16,17 +16,19 @@ all: js go proto
 js: frontend tests
     vp lint .
 
-# Type check and lint the frontend
+# Type check and lint the frontend and its UI package
 frontend:
+    vp -C packages/ui run check
+    vp -C packages/ui run lint
     vp -C frontend run check
     vp -C frontend run lint
 
 # Type check Playwright tests
 tests:
-    vp -C tests run check
+    vp -C packages/tests run check
 
 # Backend, CLI, and types modules
-go: backend cli types
+go: backend cli types windows
 
 backend:
     cd backend && golangci-lint run -c ../.golangci.yml ./...
@@ -36,6 +38,9 @@ cli:
 
 types:
     cd types && golangci-lint run -c ../.golangci.yml ./...
+
+windows:
+    cd backend && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet -tags exclude_frontend ./...
 
 # Agent tunnel protobuf definitions
 proto:

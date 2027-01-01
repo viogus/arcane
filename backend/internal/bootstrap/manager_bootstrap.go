@@ -181,12 +181,14 @@ func newRouter(p RouterParams) *echo.Echo {
 			"/api/auth/plugins",
 			"/api/auth/password",
 			"/api/auth/me/passkeys/reauth/password",
+			"/api/auth/me/mfa/totp/reauth",
 			"/api/auth/passkey/login/begin",
 			"/api/auth/passkey/login/finish",
 			"/api/auth/passkey/mobile/finish",
 			"/api/auth/passkey/mobile/exchange",
 			"/api/auth/mfa/passkey/begin",
 			"/api/auth/mfa/passkey/finish",
+			"/api/auth/mfa/totp",
 			"/api/auth/mfa/recovery",
 			"/api/oidc/callback",
 		}, 5, 5,
@@ -242,6 +244,7 @@ func newRouter(p RouterParams) *echo.Echo {
 		Matcher:       permissionMatcher,
 		Registry:      p.TunnelRegistry,
 		CheckOrigin:   httpx.ValidateWebSocketOrigin(p.Config.GetAppURL()),
+		OwnsUpgrade:   p.HandlerDeps.System.Service().ManagesAgentUpgrade,
 	})
 	apiGroup.Use(middleware.NewEnvironmentScopeMiddleware(func(ctx context.Context, id string) (types.EnvironmentRef, error) {
 		env, err := p.HandlerDeps.EnvironmentService.GetEnvironmentByIDCached(ctx, id)
@@ -343,7 +346,7 @@ func initializeManagerStartupState(p initializeManagerStartupStateParams) error 
 	if err := p.Role.ReconcileEnvOidcMappings(p.AppCtx, p.Config.OidcRoleMappings); err != nil {
 		slog.ErrorContext(p.AppCtx, "Failed to reconcile ARCANE_OIDC_ROLE_MAPPINGS", "error", err)
 	}
-	if err := p.Role.AssertGlobalAdminExists(p.AppCtx, p.DB.WithContext(p.AppCtx)); err != nil {
+	if err := p.Role.AssertGlobalAdminExists(p.AppCtx, p.DB.Queries); err != nil {
 		slog.ErrorContext(p.AppCtx, "RBAC global admin guard failed", "error", err)
 	}
 	return nil

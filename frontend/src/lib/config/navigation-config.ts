@@ -1,5 +1,6 @@
 import { resolve } from '$app/paths';
 import type { ResolvedPathname } from '$app/types';
+import type { FeatureDisabledError, PermissionsManifest, PluginInfo, PodmanStatus, User } from '@getarcaneapp/types';
 import type { Component } from 'svelte';
 import type { SVGAttributes } from 'svelte/elements';
 
@@ -44,11 +45,6 @@ import {
 import { m } from '#lib/paraglide/messages.js';
 import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 import { featureStore } from '#lib/stores/features.store.svelte.js';
-import type { FeatureID } from '#lib/types/features.js';
-import type { PluginInfo } from '#lib/types/plugin.js';
-import type { PodmanStatus } from '#lib/types/podman.js';
-import type { PermissionsManifest } from '#lib/types/role.js';
-import type { User } from '#lib/types/user.js';
 import { canReachShownAccessSurface, userHasAnyAccess } from '#lib/utils/auth.js';
 import type { ShortcutKey } from '#lib/utils/navigation.js';
 
@@ -59,7 +55,7 @@ export type NavigationItem = {
 	shortcut?: ShortcutKey[];
 	items?: NavigationItem[];
 	accessSurfaceId?: string;
-	requiredFeature?: FeatureID;
+	requiredFeature?: FeatureDisabledError['feature'];
 	/** Highlight only on this exact page, not on pages below it. */
 	exact?: boolean;
 };
@@ -209,27 +205,37 @@ const createNavigationItems = (): NavigationSections => ({
 	],
 	swarmItems: [
 		{
-			title: 'Services',
+			title: m.services(),
 			url: resolve('/(app)/swarm/services'),
 			icon: ContainersIcon,
 			accessSurfaceId: 'route.swarm.services'
 		},
-		{ title: 'Nodes', url: resolve('/(app)/swarm/nodes'), icon: UsersIcon, accessSurfaceId: 'route.swarm.nodes' },
-		{ title: 'Tasks', url: resolve('/(app)/swarm/tasks'), icon: JobsIcon, accessSurfaceId: 'route.swarm.tasks' },
-		{ title: 'Stacks', url: resolve('/(app)/swarm/stacks'), icon: LayersIcon, accessSurfaceId: 'route.swarm.stacks' },
+		{ title: m.nodes(), url: resolve('/(app)/swarm/nodes'), icon: UsersIcon, accessSurfaceId: 'route.swarm.nodes' },
+		{ title: m.tasks(), url: resolve('/(app)/swarm/tasks'), icon: JobsIcon, accessSurfaceId: 'route.swarm.tasks' },
 		{
-			title: 'Cluster',
+			title: m.swarm_stacks_title(),
+			url: resolve('/(app)/swarm/stacks'),
+			icon: LayersIcon,
+			accessSurfaceId: 'route.swarm.stacks'
+		},
+		{
+			title: m.cluster(),
 			url: resolve('/(app)/swarm/cluster'),
 			icon: SettingsIcon,
 			accessSurfaceId: 'route.swarm.cluster'
 		},
 		{
-			title: 'Configs',
+			title: m.swarm_configs_title(),
 			url: resolve('/(app)/swarm/configs'),
 			icon: TemplateIcon,
 			accessSurfaceId: 'route.swarm.configs'
 		},
-		{ title: 'Secrets', url: resolve('/(app)/swarm/secrets'), icon: LockIcon, accessSurfaceId: 'route.swarm.secrets' }
+		{
+			title: m.swarm_secrets_title(),
+			url: resolve('/(app)/swarm/secrets'),
+			icon: LockIcon,
+			accessSurfaceId: 'route.swarm.secrets'
+		}
 	],
 	podmanItems: [
 		{
@@ -463,7 +469,7 @@ export function filterByPermissions(
 	return out;
 }
 
-function hasShownFeature(feature: FeatureID): boolean {
+function hasShownFeature(feature: FeatureDisabledError['feature']): boolean {
 	return environmentStore.shown.some((env) => featureStore.isEnabled(feature, env.id));
 }
 

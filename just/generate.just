@@ -11,3 +11,12 @@ list:
 proto:
     {{ just_executable() }} lint proto
     cd {{ tunnel_proto_dir }} && ../.bin/buf generate
+
+# Database queries from backend/internal/database/queries
+queries:
+    cd backend && {{ sqlc }} generate
+
+# Frontend types from the backend API schemas
+[arg('check', long, value='--check')]
+types check='':
+    CGO_ENABLED=0 go run -tags exclude_frontend ./backend/cmd openapi -f typescript {{ if check != '' { '| diff -u packages/types/src/api.d.ts -' } else { '-o packages/types/src/api.d.ts' } }}

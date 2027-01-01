@@ -18,6 +18,7 @@ import (
 	"kit.getarcane.app/acfs"
 
 	"getarcane.dev/arcane/v3/internal/common"
+	"getarcane.dev/arcane/v3/internal/database"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/types/v3"
 )
@@ -61,6 +62,9 @@ func (f *progressFeed) finish(message string) {
 	defer f.mu.Unlock()
 	if !f.active {
 		return
+	}
+	if message == "" {
+		f.percent, f.toVersion = 100, f.fromVersion
 	}
 	f.broadcastLocked(types.UpgradeProgressEventDone, f.percent, message)
 	f.active = false
@@ -209,17 +213,17 @@ func readProgressStream(r io.Reader, deliver func(types.UpgradeProgressEvent) bo
 	return scanner.Err()
 }
 
-func seedUpgradeResults(requested []string, manager UpgradeJobResult, remotes []remoteAgent) (UpgradeJobResults, error) {
+func seedUpgradeResults(requested []string, manager types.UpgradeJobResult, remotes []remoteAgent) (database.UpgradeJobResults, error) {
 	wanted := func(id string) bool {
 		return len(requested) == 0 || slices.Contains(requested, id)
 	}
-	results := make(UpgradeJobResults, 0, len(remotes)+1)
+	results := make(database.UpgradeJobResults, 0, len(remotes)+1)
 	if wanted(environmentInternal.LocalEnvironmentID) {
 		results = append(results, manager)
 	}
 	for _, remote := range remotes {
 		if wanted(remote.ID) {
-			results = append(results, UpgradeJobResult{
+			results = append(results, types.UpgradeJobResult{
 				EnvironmentID:   remote.ID,
 				EnvironmentName: remote.Name,
 				Status:          UpgradeResultStatusPending,
@@ -227,15 +231,15 @@ func seedUpgradeResults(requested []string, manager UpgradeJobResult, remotes []
 		}
 	}
 	unknown := slices.DeleteFunc(slices.Clone(requested), func(id string) bool {
-		return slices.ContainsFunc(results, func(r UpgradeJobResult) bool {
+		return slices.ContainsFunc(results, func(r types.UpgradeJobResult) bool {
 			return r.EnvironmentID == id
 		})
 	})
 	if len(unknown) > 0 {
-		return nil, common.Classify(common.ErrValidation, fmt.Errorf("unknown or disabled environments: %s", strings.Join(unknown, ", ")))
+		return nil, common.Classify(common.ErrValidation, fmt.Errorf("unknown or disabled agents: %s", strings.Join(unknown, ", ")))
 	}
 	if len(results) == 0 {
-		return nil, common.Classify(common.ErrValidation, errors.New("no environments to upgrade"))
+		return nil, common.Classify(common.ErrValidation, errors.New("no agents to upgrade"))
 	}
 	return results, nil
 }

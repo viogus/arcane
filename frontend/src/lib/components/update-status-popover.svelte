@@ -1,9 +1,8 @@
 <script lang="ts">
+	import * as ArcaneTooltip from '@getarcaneapp/ui/arcane-tooltip';
+	import { IsMobile } from '@getarcaneapp/ui/hooks/is-mobile';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import type { Snippet } from 'svelte';
-
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
-	import { IsMobile } from '#lib/hooks/is-mobile.svelte.js';
-	import { cn } from '#lib/utils.js';
 
 	type TooltipSide = 'top' | 'right' | 'bottom' | 'left';
 
@@ -49,15 +48,18 @@
 	<ArcaneTooltip.Content
 		side={isNarrow.current ? 'bottom' : side}
 		variant="panel"
+		arrowClasses="invisible"
 		class={cn(
-			'max-h-(--bits-floating-available-height) overflow-y-auto',
+			'flex max-h-(--bits-floating-available-height) flex-col',
 			contentWidth === 'sm' && 'max-w-55',
 			contentWidth === 'md' && 'max-w-60',
 			contentWidth === 'lg' && 'max-w-70',
-			contentWidth === 'xl' && 'max-w-80'
+			contentWidth === 'xl' && 'w-80'
 		)}
 		data-open={open ? 'true' : 'false'}
 	>
-		{@render content()}
+		<div class="max-h-112 overflow-y-auto">
+			{@render content()}
+		</div>
 	</ArcaneTooltip.Content>
 </ArcaneTooltip.Root>

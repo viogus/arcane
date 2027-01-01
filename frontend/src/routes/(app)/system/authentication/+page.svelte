@@ -1,19 +1,19 @@
 <script lang="ts">
+	import type { Settings } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { Switch } from '@getarcaneapp/ui/switch';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { InfoIcon } from '#lib/icons/index.js';
 	import { SettingsPageLayout } from '#lib/layouts/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
-	import type { Settings } from '#lib/types/settings.js';
 	import { createSettingsForm } from '#lib/utils/settings-form.js';
 
 	import type { PageProps } from './$types';
@@ -44,14 +44,14 @@
 	const activeTab = $derived(urlTab.value);
 	const isFormTab = $derived(formTabs.includes(activeTab));
 
-	const currentSettings = $derived<Settings>(settingsStore.current || data.settings!);
+	const currentSettings = $derived((settingsStore.current || data.settings) as Settings);
 	const isReadOnly = $derived(settingsStore.readOnly);
 	const isOidcLocked = $derived(settingsStore.isLocked('oidcEnabled'));
 	const isLdapLocked = $derived(settingsStore.isLocked('ldapEnabled'));
 	const isAutoLoginEnabled = $derived(data.autoLoginEnabled);
 
 	function readFormValues(): AuthenticationFormValues {
-		const source = settingsStore.current || data.settings!;
+		const source = currentSettings;
 		return {
 			authLocalEnabled: source.authLocalEnabled,
 			authSessionTimeout: source.authSessionTimeout,
@@ -71,6 +71,7 @@
 			oidcIssuerUrl: source.oidcIssuerUrl,
 			oidcScopes: source.oidcScopes,
 			oidcGroupsClaim: source.oidcGroupsClaim,
+			oidcPictureClaim: source.oidcPictureClaim,
 			oidcProviderName: source.oidcProviderName,
 			oidcProviderLogoUrl: source.oidcProviderLogoUrl,
 			ldapEnabled: source.ldapEnabled,

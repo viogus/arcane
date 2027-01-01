@@ -1,9 +1,9 @@
+import type { EnvironmentRef } from '@getarcaneapp/types';
 import { queryOptions } from '@tanstack/svelte-query';
 
 import { queryKeys } from '#lib/query/query-keys.js';
 import { buildWorkspaceService } from '#lib/services/build-workspace-service.js';
 import { imageService } from '#lib/services/image-service.js';
-import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
 import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 import { parseImageRef } from '#lib/utils/docker.js';
 import { environmentRows, fetchAcrossEnvironments, sumAcrossEnvironments } from '#lib/utils/environments.js';
@@ -15,9 +15,12 @@ export function imageListQuery(
 ) {
 	return queryOptions({
 		queryKey: queryKeys.images.list(scope, requestOptions),
-		queryFn: () =>
-			fetchAcrossEnvironments(environments, requestOptions, (id, request, config) =>
-				imageService.getImagesForEnvironment(id, request, config)
+		queryFn: (context) =>
+			fetchAcrossEnvironments(
+				environments,
+				requestOptions,
+				(id, request, config) => imageService.getImagesForEnvironment(id, request, config),
+				context
 			)
 	});
 }
@@ -30,7 +33,9 @@ export function imageUsageCountsQuery(scope: string, environments: EnvironmentRe
 				imagesInuse: 0,
 				imagesUnused: 0,
 				totalImages: 0,
-				totalImageSize: 0
+				totalImageSize: 0,
+				hardenedEndingSoon: 0,
+				hardenedEndOfLife: 0
 			})
 	});
 }
@@ -46,7 +51,8 @@ async function fetchUpdaterOverview(environments: EnvironmentRef[], days: number
 			trend: [],
 			topContainers: [],
 			topProjects: [],
-			recent: []
+			recent: [],
+			failures: []
 		}
 	);
 	return {
@@ -84,9 +90,12 @@ export function imageBuildListQuery(
 ) {
 	return queryOptions({
 		queryKey: queryKeys.images.buildsList(scope, requestOptions),
-		queryFn: () =>
-			fetchAcrossEnvironments(environments, requestOptions, (id, request, config) =>
-				imageService.getImageBuilds(request, id, config)
+		queryFn: (context) =>
+			fetchAcrossEnvironments(
+				environments,
+				requestOptions,
+				(id, request, config) => imageService.getImageBuilds(request, id, config),
+				context
 			)
 	});
 }

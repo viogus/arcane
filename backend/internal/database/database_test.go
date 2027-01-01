@@ -15,7 +15,6 @@ import (
 	"github.com/go-openapi/testify/v2/assert"
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/pressly/goose/v3"
-	"gorm.io/gorm"
 
 	"getarcane.dev/arcane/v3/internal/database/migrations"
 	"getarcane.dev/arcane/v3/pkg/authz"
@@ -29,7 +28,7 @@ func sqliteMigrationVersions(t *testing.T) []int64 {
 	db, err := stdsql.Open("sqlite", ":memory:")
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
-	provider, err := goose.NewProvider(goose.DialectSQLite3, db, nil)
+	provider, err := goose.NewProvider(goose.DialectSQLite3, db, migrations.SQLite)
 	require.NoError(t, err)
 	versions := []int64{}
 	for _, source := range provider.ListSources() {
@@ -1304,11 +1303,9 @@ func TestInitialize_RecordsGooseVersionOnFreshSQLite(t *testing.T) {
 
 	for _, phase := range []string{"fresh", "reopened"} {
 		t.Run(phase+" pool enforces foreign keys", func(t *testing.T) {
-			sqlDB, poolErr := db.DB.DB()
-			require.NoError(t, poolErr)
 			connections := make([]*stdsql.Conn, 0, sqliteWriteConns)
 			for range sqliteWriteConns {
-				conn, connErr := sqlDB.Conn(ctx)
+				conn, connErr := db.Writer.Conn(ctx)
 				require.NoError(t, connErr)
 				connections = append(connections, conn)
 				t.Cleanup(func() { require.NoError(t, conn.Close()) })
@@ -1322,9 +1319,9 @@ func TestInitialize_RecordsGooseVersionOnFreshSQLite(t *testing.T) {
 				require.ErrorContains(t, insertErr, "FOREIGN KEY constraint failed")
 			}
 		})
-		require.NoError(t, db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		require.NoError(t, db.InTx(ctx, func(tx *Queries) error {
 			var queryOnly int
-			require.NoError(t, tx.Raw("PRAGMA query_only").Scan(&queryOnly).Error)
+			require.NoError(t, tx.db.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly))
 			require.Equal(t, 1, queryOnly, "read-only transactions must use the deferred reader pool")
 			return nil
 		}, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead, ReadOnly: true}))
@@ -1345,7 +1342,7 @@ func TestInitialize_RecordsGooseVersionOnFreshSQLite(t *testing.T) {
 			cascadeDB, cascadeErr := Initialize(ctx, "file:"+filepath.Join(t.TempDir(), "cascade.db"), MigrationOptions{})
 			require.NoError(t, cascadeErr)
 			t.Cleanup(func() { require.NoError(t, cascadeDB.Close()) })
-			require.NoError(t, cascadeDB.Exec(`
+			_, cascadeErr = cascadeDB.Writer.ExecContext(ctx, `
 				INSERT INTO users (id, username, password_hash, roles) VALUES
 					('target', 'target', 'unused', '[]'), ('other', 'other', 'unused', '[]');
 				INSERT INTO roles (id, name) VALUES ('target', 'Target'), ('other', 'Other');
@@ -1364,28 +1361,30 @@ func TestInitialize_RecordsGooseVersionOnFreshSQLite(t *testing.T) {
 					('system', 'system', 'containers:read', NULL);
 				INSERT INTO oidc_role_mappings (id, claim_value, role_id, environment_id) VALUES
 					('target', 'target', 'target', 'target'), ('other', 'other', 'other', 'other');
-			`).Error)
-			require.NoError(t, cascadeDB.Table(parent).Where("id = ?", "target").Delete(nil).Error)
+			`)
+			require.NoError(t, cascadeErr)
+			_, cascadeErr = cascadeDB.Writer.ExecContext(ctx, "DELETE FROM "+parent+" WHERE id = 'target'")
+			require.NoError(t, cascadeErr)
 			for _, table := range []string{
 				"users", "api_keys", "environments", "roles",
 				"user_role_assignments", "api_key_permissions", "oidc_role_mappings",
 			} {
 				var count int64
-				require.NoError(t, cascadeDB.Table(table).Where("id = ?", "other").Count(&count).Error)
+				require.NoError(t, cascadeDB.Writer.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE id = ?", "other").Scan(&count))
 				require.EqualValues(t, 1, count, table)
 			}
 			for _, table := range deletedTables {
 				var count int64
-				require.NoError(t, cascadeDB.Table(table).Where("id = ?", "target").Count(&count).Error)
+				require.NoError(t, cascadeDB.Writer.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE id = ?", "target").Scan(&count))
 				require.Zero(t, count, table)
 			}
 			for _, table := range []string{"api_keys", "api_key_permissions"} {
 				var count int64
-				require.NoError(t, cascadeDB.Table(table).Where("id = ?", "system").Count(&count).Error)
+				require.NoError(t, cascadeDB.Writer.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE id = ?", "system").Scan(&count))
 				require.EqualValues(t, 1, count, table)
 			}
 			var violations int
-			require.NoError(t, cascadeDB.Raw(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&violations).Error)
+			require.NoError(t, cascadeDB.Writer.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&violations))
 			require.Zero(t, violations)
 		})
 	}
@@ -1932,6 +1931,27 @@ func sqliteQueryPlan(t *testing.T, rawDB *stdsql.DB, query string, args ...any) 
 	return strings.Join(steps, "\n")
 }
 
+func TestMigration00155_BackupDestinationTypesUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 154)
+	rawDB.SetMaxOpenConns(1)
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO s3_destinations (id, name, bucket, region, access_key_id, secret_access_key, use_ssl, force_path_style, created_at)
+		VALUES ('d', 'offsite', 'arcane', 'eu', 'key', 'secret', true, false, CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 155))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM s3_destinations WHERE id = 'd' AND type = 's3' AND host_key = ''`).Scan(&count))
+	require.Equal(t, 1, count)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO s3_destinations (id, name, type, bucket, region, access_key_id, secret_access_key, use_ssl, force_path_style, created_at)
+		VALUES ('n', 'nas', 'sftp', '', '', 'backup', 'secret', false, false, CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 154))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM s3_destinations`).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('s3_destinations') WHERE name IN ('type', 'host_key')`).Scan(&count))
+	assert.Zero(t, count)
+}
+
 func TestMigration00154_DropUnusedIndexesUpDown(t *testing.T) {
 	ctx := t.Context()
 	rawDB := migratedSQLiteDB(t, 153)
@@ -1963,6 +1983,78 @@ func TestMigration00154_DropUnusedIndexesUpDown(t *testing.T) {
 	var restored string
 	require.NoError(t, rawDB.QueryRowContext(ctx, definitions).Scan(&restored))
 	assert.Equal(t, before, restored)
+}
+
+func TestMigration00158_GitOpsDiscoverUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 158)
+	rawDB.SetMaxOpenConns(1)
+
+	const columns = `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name IN ('parent_sync_id', 'discover_path', 'discover_include', 'discover_exclude', 'discover_prune')`
+	const index = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_gitops_syncs_parent_sync_id'`
+
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, columns).Scan(&count))
+	assert.Equal(t, 5, count)
+	require.NoError(t, rawDB.QueryRowContext(ctx, index).Scan(&count))
+	assert.Equal(t, 1, count)
+
+	// Deleting a discovery sync detaches its stacks, and a deleted one cannot gain more.
+	_, err := rawDB.ExecContext(ctx, `
+		PRAGMA foreign_keys = ON;
+		INSERT INTO git_repositories (id, name, url, auth_type) VALUES ('repo', 'repo', 'https://git.example.com/repo.git', 'none');
+		INSERT INTO environments (id, name, api_url, status, enabled) VALUES ('env', 'env', 'http://env', 'online', true);
+		INSERT INTO gitops_syncs (id, name, environment_id, repository_id, branch, compose_path, project_name) VALUES ('parent', 'parent', 'env', 'repo', 'main', '', '');
+		INSERT INTO gitops_syncs (id, name, environment_id, repository_id, branch, compose_path, project_name, parent_sync_id)
+			VALUES ('child', 'child', 'env', 'repo', 'main', 'a/compose.yaml', 'a', 'parent');
+		DELETE FROM gitops_syncs WHERE id = 'parent';`)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM gitops_syncs WHERE id = 'child' AND parent_sync_id IS NULL`).Scan(&count))
+	assert.Equal(t, 1, count)
+	_, err = rawDB.ExecContext(ctx, `UPDATE gitops_syncs SET parent_sync_id = 'parent' WHERE id = 'child'`)
+	require.ErrorContains(t, err, "FOREIGN KEY constraint failed")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 157))
+	require.NoError(t, rawDB.QueryRowContext(ctx, columns).Scan(&count))
+	assert.Zero(t, count)
+	require.NoError(t, rawDB.QueryRowContext(ctx, index).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00157_TOTPCredentialsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 157)
+	rawDB.SetMaxOpenConns(1)
+	_, err := rawDB.ExecContext(ctx, `
+		INSERT INTO users (id, username, password_hash, passkey_mfa_enabled) VALUES ('app', 'app', '', true);
+		INSERT INTO totp_credentials (user_id, secret, last_used_step, created_at, updated_at) VALUES ('app', 's', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`)
+	require.NoError(t, err)
+
+	err = migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 156)
+	require.ErrorContains(t, err, "turn_authenticator_mfa_off_before_downgrading")
+	var mfaEnabled bool
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT passkey_mfa_enabled FROM users JOIN totp_credentials ON user_id = id`).Scan(&mfaEnabled))
+	assert.True(t, mfaEnabled)
+
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM totp_credentials`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 156))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = 'totp_credentials'`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00156_ProviderRefreshIntervalUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 156)
+	rawDB.SetMaxOpenConns(1)
+	const column = `SELECT COUNT(*) FROM pragma_table_info('providers') WHERE name = 'refresh_interval'`
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Equal(t, 1, count)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 155))
+	require.NoError(t, rawDB.QueryRowContext(ctx, column).Scan(&count))
+	assert.Zero(t, count)
 }
 
 func TestMigration00153_GitOpsAppliedEnvContentUpDown(t *testing.T) {

@@ -1,29 +1,29 @@
 <script lang="ts">
 	import { goto, refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as Breadcrumb from '@getarcaneapp/ui/breadcrumb';
+	import { Checkbox } from '@getarcaneapp/ui/checkbox';
+	import { CopyButton } from '@getarcaneapp/ui/copy-button';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
+	import * as InputGroup from '@getarcaneapp/ui/input-group';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { onDestroy } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import type { ActionButton } from '#lib/components/action-button-group/types.js';
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as Breadcrumb from '#lib/components/ui/breadcrumb/index.js';
-	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import * as InputGroup from '#lib/components/ui/input-group/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import { AlertIcon, ArrowRightIcon, RegistryIcon, SearchIcon, TagIcon, TrashIcon } from '#lib/icons/index.js';
 	import { ResourceDetailLayout } from '#lib/layouts/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { containerRegistryService } from '#lib/services/container-registry-service.js';
 	import type { ContainerRegistryRepositoryTagRow } from '#lib/types/ui/containerregistry.js';
-	import { cn } from '#lib/utils.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
 	import { hasShownPermission } from '#lib/utils/environments.js';
@@ -158,18 +158,30 @@
 			return !digest || ids.findIndex((other) => digestByTag.get(other) === digest) === index;
 		});
 
+		const title =
+			ids.length === 1
+				? m.common_delete_title({ resource: m.tag() })
+				: m.registries_delete_tags_selected_title({ count: ids.length });
+		const success =
+			ids.length === 1
+				? m.common_delete_success({ resource: m.tag() })
+				: m.registries_bulk_delete_tags_success({ count: ids.length });
+		const failure =
+			ids.length === 1
+				? m.common_delete_failed({ resource: m.tag() })
+				: m.registries_bulk_delete_tags_failed({ count: ids.length });
 		bulkConfirmAndRun({
 			ids: tagsToDelete,
-			title: m.registries_delete_tags_selected_title({ count: ids.length }),
+			title,
 			message: m.registries_delete_tags_selected_message(),
 			confirmLabel: m.common_delete(),
 			destructive: true,
 			run: (tag) => containerRegistryService.deleteTag(registry.id, repository, tag),
 			messages: {
-				success: () => m.registries_bulk_delete_tags_success({ count: ids.length }),
+				success: () => success,
 				partial: (success, total, failed) =>
 					m.common_bulk_delete_partial({ success, total, failed, resource: m.common_tags() }),
-				failure: () => m.registries_bulk_delete_tags_failed({ count: ids.length })
+				failure: () => failure
 			},
 			setLoading: (loading) => (bulkDeleting = loading),
 			onComplete: async ({ success }) => {

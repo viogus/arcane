@@ -54,6 +54,7 @@ type (
 		Kind     string
 		Filename string
 		Target   string
+		Source   string
 	}
 
 	budgetWriter struct {
@@ -428,6 +429,7 @@ func (s *UploadService) WriteSession(ctx context.Context, opts WriteSessionOptio
 		Kind:           opts.Kind,
 		Filename:       filename,
 		Target:         opts.Target,
+		Source:         opts.Source,
 		Size:           info.Size(),
 		ChunkSize:      types.UploadDefaultChunkSize,
 		TotalChunks:    totalChunks,

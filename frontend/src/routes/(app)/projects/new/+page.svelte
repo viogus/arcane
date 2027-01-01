@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { ProjectTag } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Switch } from '@getarcaneapp/ui/switch';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import CodePanel from '#lib/components/code-panel.svelte';
 	import ComposeCreateMenu from '#lib/components/compose-create-menu.svelte';
 	import ComposeFileEditorPanel from '#lib/components/compose-file-editor-panel.svelte';
@@ -18,7 +20,6 @@
 	import ProjectDirectorySelect from '#lib/components/form/project-directory-select.svelte';
 	import ProjectTagEditor from '#lib/components/project-tag-editor.svelte';
 	import ResizableSplit from '#lib/components/resizable-split.svelte';
-	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { WorkspaceDraftState } from '#lib/components/workspace-editor/workspace-draft-state.svelte.js';
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
@@ -29,7 +30,6 @@
 	import { projectTagsQuery } from '#lib/query/projects.js';
 	import { containerService } from '#lib/services/container-service.js';
 	import { projectService } from '#lib/services/project-service.js';
-	import type { ProjectTag } from '#lib/types/project.js';
 	import { activityToastOptions, extractActivityId } from '#lib/utils/activity-toast.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -222,15 +222,17 @@
 
 	async function handleSubmit() {
 		if (sourceContainerIds.length > 0 && canDeleteContainers) {
+			const single = sourceContainerIds.length === 1;
+			const removeLabel = single ? m.remove_original_containers_one() : m.remove_original_containers();
 			openConfirmDialog({
 				title: m.compose_create_project(),
-				message: m.convert_create_message(),
+				message: single ? m.convert_create_message_one() : m.convert_create_message(),
 				confirm: {
 					label: m.compose_create_project(),
 					button: 'create',
 					action: (checkboxStates) => handleCreateProject(!!checkboxStates['removeOriginals'])
 				},
-				checkboxes: [{ id: 'removeOriginals', label: m.remove_original_containers() }]
+				checkboxes: [{ id: 'removeOriginals', label: removeLabel }]
 			});
 			return;
 		}
@@ -432,8 +434,10 @@
 
 <div class="flex h-full min-h-0 flex-col">
 	<div class="sticky top-0 mb-2 border-b">
-		<div class="mx-auto flex h-16 max-w-full items-center justify-between gap-4 px-6">
-			<div class="flex items-center gap-4">
+		<div
+			class="mx-auto flex min-h-16 max-w-full flex-wrap items-center justify-between gap-x-4 gap-y-2 px-2 py-2 sm:px-6"
+		>
+			<div class="flex min-w-0 items-center gap-4">
 				<ArcaneButton
 					action="base"
 					tone="ghost"
@@ -443,13 +447,13 @@
 					customLabel={m.common_back()}
 				/>
 				<div class="hidden h-4 w-px bg-border sm:block"></div>
-				<div class="hidden items-center gap-3 sm:flex">
+				<div class="hidden min-w-0 flex-wrap items-center gap-x-3 sm:flex">
 					{@render projectNameField('inline')}
 					<ProjectTagEditor bind:tags={newProjectTags} availableTags={availableProjectTags} canEdit={!ui.saving} />
 				</div>
 			</div>
 
-			<div class="flex items-center gap-2">
+			<div class="flex flex-wrap items-center gap-2">
 				<div class="mr-2 flex items-center gap-2">
 					<label
 						for="new-project-layout-mode-toggle"
@@ -474,7 +478,6 @@
 					showCreateButton={canCreateProject}
 					createDisabled={!projectValidation.success || hasEditorErrors || createMenuBusy}
 					createLoading={ui.saving}
-					createLabel={m.compose_create_project()}
 					createLoadingLabel={m.common_action_creating()}
 					createShortcut={['mod', 's']}
 					onCreate={() => handleSubmit()}

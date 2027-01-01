@@ -3,6 +3,7 @@ package image
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/danielgtaylor/huma/v2"
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 
@@ -70,6 +70,8 @@ type (
 		Label         string `query:"label" doc:"Filter by label key or key=value"`
 		Start         int    `query:"start" default:"0" doc:"Start index for pagination"`
 		Limit         int    `query:"limit" default:"20" doc:"Number of items per page"`
+
+		IncludeInternal bool `query:"includeInternal" default:"false" doc:"Include internal images"`
 	}
 
 	GetImageInput struct {
@@ -81,6 +83,12 @@ type (
 		EnvironmentID string `path:"id" doc:"Environment ID"`
 		ImageName     string `path:"name" doc:"Image ID or image reference"`
 		Body          types.ImageTagRequest
+	}
+
+	UntagImageInput struct {
+		EnvironmentID string `path:"id" doc:"Environment ID"`
+		ImageID       string `path:"name" doc:"Full image ID"`
+		Reference     string `query:"reference" required:"true" doc:"Tag to remove, exactly as listed in the image's repoTags"`
 	}
 
 	GetImageHistoryInput struct {
@@ -171,7 +179,7 @@ func (h *ImageHandler) ListImages(ctx context.Context, input *ListImagesInput) (
 		return &ListImagesOutput{Body: body}, nil
 	}
 
-	images, paginationResp, err := h.imageService.ListImagesPaginated(ctx, params)
+	images, paginationResp, err := h.imageService.ListImagesPaginated(ctx, params, input.IncludeInternal)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to list images: " + err.Error())
 	}
@@ -234,6 +242,22 @@ func (h *ImageHandler) TagImage(ctx context.Context, input *TagImageInput) (*han
 	}
 
 	return handlerutil.MessageOutput("Image tagged successfully", ""), nil
+}
+
+func (h *ImageHandler) UntagImage(ctx context.Context, input *UntagImageInput) (*handlerutil.Out[types.MessageResponse], error) {
+	if err := h.imageService.CheckImageAccess(ctx, input.EnvironmentID, authz.PermImagesTag, input.ImageID); err != nil {
+		return nil, err
+	}
+	user, err := handlerutil.RequireUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if untagErr := h.imageService.UntagImage(ctx, input.ImageID, input.Reference, *user); untagErr != nil {
+		return nil, huma.NewError(common.ToAPIError(common.ClassifyDockerError(untagErr)).HTTPStatus(), untagErr.Error())
+	}
+
+	return handlerutil.MessageOutput("Image tag removed successfully", ""), nil
 }
 
 func (h *ImageHandler) GetImageHistory(ctx context.Context, input *GetImageHistoryInput) (*handlerutil.Out[[]types.ImageHistoryItem], error) {
@@ -439,7 +463,7 @@ func (h *ImageHandler) BuildImage(ctx context.Context, input *BuildImageInput) (
 
 func (h *ImageHandler) ListImageBuilds(ctx context.Context, input *ListImageBuildsInput) (*handlerutil.Page[types.ImageBuildRecord], error) {
 	if input.EnvironmentID == "" {
-		return nil, huma.Error400BadRequest("Environment ID is required")
+		return nil, huma.Error400BadRequest("Agent ID is required")
 	}
 
 	params := handlerutil.PaginationParams(input.Start, input.Limit, input.Sort, input.Order, input.Search)
@@ -481,7 +505,7 @@ func (h *ImageHandler) GetImageBuild(ctx context.Context, input *GetImageBuildIn
 		return nil, huma.Error403Forbidden("permission denied: " + authz.PermImagesRead)
 	}
 	if input.EnvironmentID == "" {
-		return nil, huma.Error400BadRequest("Environment ID is required")
+		return nil, huma.Error400BadRequest("Agent ID is required")
 	}
 
 	if input.BuildID == "" {
@@ -490,7 +514,7 @@ func (h *ImageHandler) GetImageBuild(ctx context.Context, input *GetImageBuildIn
 
 	buildRecord, err := h.buildService.GetImageBuildByID(ctx, input.EnvironmentID, input.BuildID)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, huma.Error404NotFound("build not found")
 		}
 		return nil, huma.Error500InternalServerError("Failed to retrieve build history: " + err.Error())
@@ -562,7 +586,7 @@ func (h *ImageHandler) GetImageUsageCounts(ctx context.Context, input *types.Env
 		return nil, huma.Error403Forbidden("permission denied: " + authz.PermImagesList)
 	}
 
-	_, counts, err := h.dockerService.GetAllImages(ctx)
+	_, counts, err := h.dockerService.GetAllImages(ctx, true)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to get image usage counts: " + err.Error())
 	}

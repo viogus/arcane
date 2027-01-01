@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -14,25 +15,30 @@ import (
 	"time"
 
 	"github.com/go-openapi/testify/v2/require"
-	"github.com/libtnb/sqlite"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
 
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/sys/crypto"
 	"kit.getarcane.app/updater"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
+	databaseTesting "getarcane.dev/arcane/v3/internal/database/testing"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
+	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
 	versionInternal "getarcane.dev/arcane/v3/internal/version"
 	"getarcane.dev/arcane/v3/pkg/agent"
+	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/types/v3"
 )
 
@@ -54,7 +60,7 @@ func TestUpgradeJobAgentFailureStatus(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
-		want UpgradeResultStatus
+		want string
 	}{
 		{"tunnel request timed out", tunnelTimeout, UpgradeResultStatusFailed},
 		{"request canceled mid-flight", fmt.Errorf("tunnel request failed: %w", context.Canceled), UpgradeResultStatusFailed},
@@ -70,29 +76,141 @@ func TestUpgradeJobAgentFailureStatus(t *testing.T) {
 }
 
 func TestSwarmSelfUpgrade(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method != http.MethodGet:
-			t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		case strings.HasSuffix(r.URL.Path, "/containers/json"):
-			_, _ = io.WriteString(w, "[]")
-		default:
-			_, _ = io.WriteString(w, `{"Id":"arcane","Config":{"Labels":{"com.getarcaneapp.arcane":"true","com.docker.swarm.service.id":"svc"}}}`)
-		}
-	}))
-	defer server.Close()
-	client, err := mobyClient.New(mobyClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")), mobyClient.WithAPIVersion("1.47"))
-	require.NoError(t, err)
-	s := &Service{dockerService: newSettingsDockerService(t, client)}
+	t.Setenv("ARCANE_IN_CONTAINER", "true")
+	const image = "ghcr.io/getarcaneapp/arcane:latest"
+	oldImage := image + "@sha256:" + strings.Repeat("a", 64)
+	newDigest := "sha256:" + strings.Repeat("b", 64)
+	earlierStatus := `{"State":"paused","StartedAt":"2026-01-01T00:00:00Z","Message":"earlier update"}`
+	tests := []struct {
+		name           string
+		role           string
+		registryDigest string
+		updateStatus   string
+		wantErr        string
+		wantUpdate     string
+		agentEnabled   bool
+		wantAvailable  bool
+	}{
+		{name: "worker node refuses", role: "worker", wantErr: "docker service update"},
+		{
+			name:           "unchanged digest is up to date",
+			role:           "manager",
+			registryDigest: strings.TrimPrefix(oldImage, image+"@"),
+			wantAvailable:  true,
+		},
+		{
+			name:          "unresolvable image leaves the service alone",
+			role:          "manager",
+			wantErr:       "could not resolve " + image,
+			wantAvailable: true,
+		},
+		{
+			name:         "agent without the Swarm permission is refused",
+			role:         "manager",
+			wantErr:      authz.PermSwarmServicesUpdate,
+			agentEnabled: true,
+		},
+		{
+			name:           "new digest that Swarm rolls back fails",
+			role:           "manager",
+			registryDigest: newDigest,
+			updateStatus:   `{"State":"rollback_completed","StartedAt":"2026-01-02T00:00:00Z","Message":"rollback completed"}`,
+			wantErr:        "rollback_completed",
+			wantUpdate:     image + "@" + newDigest,
+			wantAvailable:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			updated, updateStatus := "", earlierStatus
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/services/svc/update"):
+					var spec struct {
+						TaskTemplate struct {
+							ContainerSpec struct{ Image string }
+						}
+					}
+					if err := json.UnmarshalRead(r.Body, &spec); err != nil {
+						t.Errorf("decode service update: %v", err)
+					}
+					updated, updateStatus = spec.TaskTemplate.ContainerSpec.Image, tt.updateStatus
+					_, _ = io.WriteString(w, "{}")
+				case strings.HasSuffix(r.URL.Path, "/_ping"):
+					w.Header().Set("Swarm", "active/"+tt.role)
+				case r.Method != http.MethodGet:
+					t.Errorf("unexpected Docker request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				case strings.HasSuffix(r.URL.Path, "/containers/json"):
+					_, _ = io.WriteString(w, "[]")
+				case strings.HasSuffix(r.URL.Path, "/info"):
+					_, _ = io.WriteString(w, "{}")
+				case strings.HasSuffix(r.URL.Path, "/distribution/"+image+"/json"):
+					if tt.registryDigest == "" {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, tt.registryDigest)
+				case strings.Contains(r.URL.Path, "/distribution/"):
+					// The Docker client's own lookup of the pinned image fails: the digest must still be sent.
+					w.WriteHeader(http.StatusInternalServerError)
+				case strings.HasSuffix(r.URL.Path, "/services/svc"):
+					_, _ = fmt.Fprintf(w, `{"ID":"svc","Version":{"Index":7},"Spec":{"Name":"arcane","TaskTemplate":{"ContainerSpec":{"Image":%q}}},"UpdateStatus":%s}`, oldImage, updateStatus)
+				default:
+					_, _ = fmt.Fprintf(w, `{"Id":"arcane","Config":{"Image":%q,"Labels":{"com.getarcaneapp.arcane":"true","com.docker.swarm.service.id":"svc"}}}`, oldImage)
+				}
+			}))
+			defer server.Close()
+			client, err := mobyClient.New(mobyClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")), mobyClient.WithAPIVersion("1.47"))
+			require.NoError(t, err)
 
-	available, err := s.CanUpgrade(t.Context())
-	require.False(t, available)
-	require.ErrorContains(t, err, "docker service update")
+			db := databaseTesting.New(t)
+			settings, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
+				Ctx:    t.Context(),
+				DB:     db,
+				Config: &config.Config{},
+				Env:    settingsInternal.Env{},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, settings.Stop(context.WithoutCancel(t.Context()))) })
+			require.NoError(t, settings.UpdateSetting(t.Context(), "updateCheckEnabled", "false"))
+			dockerService := newSettingsDockerService(t, client)
+			registryService := registryInternal.NewContainerRegistryService(registryInternal.ContainerRegistryServiceParams{
+				DB:           db,
+				DockerClient: func(context.Context) (registryInternal.RegistryDaemonClient, error) { return client, nil },
+			})
+			s := NewService(ServiceParams{
+				AgentEnabled:    tt.agentEnabled,
+				DockerService:   dockerService,
+				VersionService:  versionInternal.NewVersionService(versionInternal.VersionServiceParams{AppVersion: "v1.0.0", DockerService: dockerService, SettingsService: settings}),
+				EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
+				RegistryService: registryService,
+				SwarmService:    swarmInternal.NewSwarmService(swarmInternal.SwarmServiceParams{DockerService: dockerService, RegistryService: registryService}),
+			})
 
-	_, err = s.TriggerUpgradeViaCLI(t.Context(), types.Actor{}, updater.SelfUpdateTarget{ContainerID: "arcane"})
-	require.ErrorIs(t, err, common.ErrConflict)
+			available, err := s.CanUpgrade(t.Context(), types.LocalDockerEnvironmentID)
+			permissions := authz.NewPermissionSet()
+			permissions.AddGlobal(authz.PermSystemUpgrade)
+			triggerCtx := context.WithValue(t.Context(), middleware.ContextKeyUserPermissions, permissions)
+			id, triggerErr := s.TriggerUpgradeViaCLI(triggerCtx, types.Actor{}, updater.SelfUpdateTarget{ContainerID: "arcane"})
+			require.Empty(t, id)
+			require.Equal(t, tt.wantUpdate, updated)
+			if tt.wantErr == "" {
+				require.NoError(t, triggerErr)
+			} else {
+				require.ErrorContains(t, triggerErr, tt.wantErr)
+			}
+			require.Equal(t, tt.wantAvailable, available)
+			if tt.wantAvailable {
+				require.NoError(t, err)
+				return
+			}
+			wantKind := kit.Ternary(tt.agentEnabled, common.ErrForbidden, common.ErrConflict)
+			require.ErrorIs(t, err, wantKind)
+			require.ErrorIs(t, triggerErr, wantKind)
+		})
+	}
 }
 
 // A blank-target self-upgrade resolves its image from the version check (#3687).
@@ -216,14 +334,7 @@ func TestResolveSelfUpgradeTargetImage(t *testing.T) {
 	}
 	for _, tt := range composeTests {
 		t.Run(tt.name, func(t *testing.T) {
-			gormDB, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-			require.NoError(t, err)
-			sqlDB, err := gormDB.DB()
-			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(1)
-			t.Cleanup(func() { _ = sqlDB.Close() })
-			db := &database.DB{DB: gormDB}
-			require.NoError(t, db.AutoMigrate(&projectInternal.Project{}, &projectInternal.ProjectRevision{}, &settingsInternal.SettingVariable{}))
+			db := databaseTesting.New(t)
 			directory := t.TempDir()
 			t.Setenv("ARCANE_PROJECTS_DIRECTORY", directory)
 			settingsEnv, err := settingsInternal.LoadEnv()
@@ -243,7 +354,7 @@ func TestResolveSelfUpgradeTargetImage(t *testing.T) {
 				for name, content := range tt.files {
 					require.NoError(t, os.WriteFile(filepath.Join(projectPath, name), []byte(content), 0o600))
 				}
-				require.NoError(t, db.Create(&projectInternal.Project{ID: "project-arcane", Name: "arcane", Path: projectPath}).Error)
+				require.NoError(t, db.CreateProject(t.Context(), database.CreateProjectParams{ID: "project-arcane", Name: "arcane", Path: projectPath}))
 			}
 			svc := NewService(ServiceParams{
 				DB: db,
@@ -281,8 +392,10 @@ func TestResolveSelfUpgradeTargetImage(t *testing.T) {
 func TestUpgradeJobResolveResumeAction(t *testing.T) {
 	now := time.Now()
 
-	newJob := func(createdAt time.Time, versionAtStart, digestAtStart string) *UpgradeJob {
-		job := &UpgradeJob{
+	newJob := func(createdAt time.Time, versionAtStart, digestAtStart string) *database.UpgradeJob {
+		job := &database.UpgradeJob{
+			ID:                    "job",
+			CreatedAt:             time.Now().UTC(),
 			ManagerVersionAtStart: versionAtStart,
 			ManagerDigestAtStart:  digestAtStart,
 		}
@@ -292,7 +405,7 @@ func TestUpgradeJobResolveResumeAction(t *testing.T) {
 
 	tests := []struct {
 		name           string
-		job            *UpgradeJob
+		job            *database.UpgradeJob
 		currentVersion string
 		currentDigest  string
 		wantStale      bool
@@ -328,7 +441,7 @@ func TestUpgradeJobResolveResumeAction(t *testing.T) {
 		},
 		{
 			name: "unchanged but already on target means force-update succeeded",
-			job: func() *UpgradeJob {
+			job: func() *database.UpgradeJob {
 				job := newJob(now.Add(-5*time.Minute), "1.0.0", "sha256:a")
 				job.ManagerTargetVersion = "v1.0.0"
 				return job
@@ -354,38 +467,32 @@ func TestUpgradeJobResolveResumeAction(t *testing.T) {
 
 func TestUpgradeJobFailedJobMarksUnfinishedResultsFailed(t *testing.T) {
 	ctx := t.Context()
-	gormDB, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := gormDB.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-
-	db := &database.DB{DB: gormDB}
-	require.NoError(t, db.AutoMigrate(&UpgradeJob{}, &eventInternal.Event{}))
+	db := databaseTesting.New(t)
 
 	svc := NewService(ServiceParams{
 		DB:           db,
 		EventService: eventInternal.NewEventService(db, &config.Config{}, nil),
 	})
-	job := &UpgradeJob{
-		Status:   UpgradeJobStatusRunning,
-		UserID:   "user-1",
-		Username: "arcane",
-		Results: UpgradeJobResults{
+	job := &database.UpgradeJob{
+		ID:        "job",
+		CreatedAt: time.Now().UTC(),
+		Status:    UpgradeJobStatusRunning,
+		UserID:    "user-1",
+		Username:  "arcane",
+		Results: database.UpgradeJobResults{
 			{EnvironmentID: "0", EnvironmentName: "Local", Status: UpgradeResultStatusUpdated},
 			{EnvironmentID: "remote-1", EnvironmentName: "palladium", Status: UpgradeResultStatusUpdating},
 			{EnvironmentID: "remote-2", EnvironmentName: "oracle-cloud", Status: UpgradeResultStatusPending},
 			{EnvironmentID: "remote-3", EnvironmentName: "parquetide", Status: UpgradeResultStatusFailed, Error: "already failed"},
 		},
 	}
-	require.NoError(t, db.WithContext(ctx).Create(job).Error)
+	require.NoError(t, db.CreateUpgradeJob(ctx, database.CreateUpgradeJobParams(*job)))
 
 	reason := "interrupted by manager restart"
 	svc.markUpgradeJobFailed(ctx, job, reason)
 
-	var got UpgradeJob
-	require.NoError(t, db.WithContext(ctx).First(&got, "id = ?", job.ID).Error)
+	got, err := db.GetUpgradeJob(ctx, job.ID)
+	require.NoError(t, err)
 	require.Equal(t, UpgradeJobStatusFailed, got.Status)
 	require.NotNil(t, got.Error)
 	require.Equal(t, reason, *got.Error)
@@ -490,15 +597,7 @@ func TestAgentAlreadyOnTarget(t *testing.T) {
 
 func TestResumeUpgradeJobFinalizesManagerWithoutRerunningAgents(t *testing.T) {
 	ctx := t.Context()
-	gormDB, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := gormDB.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-
-	db := &database.DB{DB: gormDB}
-	require.NoError(t, db.AutoMigrate(&UpgradeJob{}, &eventInternal.Event{}, &settingsInternal.SettingVariable{}))
+	db := databaseTesting.New(t)
 	versionSettings, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    ctx,
 		DB:     db,
@@ -507,7 +606,7 @@ func TestResumeUpgradeJobFinalizesManagerWithoutRerunningAgents(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, versionSettings.Stop(context.WithoutCancel(t.Context()))) })
-	require.NoError(t, versionSettings.SetBoolSetting(ctx, "updateCheckEnabled", false))
+	require.NoError(t, versionSettings.UpdateSetting(ctx, "updateCheckEnabled", "false"))
 
 	versionSvc := versionInternal.NewVersionService(versionInternal.VersionServiceParams{
 		AppVersion:      "v9.9.9-new",
@@ -523,23 +622,25 @@ func TestResumeUpgradeJobFinalizesManagerWithoutRerunningAgents(t *testing.T) {
 	require.NoError(t, svc.RegisterWorkflows(harness.Engine, nil, nil))
 	flowtest.AssertDefinitions(t, harness)
 
-	job := &UpgradeJob{
+	job := &database.UpgradeJob{
+		ID:                    "job",
+		CreatedAt:             time.Now().UTC(),
 		Status:                UpgradeJobStatusPendingRestart,
 		UserID:                "user-1",
 		Username:              "arcane",
 		ManagerVersionAtStart: "v1.0.0-old",
-		Results: UpgradeJobResults{
+		Results: database.UpgradeJobResults{
 			{EnvironmentID: "0", EnvironmentName: "Local", Status: UpgradeResultStatusUpdating},
 			{EnvironmentID: "remote-1", EnvironmentName: "palladium", Status: UpgradeResultStatusUpdated},
 			{EnvironmentID: "remote-2", EnvironmentName: "oracle-cloud", Status: UpgradeResultStatusSkippedOffline},
 		},
 	}
-	require.NoError(t, db.WithContext(ctx).Create(job).Error)
+	require.NoError(t, db.CreateUpgradeJob(ctx, database.CreateUpgradeJobParams(*job)))
 
 	svc.ResumeUpgradeJobOnStartup(ctx)
 
-	var got UpgradeJob
-	require.NoError(t, db.WithContext(ctx).First(&got, "id = ?", job.ID).Error)
+	got, err := db.GetUpgradeJob(ctx, job.ID)
+	require.NoError(t, err)
 
 	require.Equal(t, UpgradeJobStatusCompleted, got.Status)
 	require.NotNil(t, got.CompletedAt)
@@ -555,9 +656,9 @@ func TestResumeUpgradeJobFinalizesManagerWithoutRerunningAgents(t *testing.T) {
 }
 
 func TestSeedUpgradeResults(t *testing.T) {
-	manager := UpgradeJobResult{EnvironmentID: "0", EnvironmentName: "Local", Status: UpgradeResultStatusPending}
+	manager := types.UpgradeJobResult{EnvironmentID: "0", EnvironmentName: "Local", Status: UpgradeResultStatusPending}
 	remotes := []remoteAgent{{ID: "a", Name: "palladium"}, {ID: "b", Name: "oracle-cloud"}}
-	ids := func(results UpgradeJobResults) []string {
+	ids := func(results database.UpgradeJobResults) []string {
 		out := make([]string, len(results))
 		for i, r := range results {
 			out[i] = r.EnvironmentID
@@ -593,14 +694,7 @@ func TestSeedUpgradeResults(t *testing.T) {
 func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *dockerInternal.DockerClientService {
 	t.Helper()
 
-	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := gormDB.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, gormDB.AutoMigrate(&settingsInternal.SettingVariable{}))
-	db := &database.DB{DB: gormDB}
+	db := databaseTesting.New(t)
 	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     db,
@@ -610,4 +704,45 @@ func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *do
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })
 	return dockerInternal.NewDockerClientService(t.Context(), db, settingsService, dockerInternal.ClientServiceOptions{}).WithClient(dockerClient)
+}
+
+func TestUpgradeDataMountsWindowsContainer(t *testing.T) {
+	t.Run("named volume", func(t *testing.T) {
+		current := mobyContainer.InspectResponse{
+			Platform: "windows",
+			Mounts: []mobyContainer.MountPoint{
+				{Type: mobyMount.TypeNamedPipe, Source: `\\.\pipe\docker_engine`, Destination: `\\.\pipe\docker_engine`},
+				{Type: mobyMount.TypeVolume, Name: "arcane-agent-data", Destination: `c:\app\data`, RW: true},
+			},
+		}
+		binds, mounts := upgradeDataMounts(current)
+		require.Equal(t, []string{`arcane-agent-data:C:\app\data`}, binds)
+		require.Empty(t, mounts)
+	})
+
+	t.Run("read-only forward-slash destination", func(t *testing.T) {
+		current := mobyContainer.InspectResponse{
+			Platform: "windows",
+			Mounts: []mobyContainer.MountPoint{
+				{Type: mobyMount.TypeVolume, Name: "arcane-agent-data", Destination: "C:/app/data/", RW: false},
+			},
+		}
+		binds, mounts := upgradeDataMounts(current)
+		require.Equal(t, []string{`arcane-agent-data:C:\app\data:ro`}, binds)
+		require.Empty(t, mounts)
+	})
+}
+
+func TestUpgradeDataMountsLinuxContainer(t *testing.T) {
+	current := mobyContainer.InspectResponse{
+		Platform: "linux",
+		Mounts:   []mobyContainer.MountPoint{{Type: mobyMount.TypeVolume, Name: "arcane-data", Destination: "/app/data", RW: true}},
+	}
+	binds, mounts := upgradeDataMounts(current)
+	require.Empty(t, binds)
+	require.Equal(t, []mobyMount.Mount{{
+		Type:   mobyMount.TypeVolume,
+		Source: "arcane-data",
+		Target: "/app/data",
+	}}, mounts)
 }

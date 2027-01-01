@@ -1,21 +1,21 @@
 <script lang="ts">
+	import type { EnvironmentBody } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { CopyButton } from '@getarcaneapp/ui/copy-button';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
 
 	import AgentCommandBlock from '#lib/components/agent-command-block.svelte';
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import LabeledSwitch from '#lib/components/form/labeled-switch.svelte';
-	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import { AgentConnectionIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { environmentManagementService } from '#lib/services/env-mgmt-service.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import type { EnvironmentCreate } from '#lib/types/ui/environment.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
@@ -39,7 +39,7 @@
 	const createdSnippets = $derived(generatedMTLS ?? snippetsMutation.data);
 
 	const createEnvironmentMutation = createMutation(() => ({
-		mutationFn: (variables: { dto: EnvironmentCreate; useMTLS: boolean }) =>
+		mutationFn: (variables: { dto: EnvironmentBody; useMTLS: boolean }) =>
 			environmentManagementService.create(variables.dto),
 		onSuccess: async (created, variables) => {
 			environmentStore.setAvailable([...environmentStore.available, created]);
@@ -104,7 +104,7 @@
 			? m.environments_created_title()
 			: dockerHostMode
 				? m.environments_docker_host_enable()
-				: m.environments_create_new_agent()
+				: m.common_add_button({ resource: m.resource_environment_cap() })
 	}
 	description={
 		createdEnvironment
@@ -163,6 +163,8 @@
 						dockerRun={createdSnippets.dockerRun}
 						dockerComposeLabel={m.common_docker_compose()}
 						dockerCompose={createdSnippets.dockerCompose}
+						installCommandLabel={m.interactive_installer()}
+						installCommand={createdSnippets.installCommand}
 					/>
 				{/if}
 
@@ -210,7 +212,7 @@
 					class="w-full"
 					disabled={isSubmittingNewAgent}
 					loading={isSubmittingNewAgent}
-					customLabel={dockerHostMode ? m.common_create() : m.environments_generate_config()}
+					customLabel={dockerHostMode ? m.common_create() : m.common_add()}
 				/>
 			</form>
 		{/if}

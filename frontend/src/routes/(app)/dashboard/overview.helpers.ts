@@ -1,25 +1,29 @@
 import { resolve } from '$app/paths';
+import type {
+	Activity,
+	ApiKey,
+	ContainerStatusCounts,
+	Environment,
+	Event,
+	ImageUsageCounts,
+	JobStatus,
+	RiskFinding,
+	SchedulerRun,
+	Settings,
+	SystemDiskUsage,
+	SystemStats,
+	VersionInfo
+} from '@getarcaneapp/types';
 
 import { activityTarget, activityTitle } from '#lib/components/activity/activity-labels.js';
 import { jobNameLabel } from '#lib/components/job-card/job-status.js';
 import * as m from '#lib/paraglide/messages.js';
 import { LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
-import type { Activity, ActivityType } from '#lib/types/activity.js';
-import type { ApiKey } from '#lib/types/apikey.js';
-import type { ContainerStatusCounts } from '#lib/types/container.js';
-import type { Environment } from '#lib/types/environment.js';
-import type { Event } from '#lib/types/event.js';
-import type { ImageUsageCounts } from '#lib/types/image.js';
-import type { JobStatus } from '#lib/types/jobschedule.js';
-import type { RunStatus } from '#lib/types/scheduler.js';
-import type { Settings } from '#lib/types/settings.js';
-import type { SystemDiskUsage, SystemStats } from '#lib/types/system.js';
 import type { DashboardEnvironmentOverview } from '#lib/types/ui/dashboard.js';
-import type { VersionInfo } from '#lib/types/version.js';
-import type { RiskFinding } from '#lib/types/vulnerability.js';
-import { isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
+import { getEnvironmentStatusLabel, isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
 import type { EnvironmentRow } from '#lib/utils/environments.js';
 import { bytes, formatDateTime, formatRelativeTime, parseInstant } from '#lib/utils/formatting.js';
+import { usedByLabel } from '#lib/utils/vulnerability.js';
 
 export function shouldLoadEnvironment(environment: Environment): boolean {
 	return environment.enabled && isEnvironmentOnline(environment);
@@ -35,7 +39,14 @@ export function createBaseEnvironmentOverview(environment: Environment): Dashboa
 			unhealthyContainers: 0,
 			updatesAvailable: 0
 		},
-		imageUsageCounts: { imagesInuse: 0, imagesUnused: 0, totalImages: 0, totalImageSize: 0 },
+		imageUsageCounts: {
+			imagesInuse: 0,
+			imagesUnused: 0,
+			totalImages: 0,
+			totalImageSize: 0,
+			hardenedEndingSoon: 0,
+			hardenedEndOfLife: 0
+		},
 		updates: 0,
 		vulnerabilities: 0
 	};
@@ -49,19 +60,6 @@ export function getRoleBadge(environment: Environment): { text: string; variant:
 		return { text: m.environments_docker_host_label(), variant: 'gray' };
 	}
 	return { text: m.agent(), variant: 'gray' };
-}
-
-function getResolvedStatusLabel(environment: Environment): string {
-	switch (resolveEnvironmentStatus(environment)) {
-		case 'online':
-			return m.common_online();
-		case 'pending':
-			return m.common_pending();
-		case 'error':
-			return m.common_error();
-		default:
-			return m.common_offline();
-	}
 }
 
 export function getAgentTransportLabel(environment: Environment): string {
@@ -99,7 +97,7 @@ function getActivityLabelAndValue(environment: Environment): { label: string; ra
 
 export function getActivityMeta(environment: Environment): { label: string; value: string; title: string } {
 	if (!isEnvironmentOnline(environment)) {
-		const statusLabel = getResolvedStatusLabel(environment);
+		const statusLabel = getEnvironmentStatusLabel(resolveEnvironmentStatus(environment));
 		return { label: m.activity(), value: statusLabel, title: statusLabel };
 	}
 
@@ -116,7 +114,7 @@ export function getActivityMeta(environment: Environment): { label: string; valu
 }
 
 export function formatPercent(value: number | null | undefined): string {
-	return value === null || value === undefined ? '--' : `${value.toFixed(1)}%`;
+	return value === null || value === undefined ? '—' : `${value.toFixed(1)}%`;
 }
 
 export function getCpuMetric(stats: SystemStats | null): number | null {
@@ -159,17 +157,17 @@ export function getDiskMetric(stats: SystemStats | null): number | null {
 }
 
 export function getCpuMetricLabel(stats: SystemStats | null): string {
-	return stats ? `${stats.cpuCount ?? 0} ${m.common_cpus()}` : '--';
+	return stats ? `${stats.cpuCount ?? 0} ${m.common_cpus()}` : '—';
 }
 
 export function getCapacityLabel(used: number | undefined, total: number | undefined): string {
-	if (used === undefined) return '--';
+	if (used === undefined) return '—';
 	if (total === undefined || total <= 0) {
 		// A docker-host environment reports only what its daemon accounts for, so there is no
 		// capacity to divide by: show the used figure on its own.
-		return used > 0 ? m.dashboard_capacity_used_only({ used: bytes.format(used) ?? '-' }) : '--';
+		return used > 0 ? m.dashboard_capacity_used_only({ used: bytes.format(used) ?? '—' }) : '—';
 	}
-	return `${bytes.format(used) ?? '-'} / ${bytes.format(total) ?? '-'}`;
+	return `${bytes.format(used) ?? '—'} / ${bytes.format(total) ?? '—'}`;
 }
 
 export function getGpuMetric(stats: SystemStats | null): number | null {
@@ -180,7 +178,7 @@ export function getGpuMetric(stats: SystemStats | null): number | null {
 
 export function getGpuMetricLabel(stats: SystemStats | null): string {
 	const count = stats?.gpuCount ?? 0;
-	if (count <= 0) return '--';
+	if (count <= 0) return '—';
 	const unit = count === 1 ? m.dashboard_meter_gpu_device() : m.dashboard_meter_gpu_devices();
 	return `${count} ${unit}`;
 }
@@ -249,7 +247,7 @@ const DISK_CRITICAL_PERCENT = 95;
 const REPEATED_FAILURE_THRESHOLD = 3;
 const CONTAINER_RECOVERY_QUIET_MINUTES = 10;
 const REPEATED_FAILURE_WINDOW_HOURS = 24;
-const FAILED_RUN_STATUSES: ReadonlySet<RunStatus> = new Set(['failed', 'partial', 'needs_attention']);
+const FAILED_RUN_STATUSES: ReadonlySet<SchedulerRun['status']> = new Set(['failed', 'partial', 'needs_attention']);
 
 function environmentDetailHref(environmentId: string): string {
 	return resolve('/(app)/agents/[id]', { id: environmentId });
@@ -381,7 +379,7 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 				return succeededAt === null || Temporal.Instant.compare(succeededAt, failedAt) < 0;
 			})
 			.map(({ key, activity, ids }): AttentionItem => {
-				const environmentId = activity.sourceEnvironmentId || activity.environmentId;
+				const environmentId = activity.sourceEnvironmentId || activity.environmentId || '';
 				const title = activityTitle(activity);
 				const target = activityTarget(activity);
 				const timestamp = activity.endedAt || activity.startedAt;
@@ -512,10 +510,26 @@ function hardenedImageItems(environmentId: string, counts: ImageUsageCounts | un
 	const endingSoon = counts?.hardenedEndingSoon ?? 0;
 	return [
 		...(endOfLife > 0
-			? [item('hardened-eol', 'warning', m.count_hardened_images_end_of_life({ count: endOfLife }))]
+			? [
+					item(
+						'hardened-eol',
+						'warning',
+						endOfLife === 1
+							? m.count_hardened_images_end_of_life_one()
+							: m.count_hardened_images_end_of_life({ count: endOfLife })
+					)
+				]
 			: []),
 		...(endingSoon > 0
-			? [item('hardened-ending', 'info', m.count_hardened_images_ending_soon({ count: endingSoon }))]
+			? [
+					item(
+						'hardened-ending',
+						'info',
+						endingSoon === 1
+							? m.count_hardened_images_ending_soon_one()
+							: m.count_hardened_images_ending_soon({ count: endingSoon })
+					)
+				]
 			: [])
 	];
 }
@@ -531,11 +545,15 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 		.sort((a, b) => Temporal.Instant.compare(a, b))[0];
 	const apiKeyItems: AttentionItem[] = [];
 	if (sources.expiringApiKeys.length > 0) {
+		const title =
+			sources.expiringApiKeys.length === 1
+				? m.count_api_keys_expiring_soon_one()
+				: m.count_api_keys_expiring_soon({ count: sources.expiringApiKeys.length });
 		apiKeyItems.push({
 			key: 'apikeys',
 			severity: 'warning',
 			environmentId: LOCAL_DOCKER_ENVIRONMENT_ID,
-			title: m.count_api_keys_expiring_soon({ count: sources.expiringApiKeys.length }),
+			title,
 			detail: soonestKeyExpiry ? m.expires_time({ time: formatRelativeTime(soonestKeyExpiry) }) : '',
 			timestamp: null,
 			actionLabel: m.manage(),
@@ -545,7 +563,7 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 
 	return [
 		...offline.map((environment): AttentionItem => {
-			let detail = getResolvedStatusLabel(environment);
+			let detail = getEnvironmentStatusLabel(resolveEnvironmentStatus(environment));
 			if (environment.lastSeen) {
 				detail = m.last_seen_time({ time: formatRelativeTime(environment.lastSeen, { past: true }) });
 			}
@@ -570,7 +588,8 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 					key: `unhealthy:${environment.id}`,
 					severity: 'critical',
 					environmentId: environment.id,
-					title: m.count_unhealthy_containers({ count: unhealthy }),
+					title:
+						unhealthy === 1 ? m.count_unhealthy_containers_one() : m.count_unhealthy_containers({ count: unhealthy }),
 					detail: m.health_status_unhealthy(),
 					timestamp: null,
 					actionLabel: m.common_view(),
@@ -586,7 +605,10 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 				severity: 'critical',
 				environmentId: finding.environmentId,
 				title: m.cve_known_exploited_running({ cve: finding.vulnerabilityId }),
-				detail: `${finding.pkgName} → ${finding.fixedVersion || m.vuln_no_fix()}`,
+				detail: [
+					`${finding.pkgName} → ${finding.fixedVersion || m.vuln_no_fix()}`,
+					...(finding.usedBy?.length ? [usedByLabel(finding.usedBy)] : [])
+				].join(' · '),
 				timestamp: null,
 				actionLabel: m.common_view(),
 				target: { kind: 'link', href: resolve('/(app)/security') }
@@ -642,7 +664,7 @@ export function sortAttentionItems(items: AttentionItem[], sort: AttentionSort):
 	);
 }
 
-const DEPLOY_ACTIVITY_TYPES: ReadonlySet<ActivityType> = new Set([
+const DEPLOY_ACTIVITY_TYPES: ReadonlySet<Activity['type']> = new Set([
 	'project_deploy',
 	'project_redeploy',
 	'container_redeploy'

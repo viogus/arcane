@@ -1,16 +1,16 @@
 <script lang="ts">
+	import type { Entry } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Checkbox } from '@getarcaneapp/ui/checkbox';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { onMount, tick } from 'svelte';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { FileTextIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { LogEntry } from '#lib/types/system.js';
-	import { cn } from '#lib/utils.js';
 	import { formatTime } from '#lib/utils/formatting.js';
 	import { createBackendLogsWebSocket } from '#lib/utils/ws.js';
 
@@ -25,7 +25,7 @@
 
 	interface DisplayLogEntry {
 		id: number;
-		entry: LogEntry;
+		entry: Entry;
 	}
 
 	let nextLogId = 0;
@@ -49,7 +49,7 @@
 	// Only filter changes rebuild the view; each frame appends its own matches.
 	let filtered = $derived(matches ? logs.filter(matches) : logs);
 
-	function push(entry: LogEntry) {
+	function push(entry: Entry) {
 		pending.push({ id: nextLogId++, entry });
 		if (pending.length > maxLines * 2) pending = pending.slice(pending.length - maxLines);
 		flushFrame ??= requestAnimationFrame(flush);
@@ -115,7 +115,7 @@
 <div class="overflow-hidden rounded-xl border border-border/60">
 	<div class="flex flex-wrap items-center gap-2 border-b border-border/60 bg-muted/30 px-3 py-2">
 		<span class="text-xs text-muted-foreground tabular-nums">
-			{m.diagnostics_logs_count({ count: filtered.length })}
+			{filtered.length === 1 ? m.diagnostics_logs_count_one() : m.diagnostics_logs_count({ count: filtered.length })}
 		</span>
 
 		<div class="ml-auto flex flex-wrap items-center gap-2">

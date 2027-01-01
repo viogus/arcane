@@ -1,14 +1,14 @@
 <script lang="ts" generics="TData extends Record<string, any> & { id: string }">
+	import * as Card from '@getarcaneapp/ui/card';
+	import { Skeleton } from '@getarcaneapp/ui/skeleton';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import { untrack, type Snippet, type Component } from 'svelte';
 
-	import * as Card from '#lib/components/ui/card/index.js';
-	import Skeleton from '#lib/components/ui/skeleton/skeleton.svelte';
 	import { createEntryVirtualizer } from '#lib/components/ui/virtualizer.svelte.js';
 	import VirtualRows from '#lib/components/virtual-rows.svelte';
 	import { ArrowDownIcon, ArrowRightIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { TableDisplayEntry } from '#lib/types/ui/tabledisplay.js';
-	import { cn } from '#lib/utils.js';
 	import { userPreferenceState } from '#lib/utils/user-preferences.js';
 
 	import { setMobileRowSelection, type GroupedData, type SelectionModifiers } from './arcane-table.types.svelte';
@@ -195,7 +195,9 @@
 			>
 				<div>
 					<Card.Title>{group.label ?? group.groupName}</Card.Title>
-					<Card.Description class="mt-1">{m.table_group_items({ count: group.items.length })}</Card.Description>
+					<Card.Description class="mt-1">
+						{group.items.length === 1 ? m.table_group_items_one() : m.table_group_items({ count: group.items.length })}
+					</Card.Description>
 				</div>
 				<Card.Action class="ml-auto">
 					<ArrowDownIcon class={cn('size-5', expanded && 'rotate-180')} />

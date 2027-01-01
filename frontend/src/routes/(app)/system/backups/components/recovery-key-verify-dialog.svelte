@@ -1,9 +1,11 @@
 <script lang="ts">
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
+	import type { BackupRepositoryKeyCheck, SystemBackupRecoveryKeyCheck } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge, type BadgeVariant } from '@getarcaneapp/ui/badge';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+
 	import TextInputWithLabel from '#lib/components/form/text-input-with-label.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
 	import {
 		AlertIcon,
 		CloudStorageIcon,
@@ -14,7 +16,6 @@
 	} from '#lib/icons/index.js';
 	import * as m from '#lib/paraglide/messages.js';
 	import { systemBackupService } from '#lib/services/system-backup-service.js';
-	import type { RecoveryKeyCheckStatus, SystemBackupRecoveryKeyCheck } from '#lib/types/backup.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { backupDestinationLabel, backupDestinationName } from '#lib/utils/backups.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
@@ -23,7 +24,7 @@
 
 	let { open = $bindable(false), recoveryKeyStored }: { open: boolean; recoveryKeyStored: boolean } = $props();
 
-	const statusBadges: Record<RecoveryKeyCheckStatus, { label: () => string; variant: BadgeVariant }> = {
+	const statusBadges: Record<BackupRepositoryKeyCheck['status'], { label: () => string; variant: BadgeVariant }> = {
 		valid: { label: m.key_opens, variant: 'green' },
 		invalid: { label: m.wrong_key, variant: 'red' },
 		missing: { label: m.system_backups_empty_title, variant: 'gray' },

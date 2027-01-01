@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { EnvironmentFailure } from '@getarcaneapp/types';
+	import * as Card from '@getarcaneapp/ui/card';
 
 	import * as StatStrip from '#lib/components/stat-strip/index.js';
-	import * as Card from '#lib/components/ui/card/index.js';
 	import {
 		AlertIcon,
 		ArrowDownIcon,
@@ -14,7 +15,6 @@
 	} from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { BuiltinDashboardWidgetType } from '#lib/types/ui/user.js';
-	import type { EnvironmentFailure } from '#lib/utils/environments.js';
 	import { bytes } from '#lib/utils/formatting.js';
 
 	let {
@@ -45,7 +45,7 @@
 </script>
 
 <Card.Root class="h-full min-w-0">
-	<dl class="flex h-full w-full items-start justify-center p-3 lg:px-5">
+	<dl class="flex h-full w-full items-start justify-center px-1 py-3 sm:px-3 lg:px-5">
 		{#if id === 'healthy'}
 			<StatStrip.Item
 				label={m.online_environments()}
@@ -113,7 +113,7 @@
 		{:else}
 			<StatStrip.Item
 				label={m.reclaimable()}
-				value={reclaimable.bytes === null ? null : (bytes.format(reclaimable.bytes) ?? '-')}
+				value={reclaimable.bytes === null ? null : (bytes.format(reclaimable.bytes) ?? '—')}
 				icon={TrashIcon}
 				loading={reclaimable.loading}
 			>

@@ -1,21 +1,21 @@
 import type {
+	AuthenticationResponse,
+	MFAStatus,
+	MobilePasskeyCompletion,
+	PasskeyBeginResponse,
+	PasskeyCapabilities,
+	PasskeyLoginAvailability,
+	PasskeySummary,
+	RecoveryCodesResponse,
+	StepUpGrant,
+	TOTPEnrollment
+} from '@getarcaneapp/types';
+import type {
 	AuthenticationResponseJSON,
 	PublicKeyCredentialCreationOptionsJSON,
 	PublicKeyCredentialRequestOptionsJSON,
 	RegistrationResponseJSON
 } from '@simplewebauthn/browser';
-
-import type {
-	AuthenticationResponse,
-	MFAStatus,
-	MobilePasskeyCompletion,
-	Passkey,
-	PasskeyLoginAvailability,
-	PasskeyCapabilities,
-	PasskeyChallenge,
-	RecoveryCodesResponse,
-	StepUpGrant
-} from '#lib/types/auth.js';
 
 import BaseAPIService from './api-service';
 
@@ -24,7 +24,7 @@ class PasskeyService extends BaseAPIService {
 		return this.handleResponse(this.api.get('/auth/passkey/login/availability', { cache: 'no-store', timeout: 5000 }));
 	}
 
-	async beginLogin(): Promise<PasskeyChallenge<PublicKeyCredentialRequestOptionsJSON>> {
+	async beginLogin(): Promise<PasskeyBeginResponse & { options: PublicKeyCredentialRequestOptionsJSON }> {
 		return this.handleResponse(this.api.post('/auth/passkey/login/begin'));
 	}
 
@@ -60,11 +60,15 @@ class PasskeyService extends BaseAPIService {
 		);
 	}
 
+	async finishTOTP(transactionId: string, code: string): Promise<AuthenticationResponse> {
+		return this.handleResponse(this.api.post('/auth/mfa/totp', { transactionId, code }));
+	}
+
 	async finishRecovery(transactionId: string, code: string): Promise<AuthenticationResponse> {
 		return this.handleResponse(this.api.post('/auth/mfa/recovery', { transactionId, code }));
 	}
 
-	async listMine(): Promise<Passkey[]> {
+	async listMine(): Promise<PasskeySummary[]> {
 		return this.handleResponse(this.api.get('/auth/me/passkeys'));
 	}
 
@@ -72,13 +76,19 @@ class PasskeyService extends BaseAPIService {
 		return this.handleResponse(this.api.get('/auth/me/passkeys/capabilities'));
 	}
 
-	async beginRegistration(stepUpToken?: string): Promise<PasskeyChallenge<PublicKeyCredentialCreationOptionsJSON>> {
+	async beginRegistration(
+		stepUpToken?: string
+	): Promise<PasskeyBeginResponse & { options: PublicKeyCredentialCreationOptionsJSON }> {
 		return this.handleResponse(
 			this.api.post('/auth/me/passkeys/register/begin', undefined, this.stepUpConfig(stepUpToken))
 		);
 	}
 
-	async finishRegistration(ceremonyId: string, credential: RegistrationResponseJSON, name?: string): Promise<Passkey> {
+	async finishRegistration(
+		ceremonyId: string,
+		credential: RegistrationResponseJSON,
+		name?: string
+	): Promise<PasskeySummary> {
 		return this.handleResponse(
 			this.api.post('/auth/me/passkeys/register/finish', {
 				ceremonyId,
@@ -88,7 +98,7 @@ class PasskeyService extends BaseAPIService {
 		);
 	}
 
-	async rename(id: string, name: string, stepUpToken: string): Promise<Passkey> {
+	async rename(id: string, name: string, stepUpToken: string): Promise<PasskeySummary> {
 		return this.handleResponse(
 			this.api.patch(`/auth/me/passkeys/${encodeURIComponent(id)}`, { name }, this.stepUpConfig(stepUpToken))
 		);
@@ -100,7 +110,7 @@ class PasskeyService extends BaseAPIService {
 		);
 	}
 
-	async beginStepUp(): Promise<PasskeyChallenge<PublicKeyCredentialRequestOptionsJSON>> {
+	async beginStepUp(): Promise<PasskeyBeginResponse & { options: PublicKeyCredentialRequestOptionsJSON }> {
 		return this.handleResponse(this.api.post('/auth/me/passkeys/reauth/begin'));
 	}
 
@@ -115,6 +125,22 @@ class PasskeyService extends BaseAPIService {
 
 	async passwordStepUp(password: string): Promise<StepUpGrant> {
 		return this.handleResponse(this.api.post('/auth/me/passkeys/reauth/password', { password }));
+	}
+
+	async totpStepUp(code: string): Promise<StepUpGrant> {
+		return this.handleResponse(this.api.post('/auth/me/mfa/totp/reauth', { code }));
+	}
+
+	async beginTOTPEnrollment(stepUpToken: string): Promise<TOTPEnrollment> {
+		return this.handleResponse(this.api.post('/auth/me/mfa/totp/begin', undefined, this.stepUpConfig(stepUpToken)));
+	}
+
+	async finishTOTPEnrollment(ceremonyId: string, code: string): Promise<RecoveryCodesResponse> {
+		return this.handleResponse(this.api.post('/auth/me/mfa/totp/finish', { ceremonyId, code }));
+	}
+
+	async removeTOTP(stepUpToken: string): Promise<void> {
+		await this.handleResponse(this.api.delete('/auth/me/mfa/totp', this.stepUpConfig(stepUpToken)));
 	}
 
 	async getMFAStatus(): Promise<MFAStatus> {

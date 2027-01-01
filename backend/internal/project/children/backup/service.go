@@ -3,6 +3,7 @@ package backup
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"math"
 	"path"
 	"path/filepath"
 	"slices"
@@ -20,7 +22,6 @@ import (
 
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/builtin/workflow"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyMount "github.com/moby/moby/api/types/mount"
@@ -35,11 +36,11 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/internal/project/children/backup/children/policies"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
@@ -48,8 +49,8 @@ import (
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/remotestore"
 	"getarcane.dev/arcane/v3/pkg/rustic"
-	"getarcane.dev/arcane/v3/pkg/s3"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
@@ -61,7 +62,7 @@ type (
 		Engine             *backupInternal.Engine
 		Repository         *backupInternal.VolumeRepository
 		Policies           *backupInternal.Policies
-		S3Destinations     *s3Internal.S3DestinationService
+		RemoteDestinations *destinationInternal.RemoteDestinationService
 		Settings           *settingsInternal.SettingsService
 		PullImage          volumes.PullImage
 		LockVolumes        func(ctx context.Context, names []string) (func(), error)
@@ -175,7 +176,15 @@ type (
 		Local            bool
 	}
 
+	searchedRepository struct {
+		s3DestinationID string
+		instanceID      string
+		repository      backupInternal.Repository
+		configuration   remotestore.Configuration
+	}
+
 	foundSnapshot struct {
+		configuration   remotestore.Configuration
 		source          snapshotSource
 		s3DestinationID string
 		instanceID      string
@@ -201,6 +210,7 @@ var (
 	projectDetails    = types.ProjectDetailsOptions{
 		IncludeServiceConfigs: true,
 		IncludeIncludeFiles:   true,
+		SkipRuntime:           true,
 	}
 )
 
@@ -209,24 +219,23 @@ func NewService(deps Dependencies) *Service {
 	*s = Service{
 		deps: deps,
 		policies: policies.NewService(policies.Dependencies{
-			DB:             deps.DB,
-			Engine:         deps.Engine,
-			Policies:       deps.Policies,
-			S3Destinations: deps.S3Destinations,
-			Settings:       deps.Settings,
-			Config:         deps.Config,
-			Environments:   deps.Environments,
-			ProjectName:    deps.ProjectName,
-			ListProjects:   deps.ListProjects,
-			ProjectVolumes: s.projectVolumes,
-			Authorize:      s.authorize,
-			LatestRun:      s.latestRun,
-			Resume:         s.resumeScheduled,
-			BackUp:         s.backUpScheduled,
-			Expire:         s.expire,
-			Ctx:            deps.Ctx,
-			Scheduler:      deps.Scheduler,
-			Admission:      deps.Admission,
+			Engine:             deps.Engine,
+			Policies:           deps.Policies,
+			RemoteDestinations: deps.RemoteDestinations,
+			Settings:           deps.Settings,
+			Config:             deps.Config,
+			Environments:       deps.Environments,
+			ProjectName:        deps.ProjectName,
+			ListProjects:       deps.ListProjects,
+			ProjectVolumes:     s.projectVolumes,
+			Authorize:          s.authorize,
+			LatestRun:          s.latestRun,
+			Resume:             s.resumeScheduled,
+			BackUp:             s.backUpScheduled,
+			Expire:             s.expire,
+			Ctx:                deps.Ctx,
+			Scheduler:          deps.Scheduler,
+			Admission:          deps.Admission,
 		}),
 	}
 	return s
@@ -274,6 +283,7 @@ func (s *Service) StartBackup(ctx context.Context, opts StartOptions) (types.Pro
 	if err != nil {
 		return types.ProjectBackup{}, err
 	}
+	defer s.deps.RemoteDestinations.Hold(opts.Request.S3DestinationID)()
 	p, err := s.resolvePlan(ctx, project, opts.Request, opts.User, false)
 	if err != nil {
 		return types.ProjectBackup{}, err
@@ -299,8 +309,12 @@ func (s *Service) StartBackup(ctx context.Context, opts StartOptions) (types.Pro
 	if err != nil {
 		return types.ProjectBackup{}, err
 	}
-	entry := &ProjectBackup{ //exhaustruct:enforce
-		BaseModel:         database.BaseModel{ID: p.BackupID, CreatedAt: time.Now(), UpdatedAt: nil},
+	now := time.Now().UTC()
+	entry := &database.ProjectBackup{ //exhaustruct:enforce
+		ID:                p.BackupID,
+		CreatedAt:         now,
+		UpdatedAt:         &now,
+		OrphanedAt:        nil,
 		CompletedAt:       nil,
 		ProjectID:         project.ID,
 		ProjectName:       project.Name,
@@ -319,7 +333,7 @@ func (s *Service) StartBackup(ctx context.Context, opts StartOptions) (types.Pro
 		Files:             p.Files,
 		RemoteInstanceID:  "",
 	}
-	if createErr := s.deps.DB.WithContext(ctx).Create(entry).Error; createErr != nil {
+	if createErr := s.deps.DB.CreateProjectBackup(ctx, database.CreateProjectBackupParams(*entry)); createErr != nil {
 		release(ctx, leases)
 		return types.ProjectBackup{}, fmt.Errorf("failed to save project backup: %w", createErr)
 	}
@@ -338,17 +352,17 @@ func (s *Service) StartBackup(ctx context.Context, opts StartOptions) (types.Pro
 		s.watch.Watch(background, entry.ID, activityID)
 		releaseHeld(background)
 	}()
-	return entry.DTO(DTOOptions{ActivityID: &activityID}), nil
+	return backupDTO(entry, DTOOptions{ActivityID: &activityID}), nil
 }
 
 func (s *Service) resolvePlan(ctx context.Context, project types.Project, request types.CreateProjectBackupRequest, user types.Actor, scheduled bool) (plan, error) {
 	selected, s3DestinationID, err := backupInternal.ResolveDestination(ctx, backupInternal.DestinationRequest{
-		Class:           common.ErrBadRequest,
-		S3Destinations:  s.deps.S3Destinations,
-		Domain:          "project",
-		Destination:     string(request.Destination),
-		S3DestinationID: request.S3DestinationID,
-		Default:         backupInternal.DestinationOptions{Local: true, Remote: false},
+		Class:              common.ErrBadRequest,
+		RemoteDestinations: s.deps.RemoteDestinations,
+		Domain:             "project",
+		Destination:        string(request.Destination),
+		S3DestinationID:    request.S3DestinationID,
+		Default:            backupInternal.DestinationOptions{Local: true, Remote: false},
 	})
 	if err != nil {
 		return plan{}, err
@@ -417,7 +431,7 @@ func (s *Service) inspectVolumes(ctx context.Context, project types.Project, req
 		case slices.ContainsFunc(inspected, func(volume types.ProjectVolume) bool { return volume.Key == key }):
 		case scheduled:
 			slog.WarnContext(ctx, "Scheduled project backup skipped an unavailable volume", "projectId", project.ID, "volume", key)
-		case path.IsAbs(key):
+		case filepath.IsAbs(key):
 			return nil, common.Classify(common.ErrValidation, fmt.Errorf("%s is not a writable bind mount declared and deployed by project %s", key, project.Name))
 		default:
 			return nil, common.Classify(common.ErrValidation, fmt.Errorf("project %s has no volume %s", project.Name, key))
@@ -540,9 +554,19 @@ func (s *Service) resume(ctx context.Context, previous types.SchedulerRun, reque
 		return err
 	}
 	if adoptErr := s.deps.Repository.AdoptRunSnapshots(ctx, dockerClient, snapshotRun(entry, recorded.Plan), previous); adoptErr != nil {
-		return adoptErr
+		if !recorded.Plan.LocalEnabled || !recorded.Plan.S3Enabled || (entry.LocalSnapshotID == "" && entry.RemoteSnapshotID != "") {
+			return adoptErr
+		}
+		localErr := s.deps.Repository.AdoptRunSnapshots(ctx, dockerClient, snapshotRun(entry, plan{LocalEnabled: true}), previous)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if localErr != nil || entry.LocalSnapshotID == "" {
+			return adoptErr
+		}
+		return s.complete(ctx, entry, adoptErr, true)
 	}
-	if saveErr := s.deps.DB.WithContext(ctx).Save(entry).Error; saveErr != nil {
+	if saveErr := s.saveSnapshots(entry)(ctx); saveErr != nil {
 		return saveErr
 	}
 	adopted := recorded.Plan.LocalEnabled && entry.LocalSnapshotID != ""
@@ -553,7 +577,7 @@ func (s *Service) resume(ctx context.Context, previous types.SchedulerRun, reque
 	return s.complete(ctx, entry, executeErr, adopted || localChecked)
 }
 
-func (s *Service) execute(ctx context.Context, entry *ProjectBackup, p plan, requester *types.BackupRequester) (localChecked bool, err error) {
+func (s *Service) execute(ctx context.Context, entry *database.ProjectBackup, p plan, requester *types.BackupRequester) (localChecked bool, err error) {
 	defer concurrency.RecoverToError(&err, "project backup")
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {
@@ -570,13 +594,22 @@ func (s *Service) execute(ctx context.Context, entry *ProjectBackup, p plan, req
 	return localChecked, err
 }
 
-func (s *Service) saveSnapshots(entry *ProjectBackup) func(ctx context.Context) error {
+func (s *Service) saveSnapshots(entry *database.ProjectBackup) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
-		return s.deps.DB.WithContext(ctx).Model(entry).Select("local_snapshot_id", "remote_snapshot_id", "size", "stopped_containers").Updates(entry).Error
+		return s.deps.DB.SaveProjectBackupSnapshots(ctx, database.SaveProjectBackupSnapshotsParams{ //exhaustruct:enforce
+			LocalSnapshotID:   entry.LocalSnapshotID,
+			RemoteSnapshotID:  entry.RemoteSnapshotID,
+			Size:              entry.Size,
+			StoppedContainers: entry.StoppedContainers,
+			UpdatedAt:         new(time.Now().UTC()),
+			ID:                entry.ID,
+		})
 	}
 }
 
-func (s *Service) capture(ctx context.Context, entry *ProjectBackup, p plan, requester *types.BackupRequester, repository backupInternal.Repository, password string) (backupInternal.Snapshot, error) {
+func (s *Service) capture(
+	ctx context.Context, entry *database.ProjectBackup, p plan, requester *types.BackupRequester, repository backupInternal.Repository, password string,
+) (backupInternal.Snapshot, error) {
 	if p.StopContainers {
 		unlockProject, lockErr := s.deps.LockProject(ctx, "back up project", entry.ProjectID)
 		if lockErr != nil {
@@ -593,7 +626,7 @@ func (s *Service) capture(ctx context.Context, entry *ProjectBackup, p plan, req
 }
 
 func (s *Service) captureStop(
-	entry *ProjectBackup, p plan, requester *types.BackupRequester, project types.Project, active []mobyContainer.Summary,
+	entry *database.ProjectBackup, p plan, requester *types.BackupRequester, project types.Project, active []mobyContainer.Summary,
 ) func(context.Context) (func(context.Context) error, error) {
 	if !p.StopContainers || len(active) == 0 {
 		return nil
@@ -627,7 +660,7 @@ func (s *Service) captureStop(
 
 func (s *Service) snapshot(
 	ctx context.Context,
-	entry *ProjectBackup,
+	entry *database.ProjectBackup,
 	p plan,
 	requester *types.BackupRequester,
 	repository backupInternal.Repository,
@@ -679,7 +712,7 @@ func (s *Service) snapshot(
 		Verify:   nil,
 		Rejected: reject,
 		Mounts:   projectMounts,
-		Volumes:  slices.DeleteFunc(p.volumeNames(), path.IsAbs),
+		Volumes:  slices.DeleteFunc(p.volumeNames(), filepath.IsAbs),
 	}, func(ctx context.Context, mounts []mobyMount.Mount) error {
 		var env []byte
 		var externalEnv bool
@@ -732,7 +765,7 @@ func (s *Service) containerUse(ctx context.Context, composeName string, targets 
 		return nil, nil, err
 	}
 	active, inUse, err = projects.ProjectContainerUse(ctx, dockerClient, composeName, running)
-	if err != nil || !slices.ContainsFunc(targets, path.IsAbs) || len(inUse) == 0 {
+	if err != nil || !slices.ContainsFunc(targets, filepath.IsAbs) || len(inUse) == 0 {
 		return active, inUse, err
 	}
 	// Docker reports a volume name even when the local driver mounts a host directory.
@@ -813,14 +846,20 @@ func (s *Service) writeManifest(ctx context.Context, dockerClient *mobyClient.Cl
 		}
 	}
 	holder, err := dockerClient.ContainerCreate(ctx, mobyClient.ContainerCreateOptions{
-		Config:     &mobyContainer.Config{Image: image, Cmd: []string{"true"}, NetworkDisabled: true, Labels: volumes.Labels()},
-		HostConfig: &mobyContainer.HostConfig{Mounts: []mobyMount.Mount{{Type: mobyMount.TypeVolume, Source: name, Target: "/meta"}}},
+		Config: &mobyContainer.Config{Image: image, Cmd: []string{"sleep", "infinity"}, NetworkDisabled: true, Labels: volumes.Labels()},
+		HostConfig: volumes.HostConfig(volumes.HelperHost{
+			Image:  image,
+			Mounts: []mobyMount.Mount{{Type: mobyMount.TypeVolume, Source: name, Target: "/meta"}},
+			Keep:   true,
+		}),
 	})
 	if err != nil {
 		remove()
 		return "", nil, fmt.Errorf("create project backup manifest holder: %w", err)
 	}
-	copyErr := docker.CopyToContainer(ctx, dockerClient, holder.ID, "/meta", files)
+	copyErr := volumes.CopyToVolume(ctx, dockerClient, holder.ID, "/meta", func(directory string) error {
+		return docker.CopyToContainer(ctx, dockerClient, holder.ID, directory, files)
+	})
 	removeHolderCtx, cancelRemoveHolder := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancelRemoveHolder()
 	_, removeHolderErr := dockerClient.ContainerRemove(removeHolderCtx, holder.ID, volumes.RemoveOptions())
@@ -831,20 +870,21 @@ func (s *Service) writeManifest(ctx context.Context, dockerClient *mobyClient.Cl
 	return name, remove, nil
 }
 
-func (s *Service) complete(ctx context.Context, entry *ProjectBackup, err error, localChecked bool) error {
+func (s *Service) complete(ctx context.Context, entry *database.ProjectBackup, err error, localChecked bool) error {
 	partial := err != nil && localChecked && entry.LocalSnapshotID != ""
-	saveErr := s.deps.DB.WithContext(context.WithoutCancel(ctx)).Model(entry).
-		Select("completed_at", "status", "destination", "error", "local_snapshot_id", "remote_snapshot_id", "size", "stopped_containers").
-		Updates(ProjectBackup{
-			CompletedAt:       new(time.Now()),
-			Status:            kit.Ternary(err != nil && !partial, types.VolumeBackupStatusFailed, types.VolumeBackupStatusSucceeded),
-			Destination:       kit.Ternary(partial, types.VolumeBackupDestinationLocal, entry.Destination),
-			LocalSnapshotID:   entry.LocalSnapshotID,
-			RemoteSnapshotID:  entry.RemoteSnapshotID,
-			Error:             kit.Ternary(err != nil, fmt.Sprint(err), ""),
-			Size:              entry.Size,
-			StoppedContainers: entry.StoppedContainers,
-		}).Error
+	now := time.Now().UTC()
+	saveErr := s.deps.DB.CompleteProjectBackup(context.WithoutCancel(ctx), database.CompleteProjectBackupParams{ //exhaustruct:enforce
+		LocalSnapshotID:   entry.LocalSnapshotID,
+		RemoteSnapshotID:  entry.RemoteSnapshotID,
+		Status:            kit.Ternary(err != nil && !partial, types.VolumeBackupStatusFailed, types.VolumeBackupStatusSucceeded),
+		Destination:       kit.Ternary(partial, types.VolumeBackupDestinationLocal, entry.Destination),
+		Error:             kit.Ternary(err != nil, fmt.Sprint(err), ""),
+		Size:              entry.Size,
+		StoppedContainers: entry.StoppedContainers,
+		CompletedAt:       &now,
+		UpdatedAt:         &now,
+		ID:                entry.ID,
+	})
 	if saveErr != nil {
 		return errors.Join(err, fmt.Errorf("failed to save project backup result: %w", saveErr))
 	}
@@ -855,27 +895,32 @@ func (s *Service) complete(ctx context.Context, entry *ProjectBackup, err error,
 }
 
 func (s *Service) fail(ctx context.Context, backupID, message string) error {
-	return s.deps.DB.WithContext(ctx).Model(&ProjectBackup{}).Where("id = ? AND status = ?", backupID, types.VolumeBackupStatusRunning).
-		Updates(map[string]any{"status": types.VolumeBackupStatusFailed, "error": message, "completed_at": time.Now()}).Error
+	now := time.Now().UTC()
+	return s.deps.DB.FailProjectBackup(ctx, database.FailProjectBackupParams{ //exhaustruct:enforce
+		Error:       message,
+		CompletedAt: &now,
+		UpdatedAt:   &now,
+		ID:          backupID,
+	})
 }
 
-func (s *Service) load(ctx context.Context, backupID string) (*ProjectBackup, error) {
-	var entry ProjectBackup
-	if err := s.deps.DB.WithContext(ctx).Where("id = ?", backupID).First(&entry).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, common.Classify(common.ErrNotFound, errors.New("project backup not found"))
-		}
+func (s *Service) load(ctx context.Context, backupID string) (*database.ProjectBackup, error) {
+	entry, err := s.deps.DB.GetProjectBackup(ctx, backupID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, common.Classify(common.ErrNotFound, errors.New("project backup not found"))
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &entry, nil
 }
 
 func (s *Service) ReconcileInterruptedBackups(ctx context.Context, protectedIDs ...string) error {
-	query := s.deps.DB.WithContext(ctx).Model(&ProjectBackup{}).Where("status = ?", types.VolumeBackupStatusRunning)
-	if len(protectedIDs) > 0 {
-		query = query.Where("id NOT IN ?", protectedIDs)
-	}
-	if err := query.Updates(map[string]any{"status": types.VolumeBackupStatusFailed, "error": interruptedError}).Error; err != nil {
+	if err := s.deps.DB.FailInterruptedProjectBackups(ctx, database.FailInterruptedProjectBackupsParams{ //exhaustruct:enforce
+		Error:     interruptedError,
+		UpdatedAt: new(time.Now().UTC()),
+		Protected: protectedIDs,
+	}); err != nil {
 		return err
 	}
 	s.removeStagingVolumes(ctx)
@@ -904,17 +949,28 @@ func (s *Service) removeStagingVolumes(ctx context.Context) {
 }
 
 func (s *Service) List(ctx context.Context, projectID string, params pagination.Params) ([]types.ProjectBackup, pagination.Response, error) {
-	query := s.deps.DB.WithContext(ctx).Model(&ProjectBackup{}).Where("project_id = ?", projectID).Order("created_at DESC")
-	var entries []ProjectBackup
-	page, err := pagination.PaginateAndSortDB(pagination.QueryParams{Params: params}, query, &entries)
+	totalItems := kit.FromPtr(params.KnownTotal)
+	if params.NeedsCount() {
+		var err error
+		if totalItems, err = s.deps.DB.CountProjectBackups(ctx, projectID); err != nil {
+			return nil, pagination.Response{}, err
+		}
+	}
+	offset, limit := params.OffsetLimit()
+	entries, err := s.deps.DB.ListProjectBackups(ctx, database.ListProjectBackupsParams{ //exhaustruct:enforce
+		ProjectID: projectID,
+		PageSize:  kit.Ternary(limit < 0, math.MaxInt64, int64(limit)),
+		PageStart: int64(offset),
+	})
 	if err != nil {
 		return nil, pagination.Response{}, err
 	}
+	entries, page := pagination.Page(params, entries, totalItems)
 	describe := s.deps.Repository.DescribeRemote(ctx)
 	backups := make([]types.ProjectBackup, 0, len(entries))
 	for i := range entries {
 		name, available := describe(entries[i].S3DestinationID, entries[i].RemoteInstanceID, entries[i].RemoteSnapshotID)
-		backups = append(backups, entries[i].DTO(DTOOptions{S3DestinationName: name, RemoteAvailable: available}))
+		backups = append(backups, backupDTO(&entries[i], DTOOptions{S3DestinationName: name, RemoteAvailable: available}))
 	}
 	return backups, page, nil
 }
@@ -927,7 +983,8 @@ func (s *Service) Get(ctx context.Context, projectID, backupID string) (types.Pr
 	if entry.ProjectID != projectID {
 		return types.ProjectBackup{}, common.Classify(common.ErrNotFound, errors.New("project backup not found"))
 	}
-	return entry.DTO(DTOOptions{}), nil
+	name, available := s.deps.Repository.DescribeRemote(ctx)(entry.S3DestinationID, entry.RemoteInstanceID, entry.RemoteSnapshotID)
+	return backupDTO(entry, DTOOptions{S3DestinationName: name, RemoteAvailable: available}), nil
 }
 
 func (s *Service) Delete(ctx context.Context, projectID, backupID string) error {
@@ -943,7 +1000,7 @@ func (s *Service) Delete(ctx context.Context, projectID, backupID string) error 
 	if entry.ProjectID != projectID {
 		return common.Classify(common.ErrNotFound, errors.New("project backup not found"))
 	}
-	return s.removeAll(ctx, []*ProjectBackup{entry}, true)
+	return s.removeAll(ctx, []database.ProjectBackup{*entry}, true)
 }
 
 func (s *Service) HoldBackups(ctx context.Context, projectID string) (func(context.Context), error) {
@@ -954,42 +1011,52 @@ func (s *Service) HoldBackups(ctx context.Context, projectID string) (func(conte
 	return func(ctx context.Context) { release(ctx, leases) }, nil
 }
 
-func (s *Service) removeAll(ctx context.Context, entries []*ProjectBackup, includeRemote bool) error {
-	if len(entries) == 0 {
+func (s *Service) removeAll(ctx context.Context, stored []database.ProjectBackup, includeRemote bool) error {
+	if len(stored) == 0 {
 		return nil
 	}
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {
 		return err
 	}
+	entries := slices.Clone(stored)
 	snapshots := make([]backupInternal.RunSnapshots, len(entries))
-	for index, entry := range entries {
+	for index := range entries {
+		entry := &entries[index]
 		if entry.RemoteInstanceID != "" {
 			entry.RemoteSnapshotID, entry.S3DestinationID = "", ""
 		}
-		snapshots[index] = entry.snapshots()
+		snapshots[index] = runSnapshots(entry)
 	}
 	removeErr := s.deps.Repository.ForgetRunSnapshots(ctx, dockerClient, snapshots, includeRemote)
 	var deletedIDs []string
-	for _, entry := range entries {
-		if entry.LocalSnapshotID == "" && entry.RemoteSnapshotID == "" {
+	for index, entry := range entries {
+		switch {
+		case entry.LocalSnapshotID == "" && entry.RemoteSnapshotID == "":
 			deletedIDs = append(deletedIDs, entry.ID)
-			continue
+		case entry.RemoteInstanceID != "":
+		case entry.LocalSnapshotID != stored[index].LocalSnapshotID || entry.RemoteSnapshotID != stored[index].RemoteSnapshotID:
+			removeErr = errors.Join(removeErr, s.deps.DB.KeepProjectBackupSnapshots(ctx, database.KeepProjectBackupSnapshotsParams{ //exhaustruct:enforce
+				LocalSnapshotID:  entry.LocalSnapshotID,
+				RemoteSnapshotID: entry.RemoteSnapshotID,
+				S3DestinationID:  entry.S3DestinationID,
+				Destination:      backupInternal.Destination(backupInternal.DestinationOptions{Local: entry.LocalSnapshotID != "", Remote: entry.RemoteSnapshotID != ""}),
+				UpdatedAt:        new(time.Now().UTC()),
+				ID:               entry.ID,
+			}))
 		}
-		entry.Destination = backupInternal.Destination(backupInternal.DestinationOptions{Local: entry.LocalSnapshotID != "", Remote: entry.RemoteSnapshotID != ""})
-		removeErr = errors.Join(removeErr, s.deps.DB.WithContext(ctx).Save(entry).Error)
 	}
 	for batch := range slices.Chunk(deletedIDs, backupInternal.DeletionBatchSize) {
-		removeErr = errors.Join(removeErr, s.deps.DB.WithContext(ctx).Where("id IN ?", batch).Delete(&ProjectBackup{}).Error)
+		removeErr = errors.Join(removeErr, s.deps.DB.DeleteProjectBackups(ctx, batch))
 	}
 	return removeErr
 }
 
-func (s *Service) backupsByID(ctx context.Context, ids []string) ([]*ProjectBackup, error) {
-	entries := make([]*ProjectBackup, 0, len(ids))
+func (s *Service) backupsByID(ctx context.Context, ids []string) ([]database.ProjectBackup, error) {
+	entries := make([]database.ProjectBackup, 0, len(ids))
 	for batch := range slices.Chunk(ids, backupInternal.DeletionBatchSize) {
-		var loaded []*ProjectBackup
-		if err := s.deps.DB.WithContext(ctx).Where("id IN ?", batch).Find(&loaded).Error; err != nil {
+		loaded, err := s.deps.DB.ListProjectBackupsByID(ctx, batch)
+		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, loaded...)
@@ -1029,16 +1096,27 @@ func (s *Service) projectVolumes(ctx context.Context, projectID string, keys []s
 	return s.inspectVolumes(ctx, project, keys, false)
 }
 
-func (s *Service) latestRun(ctx context.Context, query, series string) (*types.ProjectBackup, error) {
-	var latest []ProjectBackup
-	if err := s.deps.DB.WithContext(ctx).Where(query, series).
-		Order("created_at DESC").Limit(1).Find(&latest).Error; err != nil {
-		return nil, fmt.Errorf("failed to load the latest project backup: %w", err)
+func (s *Service) latestRun(ctx context.Context, policyID string, global bool) (*types.ProjectBackup, error) {
+	var latest database.ProjectBackup
+	var err error
+	if global {
+		series := types.GlobalProjectPolicyPrefix + policyID
+		binaryOrder := s.deps.DB.Provider == "sqlite"
+		latest, err = s.deps.DB.GetLatestGlobalProjectBackup(ctx, database.GetLatestGlobalProjectBackupParams{ //exhaustruct:enforce
+			Pattern:     series + ":%",
+			FirstSeries: kit.Ternary(binaryOrder, new(series+":"), nil),
+			AfterSeries: kit.Ternary(binaryOrder, new(series+";"), nil),
+		})
+	} else {
+		latest, err = s.deps.DB.GetLatestProjectBackup(ctx, policyID)
 	}
-	if len(latest) == 0 {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return new(latest[0].DTO(DTOOptions{})), nil
+	if err != nil {
+		return nil, fmt.Errorf("failed to load the latest project backup: %w", err)
+	}
+	return new(backupDTO(&latest, DTOOptions{})), nil
 }
 
 func (s *Service) resumeScheduled(ctx context.Context, previous types.SchedulerRun, requester *types.BackupRequester, recoveryData []byte) error {
@@ -1055,18 +1133,24 @@ func (s *Service) backUpScheduled(ctx context.Context, run policies.ScheduledBac
 	if s.deps.Engine.Disabled() {
 		return rustic.ErrDisabled
 	}
-	admitted, err := s.admitScheduled(ctx, run.ProjectID, run.SeriesID, run.Read)
+	var releaseDestination func()
+	defer func() {
+		if releaseDestination != nil {
+			releaseDestination()
+		}
+	}()
+	admitted, err := s.admitScheduled(ctx, func(destinationID string) { releaseDestination = s.deps.RemoteDestinations.Hold(destinationID) }, run.ProjectID, run.SeriesID, run.Read)
 	if err != nil {
 		return err
 	}
 	defer release(context.WithoutCancel(ctx), admitted.leases)
-	err = s.backUpAdmitted(ctx, admitted, run.Requester)
+	err = s.backUpAdmitted(ctx, admitted, run.Requester, releaseDestination)
 	run.Retain(ctx)
 	return err
 }
 
 func (s *Service) admitScheduled(
-	ctx context.Context, projectID, policyID string, read func(context.Context) (types.CreateProjectBackupRequest, error),
+	ctx context.Context, hold func(destinationID string), projectID, policyID string, read func(context.Context) (types.CreateProjectBackupRequest, error),
 ) (admittedRun, error) {
 	projectLease, err := s.deps.Engine.AwaitRun(ctx, admissionScope, projectID)
 	if err != nil {
@@ -1100,6 +1184,7 @@ func (s *Service) admitScheduled(
 	if err != nil {
 		return fail(err)
 	}
+	hold(request.S3DestinationID)
 	current, err := s.resolvePlan(ctx, project, request, types.SystemUser, true)
 	if err != nil {
 		return fail(err)
@@ -1110,10 +1195,14 @@ func (s *Service) admitScheduled(
 	return admittedRun{policyID: policyID, project: project, plan: current, leases: leases}, nil
 }
 
-func (s *Service) backUpAdmitted(ctx context.Context, admitted admittedRun, requester *types.BackupRequester) (err error) {
+func (s *Service) backUpAdmitted(ctx context.Context, admitted admittedRun, requester *types.BackupRequester, recorded func()) (err error) {
 	p := admitted.plan
-	entry := &ProjectBackup{ //exhaustruct:enforce
-		BaseModel:         database.BaseModel{ID: p.BackupID, CreatedAt: time.Now(), UpdatedAt: nil},
+	now := time.Now().UTC()
+	entry := &database.ProjectBackup{ //exhaustruct:enforce
+		ID:                p.BackupID,
+		CreatedAt:         now,
+		UpdatedAt:         &now,
+		OrphanedAt:        nil,
 		CompletedAt:       nil,
 		ProjectID:         admitted.project.ID,
 		ProjectName:       admitted.project.Name,
@@ -1132,7 +1221,9 @@ func (s *Service) backUpAdmitted(ctx context.Context, admitted admittedRun, requ
 		Files:             p.Files,
 		RemoteInstanceID:  "",
 	}
-	if createErr := s.deps.DB.WithContext(ctx).Create(entry).Error; createErr != nil {
+	createErr := s.deps.DB.CreateProjectBackup(ctx, database.CreateProjectBackupParams(*entry))
+	recorded()
+	if createErr != nil {
 		return fmt.Errorf("failed to save project backup: %w", createErr)
 	}
 	defer func() {
@@ -1141,7 +1232,7 @@ func (s *Service) backUpAdmitted(ctx context.Context, admitted admittedRun, requ
 		})
 	}()
 	if recordErr := s.record(ctx, p.ProjectID, checkpoint{Plan: p}); recordErr != nil {
-		return recordErr
+		return errors.Join(recordErr, s.fail(context.WithoutCancel(ctx), entry.ID, recordErr.Error()))
 	}
 	localChecked, executeErr := s.execute(ctx, entry, p, requester)
 	if ctx.Err() != nil {
@@ -1160,7 +1251,7 @@ func (s *Service) expire(ctx context.Context, seriesID string, keep int, include
 		return err
 	}
 	if !includeRemote {
-		entries = slices.DeleteFunc(entries, func(entry *ProjectBackup) bool {
+		entries = slices.DeleteFunc(entries, func(entry database.ProjectBackup) bool {
 			return entry.LocalSnapshotID == ""
 		})
 	}
@@ -1184,7 +1275,7 @@ func (s *Service) PruneUnmanagedBackups(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	byProject := make(map[string][]*ProjectBackup)
+	byProject := make(map[string][]database.ProjectBackup)
 	for _, entry := range entries {
 		byProject[entry.ProjectID] = append(byProject[entry.ProjectID], entry)
 	}
@@ -1228,10 +1319,8 @@ func (s *Service) PruneUnmanagedBackups(ctx context.Context) error {
 }
 
 func (s *Service) expiredUnmanaged(ctx context.Context, sweep types.UnmanagedBackupSweep) ([]string, error) {
-	var candidates []ProjectBackup
-	if err := s.deps.DB.WithContext(ctx).Model(&ProjectBackup{}).Select("id", "policy_id").
-		Where("status <> ? AND trigger = ? AND policy_id <> '' AND remote_instance_id = ''", types.VolumeBackupStatusRunning, types.VolumeBackupTriggerScheduled).
-		Find(&candidates).Error; err != nil {
+	candidates, err := s.deps.DB.ListScheduledProjectBackups(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to load unmanaged project backups: %w", err)
 	}
 	managed, err := s.policies.Managed(ctx)
@@ -1252,66 +1341,72 @@ func (s *Service) DiscoverBackups(ctx context.Context, opts DiscoverOptions) (in
 	if err != nil {
 		return 0, nil, err
 	}
-	var repositories []backupInternal.Repository
-	var destinationIDs, instanceIDs, warnings []string
+	var searched []searchedRepository
+	var warnings []string
 	var listErr error
 	if opts.Local {
 		local, localErr := s.deps.Repository.Local(ctx, dockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
 		if localErr != nil {
 			listErr = fmt.Errorf("open the local repository: %w", localErr)
 		} else {
-			repositories, destinationIDs, instanceIDs = append(repositories, local), append(destinationIDs, ""), append(instanceIDs, "")
+			searched = append(searched, searchedRepository{repository: local})
 		}
 	}
 	ownInstance := s.deps.Settings.GetSettingsConfig().InstanceID.Value
 	for _, destinationID := range opts.S3DestinationIDs {
-		configuration, configErr := s.deps.S3Destinations.Configuration(ctx, destinationID)
+		configuration, configErr := s.deps.RemoteDestinations.Configuration(ctx, destinationID)
 		if configErr != nil {
-			warnings = append(warnings, fmt.Sprintf("open S3 destination %s: %v", destinationID, configErr))
+			warnings = append(warnings, fmt.Sprintf("open remote destination %s: %v", destinationID, configErr))
 			continue
 		}
-		roots, rootsErr := s3.ListRepositoryRoots(ctx, configuration, backupInternal.VolumeRoot)
+		roots, rootsErr := remotestore.ListRepositoryRoots(ctx, configuration, backupInternal.VolumeRoot)
 		if rootsErr != nil {
-			warnings = append(warnings, fmt.Sprintf("list repositories in S3 destination %s: %v", destinationID, rootsErr))
+			warnings = append(warnings, fmt.Sprintf("list repositories in remote destination %s: %v", destinationID, rootsErr))
 			continue
 		}
 		for _, root := range roots {
 			remote, remoteErr := s.deps.Repository.Remote(ctx, destinationID, root)
 			if remoteErr != nil {
-				warnings = append(warnings, fmt.Sprintf("open S3 destination %s instance %s: %v", destinationID, root, remoteErr))
+				warnings = append(warnings, fmt.Sprintf("open remote destination %s instance %s: %v", destinationID, root, remoteErr))
 				continue
 			}
-			repositories, destinationIDs, instanceIDs = append(repositories, remote), append(destinationIDs, destinationID), append(instanceIDs, kit.Ternary(root == ownInstance, "", root))
+			searched = append(searched, searchedRepository{
+				configuration:   configuration,
+				repository:      remote,
+				s3DestinationID: destinationID,
+				instanceID:      kit.Ternary(root == ownInstance, "", root),
+			})
 		}
 	}
 	var found []foundSnapshot
-	for index, repository := range repositories {
-		access, snapshotsErr := s.deps.Repository.Open(ctx, dockerClient, repository, backupInternal.PasswordOptions{ReadOnly: instanceIDs[index] != ""})
+	for _, source := range searched {
+		access, snapshotsErr := s.deps.Repository.Open(ctx, dockerClient, source.repository, backupInternal.PasswordOptions{ReadOnly: source.instanceID != ""})
 		listed := access.Snapshots
 		if snapshotsErr == nil && listed == nil {
-			listed, snapshotsErr = s.deps.Engine.ListSnapshots(ctx, dockerClient, repository, access.Password)
+			listed, snapshotsErr = s.deps.Engine.ListSnapshots(ctx, dockerClient, source.repository, access.Password)
 		}
 		switch {
 		case snapshotsErr == nil:
 		case errors.Is(snapshotsErr, backupInternal.ErrRepositoryMissing):
 			continue
-		case instanceIDs[index] != "":
-			slog.WarnContext(ctx, "Skipped another Arcane instance's backup repository that this instance cannot open", "repository", repository.ID, "error", snapshotsErr)
+		case source.instanceID != "":
+			slog.WarnContext(ctx, "Skipped another Arcane instance's backup repository that this instance cannot open", "repository", source.repository.ID, "error", snapshotsErr)
 			continue
-		case destinationIDs[index] == "":
-			listErr = errors.Join(listErr, fmt.Errorf("list project snapshots in %s: %w", repository.ID, snapshotsErr))
+		case source.s3DestinationID == "":
+			listErr = errors.Join(listErr, fmt.Errorf("list project snapshots in %s: %w", source.repository.ID, snapshotsErr))
 			continue
 		default:
-			warnings = append(warnings, fmt.Sprintf("list project snapshots in %s: %v", repository.ID, snapshotsErr))
+			warnings = append(warnings, fmt.Sprintf("list project snapshots in %s: %v", source.repository.ID, snapshotsErr))
 			continue
 		}
 		for _, snapshot := range listed {
 			if slices.Contains(snapshot.Tags, backupInternal.ProjectSnapshotTag) {
 				found = append(found, foundSnapshot{
+					configuration:   source.configuration,
 					snapshot:        snapshot,
-					s3DestinationID: destinationIDs[index],
-					instanceID:      instanceIDs[index],
-					source:          snapshotSource{password: access.Password, id: snapshot.ID, repository: repository},
+					s3DestinationID: source.s3DestinationID,
+					instanceID:      source.instanceID,
+					source:          snapshotSource{password: access.Password, id: snapshot.ID, repository: source.repository},
 				})
 			}
 		}
@@ -1331,7 +1426,7 @@ func (s *Service) DiscoverAfterRestore(ctx context.Context) error {
 	if err := s.deps.SyncProjects(ctx); err != nil {
 		return fmt.Errorf("sync projects before discovering their backups: %w", err)
 	}
-	destinations, err := s.deps.S3Destinations.ListAllS3Destinations(ctx)
+	destinations, err := s.deps.RemoteDestinations.ListAllRemoteDestinations(ctx)
 	if err != nil {
 		return err
 	}
@@ -1367,7 +1462,7 @@ func (s *Service) importSnapshots(ctx context.Context, dockerClient *mobyClient.
 	if err != nil {
 		return 0, nil, err
 	}
-	existing := make(map[string]*ProjectBackup, len(stored))
+	existing := make(map[string]database.ProjectBackup, len(stored))
 	for _, entry := range stored {
 		existing[entry.ID] = entry
 	}
@@ -1400,7 +1495,7 @@ func (s *Service) importSnapshots(ctx context.Context, dockerClient *mobyClient.
 			return cmp.Compare(a.snapshot.Summary.TotalBytesProcessed, b.snapshot.Summary.TotalBytesProcessed)
 		})
 		if entry, recordedBefore := existing[backupID]; recordedBefore {
-			filled, fillWarnings, fillErr := s.addFoundCopies(ctx, dockerClient, *entry, localSnapshot, remoteSnapshot, largest.snapshot.Summary.TotalBytesProcessed)
+			filled, fillWarnings, fillErr := s.addFoundCopies(ctx, dockerClient, entry, localSnapshot, remoteSnapshot, largest.snapshot.Summary.TotalBytesProcessed)
 			warnings, importErr = append(warnings, fillWarnings...), errors.Join(importErr, fillErr)
 			recorded += int(filled)
 			continue
@@ -1443,9 +1538,12 @@ func (s *Service) importSnapshots(ctx context.Context, dockerClient *mobyClient.
 			releaseBackups(ctx)
 			continue
 		}
-		createdAt := cmp.Or(manifest.CreatedAt, slices.MinFunc(snapshots, func(a, b foundSnapshot) int { return a.snapshot.Time.Compare(b.snapshot.Time) }).snapshot.Time)
-		entry := ProjectBackup{ //exhaustruct:enforce
-			BaseModel:         database.BaseModel{ID: backupID, CreatedAt: createdAt, UpdatedAt: nil},
+		createdAt := cmp.Or(manifest.CreatedAt, slices.MinFunc(snapshots, func(a, b foundSnapshot) int { return a.snapshot.Time.Compare(b.snapshot.Time) }).snapshot.Time).UTC()
+		entry := database.ProjectBackup{ //exhaustruct:enforce
+			ID:                backupID,
+			CreatedAt:         createdAt,
+			UpdatedAt:         new(time.Now().UTC()),
+			OrphanedAt:        nil,
 			CompletedAt:       new(createdAt),
 			ProjectID:         projectID,
 			ProjectName:       cmp.Or(first.snapshot.Label, manifest.Project.Name),
@@ -1464,18 +1562,47 @@ func (s *Service) importSnapshots(ctx context.Context, dockerClient *mobyClient.
 			Files:             !slices.Contains(first.snapshot.Tags, volumesOnlyTag),
 			RemoteInstanceID:  remoteSnapshot.instanceID,
 		}
-		createErr := s.deps.DB.WithContext(ctx).Create(&entry).Error
+		created, goneWarning, createErr := s.createFound(ctx, &entry, remoteSnapshot)
 		releaseBackups(ctx)
+		if goneWarning != "" {
+			warnings = append(warnings, goneWarning)
+		}
 		if createErr != nil {
 			importErr = errors.Join(importErr, createErr)
 			continue
 		}
-		recorded++
+		recorded += kit.Ternary(created, 1, 0)
 	}
 	return recorded, warnings, importErr
 }
 
-func (s *Service) addFoundCopies(ctx context.Context, dockerClient *mobyClient.Client, entry ProjectBackup, localSnapshot, remoteSnapshot foundSnapshot, size int64) (int64, []string, error) {
+func (s *Service) checkFoundDestination(ctx context.Context, found foundSnapshot) error {
+	current, err := s.deps.RemoteDestinations.Configuration(ctx, found.s3DestinationID)
+	if err != nil {
+		return err
+	}
+	if !remotestore.SameLocation(found.configuration, current) {
+		return errors.New("remote destination was moved while its backups were listed")
+	}
+	return nil
+}
+
+func (s *Service) createFound(ctx context.Context, entry *database.ProjectBackup, remote foundSnapshot) (created bool, warning string, err error) {
+	defer s.deps.RemoteDestinations.Hold(entry.S3DestinationID)()
+	if entry.RemoteSnapshotID != "" {
+		if destinationErr := s.checkFoundDestination(ctx, remote); destinationErr != nil {
+			warning = fmt.Sprintf("open the remote destination of project backup %s: %v", entry.ID, destinationErr)
+			if entry.LocalSnapshotID == "" {
+				return false, warning, nil
+			}
+			entry.Destination, entry.RemoteSnapshotID, entry.S3DestinationID, entry.RemoteInstanceID = types.VolumeBackupDestinationLocal, "", "", ""
+		}
+	}
+	err = s.deps.DB.CreateProjectBackup(ctx, database.CreateProjectBackupParams(*entry))
+	return err == nil, warning, err
+}
+
+func (s *Service) addFoundCopies(ctx context.Context, dockerClient *mobyClient.Client, entry database.ProjectBackup, localSnapshot, remoteSnapshot foundSnapshot, size int64) (int64, []string, error) {
 	interrupted := entry.Status == types.VolumeBackupStatusFailed && (entry.Error == interruptedError || (entry.LocalSnapshotID == "" && entry.RemoteSnapshotID == ""))
 	if !interrupted && entry.Status != types.VolumeBackupStatusSucceeded {
 		return 0, nil, nil
@@ -1497,30 +1624,37 @@ func (s *Service) addFoundCopies(ctx context.Context, dockerClient *mobyClient.C
 			*copied = foundSnapshot{}
 		}
 	}
+	defer s.deps.RemoteDestinations.Hold(remoteSnapshot.s3DestinationID)()
+	if remoteSnapshot.snapshot.ID != "" {
+		if destinationErr := s.checkFoundDestination(ctx, remoteSnapshot); destinationErr != nil {
+			warnings = append(warnings, fmt.Sprintf("open the remote destination of project backup %s: %v", entry.ID, destinationErr))
+			remoteSnapshot = foundSnapshot{}
+		}
+	}
 	hasLocal, hasRemote := localSnapshot.snapshot.ID != "", remoteSnapshot.snapshot.ID != ""
 	addLocal, addRemote := hasLocal && entry.LocalSnapshotID == "", hasRemote && entry.RemoteSnapshotID == ""
 	verified := interrupted && ((hasLocal && localSnapshot.snapshot.ID == entry.LocalSnapshotID) || (hasRemote && remoteSnapshot.snapshot.ID == entry.RemoteSnapshotID))
 	if !addLocal && !addRemote && !verified {
 		return 0, warnings, nil
 	}
-	updates := map[string]any{"destination": backupInternal.Destination(backupInternal.DestinationOptions{
-		Local:  entry.LocalSnapshotID != "" || hasLocal,
-		Remote: entry.RemoteSnapshotID != "" || hasRemote,
-	})}
-	if addLocal {
-		updates["local_snapshot_id"] = localSnapshot.snapshot.ID
-	}
-	if addRemote {
-		updates["remote_snapshot_id"], updates["s3_destination_id"], updates["remote_instance_id"] = remoteSnapshot.snapshot.ID, remoteSnapshot.s3DestinationID, remoteSnapshot.instanceID
-	}
-	if interrupted {
-		updates["status"], updates["error"], updates["size"] = types.VolumeBackupStatusSucceeded, "", size
-	}
-	filled := s.deps.DB.WithContext(ctx).Model(&ProjectBackup{}).
-		Where("id = ? AND status = ? AND COALESCE(local_snapshot_id, '') = ? AND COALESCE(remote_snapshot_id, '') = ?",
-			entry.ID, entry.Status, entry.LocalSnapshotID, entry.RemoteSnapshotID).
-		Updates(updates)
-	return filled.RowsAffected, warnings, filled.Error
+	filled, err := s.deps.DB.AddFoundProjectBackupCopies(ctx, database.AddFoundProjectBackupCopiesParams{ //exhaustruct:enforce
+		Destination: backupInternal.Destination(backupInternal.DestinationOptions{
+			Local:  entry.LocalSnapshotID != "" || hasLocal,
+			Remote: entry.RemoteSnapshotID != "" || hasRemote,
+		}),
+		FoundLocalSnapshotID:  kit.Ternary(addLocal, &localSnapshot.snapshot.ID, nil),
+		FoundRemoteSnapshotID: kit.Ternary(addRemote, &remoteSnapshot.snapshot.ID, nil),
+		S3DestinationID:       kit.Ternary(addRemote, &remoteSnapshot.s3DestinationID, nil),
+		RemoteInstanceID:      kit.Ternary(addRemote, &remoteSnapshot.instanceID, nil),
+		Error:                 kit.Ternary(interrupted, new(""), nil),
+		Size:                  kit.Ternary(interrupted, &size, nil),
+		UpdatedAt:             new(time.Now().UTC()),
+		ID:                    entry.ID,
+		Status:                entry.Status,
+		LocalSnapshotID:       entry.LocalSnapshotID,
+		RemoteSnapshotID:      entry.RemoteSnapshotID,
+	})
+	return filled, warnings, err
 }
 
 func snapshotTag(tags []string, prefix string) string {
@@ -1581,12 +1715,14 @@ func (s *Service) StartRestore(ctx context.Context, opts StartRestoreOptions) (s
 		return "", err
 	}
 	p := restorePlan{
-		RestoreState: backupInternal.RestoreState{Redeploy: opts.Request.Redeploy, Create: create, MayStop: len(active) > 0},
-		ID:           uuid.New().String(),
-		BackupID:     entry.ID,
-		ProjectID:    project.ID,
-		Volumes:      targets,
-		Files:        files,
+		Redeploy:  opts.Request.Redeploy,
+		Create:    create,
+		MayStop:   len(active) > 0,
+		ID:        uuid.New().String(),
+		BackupID:  entry.ID,
+		ProjectID: project.ID,
+		Volumes:   targets,
+		Files:     files,
 	}
 	if permErr := common.Classify(common.ErrForbidden, middleware.RequireResourcePermissions(ctx, opts.EnvironmentID, authz.ResourceTypeProject, opts.ProjectID, p.extraPermissions())); permErr != nil {
 		return "", permErr
@@ -1712,11 +1848,11 @@ func (s *Service) recoverRestore(ctx context.Context, input restoreRun, activity
 	if index < 0 {
 		return errors.New("the restore was interrupted by a restart before it changed the project; nothing was restored")
 	}
-	var settled int64
-	if err := s.deps.DB.WithContext(ctx).Table("activities").Where("id = ? AND status = ?", activityID, types.ActivityStatusFailed).Count(&settled).Error; err != nil {
-		return err
+	entry, loadErr := s.deps.DB.GetActivity(ctx, activityID)
+	if loadErr != nil && !errors.Is(loadErr, sql.ErrNoRows) {
+		return loadErr
 	}
-	if settled > 0 {
+	if entry.Status == string(types.ActivityStatusFailed) {
 		return errors.New("the restore was interrupted by a system restore; the project was left as it is")
 	}
 	var recorded restorePlan
@@ -1809,14 +1945,17 @@ func (s *Service) prepareRestore(ctx context.Context, p restorePlan) (restorePla
 		return restorePlan{}, common.Classify(common.ErrConflict, fmt.Errorf("project %s started after the restore was requested; start the restore again", project.Name))
 	}
 	return restorePlan{
-		RestoreState: backupInternal.RestoreState{Redeploy: p.Redeploy, Create: create, MayStop: p.MayStop, Running: len(active) > 0},
-		ID:           p.ID,
-		BackupID:     p.BackupID,
-		ProjectID:    p.ProjectID,
-		ProjectPath:  kit.Ternary(p.Files, project.Path, ""),
-		ComposeName:  composeName,
-		Volumes:      targets,
-		Files:        p.Files,
+		Redeploy:    p.Redeploy,
+		Create:      create,
+		MayStop:     p.MayStop,
+		Running:     len(active) > 0,
+		ID:          p.ID,
+		BackupID:    p.BackupID,
+		ProjectID:   p.ProjectID,
+		ProjectPath: kit.Ternary(p.Files, project.Path, ""),
+		ComposeName: composeName,
+		Volumes:     targets,
+		Files:       p.Files,
 	}, nil
 }
 
@@ -1886,7 +2025,7 @@ func (s *Service) missingVolumes(ctx context.Context, project types.Project, man
 	}
 	var create []mobyClient.VolumeCreateOptions
 	for _, target := range targets {
-		if path.IsAbs(target.Key) {
+		if filepath.IsAbs(target.Key) {
 			continue
 		}
 		current := resolved[slices.IndexFunc(resolved, func(volume types.ProjectVolume) bool { return volume.Key == target.Key })]
@@ -1984,8 +2123,12 @@ func (s *Service) safetyBackup(ctx context.Context, p restorePlan) (string, erro
 	if err != nil {
 		return "", err
 	}
-	entry := &ProjectBackup{ //exhaustruct:enforce
-		BaseModel:         database.BaseModel{ID: uuid.New().String(), CreatedAt: time.Now(), UpdatedAt: nil},
+	now := time.Now().UTC()
+	entry := &database.ProjectBackup{ //exhaustruct:enforce
+		ID:                uuid.New().String(),
+		CreatedAt:         now,
+		UpdatedAt:         &now,
+		OrphanedAt:        nil,
 		CompletedAt:       nil,
 		ProjectID:         project.ID,
 		ProjectName:       project.Name,
@@ -2004,7 +2147,7 @@ func (s *Service) safetyBackup(ctx context.Context, p restorePlan) (string, erro
 		Files:             p.Files,
 		RemoteInstanceID:  "",
 	}
-	if createErr := s.deps.DB.WithContext(ctx).Create(entry).Error; createErr != nil {
+	if createErr := s.deps.DB.CreateProjectBackup(ctx, database.CreateProjectBackupParams(*entry)); createErr != nil {
 		return "", fmt.Errorf("failed to save the safety backup: %w", createErr)
 	}
 	safety := plan{BackupID: entry.ID, ProjectID: project.ID, Volumes: captured, LocalEnabled: true, Files: p.Files}
@@ -2203,7 +2346,7 @@ func (s *Service) envSharer(ctx context.Context, projectID, file string) (string
 	return "", nil
 }
 
-func (s *Service) restorable(ctx context.Context, projectID, backupID string) (*ProjectBackup, error) {
+func (s *Service) restorable(ctx context.Context, projectID, backupID string) (*database.ProjectBackup, error) {
 	entry, err := s.load(ctx, backupID)
 	if err != nil {
 		return nil, err
@@ -2217,7 +2360,7 @@ func (s *Service) restorable(ctx context.Context, projectID, backupID string) (*
 	return entry, nil
 }
 
-func (s *Service) open(ctx context.Context, dockerClient *mobyClient.Client, entry *ProjectBackup) (snapshotSource, types.ProjectManifest, error) {
+func (s *Service) open(ctx context.Context, dockerClient *mobyClient.Client, entry *database.ProjectBackup) (snapshotSource, types.ProjectManifest, error) {
 	var errs []error
 	for _, remote := range []bool{false, true} {
 		id := kit.Ternary(remote, entry.RemoteSnapshotID, entry.LocalSnapshotID)
@@ -2244,7 +2387,7 @@ func (s *Service) open(ctx context.Context, dockerClient *mobyClient.Client, ent
 	return snapshotSource{}, types.ProjectManifest{}, errors.Join(errs...)
 }
 
-func (s *Service) repository(ctx context.Context, dockerClient *mobyClient.Client, entry *ProjectBackup, remote bool) (backupInternal.Repository, error) {
+func (s *Service) repository(ctx context.Context, dockerClient *mobyClient.Client, entry *database.ProjectBackup, remote bool) (backupInternal.Repository, error) {
 	if remote {
 		return s.deps.Repository.Remote(ctx, entry.S3DestinationID, entry.RemoteInstanceID)
 	}

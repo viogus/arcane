@@ -1,12 +1,12 @@
 <script lang="ts">
+	import type { Environment, VersionInfo } from '@getarcaneapp/types';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Spinner } from '@getarcaneapp/ui/spinner';
 	import { createSubscriber } from 'svelte/reactivity';
 
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import { HealthIcon, TagIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Environment, EnvironmentStatus } from '#lib/types/environment.js';
-	import type { VersionInfo } from '#lib/types/version.js';
+	import { getEnvironmentStatusLabel, getEnvironmentStatusVariant } from '#lib/utils/docker.js';
 	import { formatRelativeTime } from '#lib/utils/formatting.js';
 
 	let {
@@ -17,24 +17,11 @@
 		versionInformation
 	}: {
 		environment: Environment;
-		currentStatus: EnvironmentStatus;
+		currentStatus: Environment['status'];
 		isLoadingVersion: boolean;
 		remoteVersion: VersionInfo | null;
 		versionInformation: VersionInfo | null | undefined;
 	} = $props();
-
-	let statusBadge = $derived.by((): { text: string; variant: 'green' | 'amber' | 'red' } => {
-		switch (currentStatus) {
-			case 'online':
-				return { text: m.common_online(), variant: 'green' };
-			case 'pending':
-				return { text: m.common_pending(), variant: 'amber' };
-			case 'error':
-				return { text: m.common_error(), variant: 'red' };
-			default:
-				return { text: m.common_offline(), variant: 'red' };
-		}
-	});
 
 	let localDisplayVersion = $derived(
 		versionInformation?.displayVersion ||
@@ -63,8 +50,8 @@
 </script>
 
 <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-	<Badge variant={statusBadge.variant} minWidth="20">
-		{statusBadge.text}
+	<Badge variant={getEnvironmentStatusVariant(currentStatus)} minWidth="20">
+		{getEnvironmentStatusLabel(currentStatus)}
 	</Badge>
 	{#if !environment.dockerHost?.trim()}
 		<div class="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -94,10 +81,8 @@
 				{/if}
 			{:else if currentStatus === 'online'}
 				<span>{m.environments_version_unavailable()}</span>
-			{:else if currentStatus === 'error'}
-				<span>{m.common_error()}</span>
 			{:else}
-				<span>{m.common_offline()}</span>
+				<span>{getEnvironmentStatusLabel(currentStatus)}</span>
 			{/if}
 		</div>
 	{/if}

@@ -34,7 +34,7 @@ type (
 		LatestCreated *time.Time `json:"latestCreated,omitempty"`
 		Error         string     `json:"error"`
 		BlockedReason string     `json:"blockedReason,omitempty"`
-		AuthMethod    string     `json:"authMethod,omitempty"`
+		AuthMethod    string     `json:"authMethod,omitempty" enum:"anonymous,credential,unknown,none"`
 		AuthUsername  string     `json:"authUsername,omitempty"`
 		AuthRegistry  string     `json:"authRegistry,omitempty"`
 
@@ -45,7 +45,7 @@ type (
 	}
 
 	ImageUsedBy struct {
-		Type string `json:"type"`
+		Type string `json:"type" enum:"stack,project,container"`
 		Name string `json:"name"`
 		ID   string `json:"id,omitempty"`
 	}
@@ -81,32 +81,33 @@ type (
 		Hardened          *HardenedImageInfo        `json:"hardened,omitempty"`
 
 		EnvironmentTag
-		ID               string        `json:"id" sortable:"true"`
-		Repo             string        `json:"repo" sortable:"true"`
-		Tag              string        `json:"tag" sortable:"true"`
+		ID               string        `json:"id"`
+		Repo             string        `json:"repo"`
+		Tag              string        `json:"tag"`
 		RepoTags         []string      `json:"repoTags"`
 		RepoDigests      []string      `json:"repoDigests"`
 		UsedBy           []ImageUsedBy `json:"usedBy,omitempty"`
 		PinnedReferences []string      `json:"pinnedReferences,omitempty"`
 
-		Created     int64 `json:"created" sortable:"true"`
-		Size        int64 `json:"size" sortable:"true"`
+		Created     int64 `json:"created"`
+		Size        int64 `json:"size"`
 		VirtualSize int64 `json:"virtualSize"`
-		InUse       bool  `json:"inUse" sortable:"true"`
+		InUse       bool  `json:"inUse"`
+		Internal    bool  `json:"internal,omitempty" doc:"Whether Arcane uses this image for its own work"`
 	}
 
 	ImageAttestationList struct {
 		ImageRef      string             `json:"imageRef"`
 		SubjectDigest string             `json:"subjectDigest"`
 		Platform      string             `json:"platform,omitempty"`
-		Source        string             `json:"source,omitempty"`
+		Source        string             `json:"source,omitempty" enum:"daemon,registry"`
 		Attestations  []ImageAttestation `json:"attestations"`
 	}
 
 	ImageReleaseNotes struct {
 		ImageRef    string `json:"imageRef"`
 		Version     string `json:"version,omitempty"`
-		Status      string `json:"status"`
+		Status      string `json:"status" enum:"found,not_found,unavailable,link,no_source"`
 		SourceURL   string `json:"sourceUrl,omitempty"`
 		ReleaseURL  string `json:"releaseUrl,omitempty"`
 		ReleaseName string `json:"releaseName,omitempty"`
@@ -251,21 +252,21 @@ type (
 
 	//nolint:recvcheck // Rows read the environment by value and set it through a pointer.
 	ImageBuildRecord struct {
-		CreatedAt       time.Time         `json:"createdAt" sortable:"true"`
+		CreatedAt       time.Time         `json:"createdAt"`
 		BuildArgs       map[string]string `json:"buildArgs,omitempty"`
 		UserID          *string           `json:"userId,omitempty"`
 		Username        *string           `json:"username,omitempty"`
 		Digest          *string           `json:"digest,omitempty"`
 		ErrorMessage    *string           `json:"errorMessage,omitempty"`
 		Output          *string           `json:"output,omitempty"`
-		CompletedAt     *time.Time        `json:"completedAt,omitempty" sortable:"true"`
+		CompletedAt     *time.Time        `json:"completedAt,omitempty"`
 		DurationMs      *int64            `json:"durationMs,omitempty"`
 		Labels          map[string]string `json:"labels,omitempty"`
 		Ulimits         map[string]string `json:"ulimits,omitempty"`
-		ID              string            `json:"id" sortable:"true"`
+		ID              string            `json:"id"`
 		EnvironmentID   string            `json:"environmentId"`
 		EnvironmentName string            `json:"environmentName,omitempty"`
-		Status          string            `json:"status" sortable:"true"`
+		Status          string            `json:"status" enum:"running,success,failed"`
 		Provider        string            `json:"provider,omitempty"`
 		ContextDir      string            `json:"contextDir"`
 		Dockerfile      string            `json:"dockerfile,omitempty"`

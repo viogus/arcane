@@ -1,13 +1,12 @@
 <script lang="ts">
+	import type { PruneAllRequest, Settings } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import PruneModePicker, { defaultPruneDuration } from '#lib/components/prune/prune-mode-picker.svelte';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Settings } from '#lib/types/settings.js';
-	import type { PruneAllRequest } from '#lib/types/system.js';
 
 	interface Props {
 		defaults?: Partial<Settings> | null;
@@ -164,8 +163,8 @@
 		</SettingsRow>
 	</SettingsSection>
 
-	<div class="grid grid-cols-2 gap-3">
-		<ArcaneButton action="cancel" onclick={handleCancel} disabled={isPruning} class="w-full" />
+	<div class="flex flex-wrap gap-3">
+		<ArcaneButton action="cancel" onclick={handleCancel} disabled={isPruning} class="flex-1" />
 		<ArcaneButton
 			action="remove"
 			onclick={handleConfirm}
@@ -173,7 +172,7 @@
 			loading={isPruning}
 			customLabel={m.prune_button({ count: selectedCount })}
 			loadingLabel={m.common_action_pruning()}
-			class="w-full"
+			class="flex-1"
 		/>
 	</div>
 </div>

@@ -19,11 +19,11 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 
 | Image                         | Tags                       |
 | ----------------------------- | -------------------------- |
-| `ghcr.io/viogus/arcane`       | `latest`, `3.5.0-cdf.1`, … |
-| `ghcr.io/viogus/arcane-agent` | `latest`, `3.5.0-cdf.1`, … |
+| `ghcr.io/viogus/arcane`       | `latest`, `3.6.0-cdf.1`, … |
+| `ghcr.io/viogus/arcane-agent` | `latest`, `3.6.0-cdf.1`, … |
 
-- `+` is not valid in a Docker tag, so a build labelled `3.5.0+cdf.1` is published as
-  `3.5.0-cdf.1`; the version embedded in the binary keeps the `+`.
+- `+` is not valid in a Docker tag, so a build labelled `3.6.0+cdf.1` is published as
+  `3.6.0-cdf.1`; the version embedded in the binary keeps the `+`.
 - Images are the **lean** variant: the same static binary on `scratch`, with the CA bundle
   and embedded zoneinfo (`time/tzdata`) inside the image. They are about 34 MB smaller than the
   distroless build. Note that because `scratch` ships no glibc/shared libraries, Arcane
@@ -32,7 +32,7 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
   `.github/workflows/publish.yml` on GitHub-hosted runners:
 
   ```bash
-  gh workflow run publish.yml -f version=3.5.0+cdf.1 -f move_latest=true
+  gh workflow run publish.yml -f version=3.6.0+cdf.1 -f move_latest=true
   ```
 
   `--ref` defaults to `main`; pass `--ref 2.x` to build the frozen 2.x line.
@@ -95,8 +95,10 @@ renumber it past the fork's versions instead of moving an applied migration: ups
 `00125` `resource_role_assignments` and `00126` `group_idp_mappings` became 00127–00128, upstream
 00127 `image_patches_patched_ref_index` became 00129, upstream 3.2.1+'s 00128
 `seed_operation_timeouts` and 00129 `gitops_redeploy_policy` became 00130–00131, upstream
-3.3.x's 00130–00140 became 00132–00142, and upstream 3.4.x–3.5.x's 00141–00152 became
-00143–00154.
+3.3.x's 00130–00140 became 00132–00142, upstream 3.4.x–3.5.x's 00141–00152 became
+00143–00154, and upstream 3.6.x's 00153–00176 became 00155–00178 (with
+`00170_environment_consistency` scoping `idx_environments_agent_url` to non-empty `api_url`
+so multiple docker-host environments do not collide).
 
 ## Upgrading 2.x → 3.x
 
@@ -112,7 +114,7 @@ Upstream v3 is a breaking release; the parts that bite a deployment:
    database restored, not just the old image.
 3. **The agent was renamed** and enrollment replaced the shared registration flow:
    re-enroll agents from the manager rather than reusing old tokens.
-4. Image tags are unchanged in shape (`3.5.0-cdf.1`), but `latest` now points at 3.x.
+4. Image tags are unchanged in shape (`3.6.0-cdf.1`), but `latest` now points at 3.x.
 
 ## Local development
 

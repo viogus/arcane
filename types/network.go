@@ -124,7 +124,7 @@ type (
 		EnvironmentTag
 		ID       string                      `json:"id"`
 		Name     string                      `json:"name"`
-		Type     NetworkTopologyNodeType     `json:"type"`
+		Type     NetworkTopologyNodeType     `json:"type" enum:"network,container"`
 		Metadata NetworkTopologyNodeMetadata `json:"metadata"`
 	}
 
@@ -164,14 +164,15 @@ func NewNetworkSummary(n mobyNetwork.Summary) NetworkSummary {
 	}
 	//exhaustruct:enforce
 	return NetworkSummary{
-		EnvironmentTag: EnvironmentTag{EnvironmentID: "", EnvironmentName: ""},
-		ID:             n.ID,
-		Name:           n.Name,
-		Driver:         n.Driver,
-		Scope:          n.Scope,
-		Created:        n.Created,
-		Options:        n.Options,
-		Labels:         n.Labels,
+		EnvironmentID:   "",
+		EnvironmentName: "",
+		ID:              n.ID,
+		Name:            n.Name,
+		Driver:          n.Driver,
+		Scope:           n.Scope,
+		Created:         n.Created,
+		Options:         n.Options,
+		Labels:          n.Labels,
 		//exhaustruct:enforce
 		IPAM: NetworkIPAM{
 			Driver:  n.IPAM.Driver,

@@ -1,18 +1,17 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { PermissionsManifest, Role, RoleBody } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Input } from '@getarcaneapp/ui/input';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
 	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { CopyIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { Role, PermissionsManifest } from '#lib/types/role.js';
-	import type { RoleWritable } from '#lib/types/ui/role.js';
 	import { normalizePermissionSelection } from '#lib/utils/permissions.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
@@ -22,7 +21,7 @@
 		role: Role | null;
 		manifest: PermissionsManifest;
 		isLoading?: boolean;
-		onSubmit: (data: Pick<Role, RoleWritable>) => void | Promise<void>;
+		onSubmit: (data: Pick<Role, keyof RoleBody>) => void | Promise<void>;
 		onClone?: () => void;
 	};
 
@@ -147,7 +146,7 @@
 						action={role ? 'save' : 'create'}
 						type="submit"
 						class="flex-1"
-						customLabel={role ? m.roles_save_changes() : undefined}
+						customLabel={role ? m.common_save_changes() : undefined}
 						loading={isLoading}
 						disabled={isLoading}
 					/>

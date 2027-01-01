@@ -1,14 +1,14 @@
 <script lang="ts">
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+	import { Switch } from '@getarcaneapp/ui/switch';
 	import { createQuery } from '@tanstack/svelte-query';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import RowListEditor from '#lib/components/form/row-list-editor.svelte';
 	import SettingsRow from '#lib/components/settings/settings-row.svelte';
 	import SettingsSection from '#lib/components/settings/settings-section.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { getSettingsReadOnly, hasSettingsReadOnly } from '#lib/hooks/settings-form-context.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { projectDirectoriesQuery } from '#lib/query/projects.js';
@@ -91,7 +91,9 @@
 			>
 				<ArcaneButton
 					action="base"
-					customLabel="{m.manage()} · {m.directory_count({ count: formInputs.projectsDirectories.value.length })}"
+					customLabel="{m.manage()} · {formInputs.projectsDirectories.value.length === 1
+						? m.directory_count_one()
+						: m.directory_count({ count: formInputs.projectsDirectories.value.length })}"
 					onclick={() => {
 						draft = formInputs.projectsDirectories.value.map((row) => ({ ...row }));
 						open = true;

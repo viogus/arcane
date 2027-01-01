@@ -1,15 +1,16 @@
 <script lang="ts">
+	import type { DockerInfo } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createQueries, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { onMount, onDestroy, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { SvelteMap } from 'svelte/reactivity';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import FeatureDisabled from '#lib/components/features/feature-disabled.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { BULK_FETCH_MAX_ITEMS, BULK_FETCH_PAGE_SIZE } from '#lib/constants/table-pagination.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import {
@@ -38,7 +39,6 @@
 	import { activityStore } from '#lib/stores/activity.store.svelte.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { featureStore } from '#lib/stores/features.store.svelte.js';
-	import type { DockerInfo } from '#lib/types/dockerinfo.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { extractApiErrorMessage, parallelRefresh } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -48,6 +48,8 @@
 		environmentFilterIds,
 		fetchAcrossEnvironments,
 		hasShownPermission,
+		limitEnvironments,
+		throwIfAllFailed,
 		withFailedEnvironments
 	} from '#lib/utils/environments.js';
 	import { ResourceListPageState } from '#lib/utils/resource-list-page.svelte.js';
@@ -71,7 +73,7 @@
 	const scope = $derived(environmentStore.shownKey);
 	const emptyPage = () => ({
 		data: [],
-		pagination: { totalPages: 0, totalItems: 0, currentPage: 1, itemsPerPage: 20 }
+		pagination: { totalPages: 0, totalItems: 0, currentPage: 1, itemsPerPage: 20, hasNextPage: false }
 	});
 
 	const vulnerabilityManagementEnabled = $derived(vulnerabilityEnvironments().length > 0);
@@ -265,7 +267,7 @@
 				activities
 					.filter(
 						(activity) =>
-							environmentIds.includes(activity.sourceEnvironmentId || activity.environmentId) &&
+							environmentIds.includes(activity.sourceEnvironmentId || activity.environmentId || '') &&
 							(activity.type === 'image_patch' || activity.type === 'vulnerability_scan') &&
 							(activity.status === 'queued' || activity.status === 'running')
 					)
@@ -291,10 +293,11 @@
 		const fetchImagesPage = (page: number) =>
 			fetchAcrossEnvironments(
 				environments,
-				{ pagination: { page, limit: BULK_FETCH_PAGE_SIZE } },
+				{ pagination: { page, limit: BULK_FETCH_PAGE_SIZE }, includeInternal: true },
 				(id, request, config) => imageService.getImagesForEnvironment(id, request, config)
 			);
 		const firstPage = await fetchImagesPage(1);
+		throwIfAllFailed(firstPage.failedEnvironments ?? [], limitEnvironments(environments).included.length);
 		const imagePages = [firstPage];
 		for (
 			let page = 2;
@@ -361,13 +364,21 @@
 		}
 
 		if (failed === 0 && skipped.length > 0) {
-			toast.warning(m.security_scan_all_success({ count: succeeded }));
+			toast.warning(
+				succeeded === 1 ? m.security_scan_all_success_one() : m.security_scan_all_success({ count: succeeded })
+			);
 		} else if (failed === 0) {
-			toast.success(m.security_scan_all_success({ count: succeeded }));
+			toast.success(
+				succeeded === 1 ? m.security_scan_all_success_one() : m.security_scan_all_success({ count: succeeded })
+			);
 		} else if (succeeded === 0) {
-			toast.error(m.security_scan_all_failed({ count: failed }));
+			toast.error(failed === 1 ? m.security_scan_all_failed_one() : m.security_scan_all_failed({ count: failed }));
 		} else {
-			toast.warning(m.security_scan_all_partial({ succeeded, failed }));
+			toast.warning(
+				succeeded === 1
+					? m.security_scan_all_partial_one({ failed })
+					: m.security_scan_all_partial({ succeeded, failed })
+			);
 		}
 
 		await refreshAll();

@@ -1,13 +1,12 @@
+import type { Template, UserPreferences } from '@getarcaneapp/types';
+import { arcaneButtonVariants, actionConfigs } from '@getarcaneapp/ui/arcane-button';
 import { toast } from 'svelte-sonner';
 import { parseDocument } from 'yaml';
 import { z } from 'zod/v4';
 
-import { arcaneButtonVariants, actionConfigs } from '#lib/components/arcane-button/variants.js';
 import { m } from '#lib/paraglide/messages.js';
 import { templateService } from '#lib/services/template-service.js';
 import userStore from '#lib/stores/user-store.svelte.js';
-import type { Template } from '#lib/types/template.js';
-import type { ProjectEditorLayout } from '#lib/types/user.js';
 import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 import { tryCatch } from '#lib/utils/try-catch.js';
 import { workspaceFileBasename } from '#lib/utils/workspace-files.js';
@@ -68,7 +67,7 @@ export function composeWorkspaceTabs(
 	}));
 }
 
-export type ProjectEditorLayoutMode = Exclude<ProjectEditorLayout, 'auto'>;
+export type ProjectEditorLayoutMode = Exclude<NonNullable<UserPreferences['defaultProjectEditorLayout']>, 'auto'>;
 
 export function composeMayRenameManagedVolumes(content: string): boolean {
 	if (!content.trim()) return false;
@@ -96,7 +95,7 @@ export function composeMayRenameManagedVolumes(content: string): boolean {
 	}
 }
 
-export function projectEditorLayoutPreference(): ProjectEditorLayout {
+export function projectEditorLayoutPreference(): NonNullable<UserPreferences['defaultProjectEditorLayout']> {
 	const value = userStore.current?.preferences?.defaultProjectEditorLayout;
 	return value === 'classic' || value === 'tree' ? value : 'auto';
 }
@@ -116,6 +115,14 @@ export function templateNameSlug(name: string): string {
 // ComposeContentProjectName so the name lock engages identically on both sides.
 export function extractComposeYamlName(content: string): string | null {
 	if (!content?.trim()) return null;
+	const topLevelLines = content
+		.split('\n')
+		.filter((line) => line.trim() && !line.trimStart().startsWith('#'))
+		.filter((line, index) => index === 0 || !line.startsWith(' '));
+	const hasOnlyOtherKeys = topLevelLines.every(
+		(line) => line.charAt(0) >= 'a' && line.charAt(0) <= 'z' && !line.startsWith('name')
+	);
+	if (hasOnlyOtherKeys) return null;
 	try {
 		const doc = parseDocument(content);
 		if (doc.errors.length > 0) return null;

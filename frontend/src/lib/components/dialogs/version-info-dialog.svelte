@@ -1,17 +1,16 @@
 <script lang="ts">
+	import type { Settings, VersionInfo } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { CopyButton } from '@getarcaneapp/ui/copy-button';
+	import { ResponsiveDialog } from '@getarcaneapp/ui/responsive-dialog';
+	import { Switch } from '@getarcaneapp/ui/switch';
 	import { mode } from 'mode-watcher';
 	import { toast } from 'svelte-sonner';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
-	import { ResponsiveDialog } from '#lib/components/ui/responsive-dialog/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
 	import { ExternalLinkIcon, GithubIcon, BookOpenIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import settingsStore from '#lib/stores/config-store.svelte.js';
-	import { GLOBAL_SCOPE } from '#lib/types/role.js';
-	import type { Settings } from '#lib/types/settings.js';
-	import type { VersionInfo } from '#lib/types/version.js';
+	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { logoBranding } from '#lib/utils/branding.js';
@@ -84,7 +83,7 @@
 		<div class="flex items-center gap-3">
 			<img src={logoUrl} alt="Arcane" class={branding.development ? 'size-10' : 'size-7 object-contain'} />
 			<div class="flex flex-col gap-0.5">
-				<span class="text-xl leading-none">{m.version_info_title()}</span>
+				<span class="text-xl leading-tight">{m.version_info_title()}</span>
 				<span class="text-sm font-normal text-muted-foreground">
 					{displayInfo.displayVersion || displayInfo.currentVersion}
 				</span>
@@ -99,11 +98,11 @@
 
 		{@render infoRowWithCopy(m.version_info_full_commit(), displayInfo.revision, displayInfo.revision)}
 
-		{@render infoRow(m.go_version(), displayInfo.goVersion || '-')}
+		{@render infoRow(m.go_version(), displayInfo.goVersion || '—')}
 
-		{@render infoRow(m.version_info_node_version(), displayInfo.nodeVersion || '-')}
+		{@render infoRow(m.version_info_node_version(), displayInfo.nodeVersion || '—')}
 
-		{@render infoRow(m.version_info_sveltekit_version(), displayInfo.svelteKitVersion || '-')}
+		{@render infoRow(m.version_info_sveltekit_version(), displayInfo.svelteKitVersion || '—')}
 
 		{#if displayInfo.buildTime && displayInfo.buildTime !== 'unknown'}
 			{@render infoRow(m.build_time(), displayInfo.buildTime, false)}
@@ -160,7 +159,7 @@
 	<div class="flex flex-col items-start gap-1 border-b border-border/50 py-3 last:border-0">
 		<span class="text-sm font-medium text-foreground">{label}</span>
 		<span class={['break-all text-muted-foreground', mono ? 'font-mono text-xs' : 'text-sm']} title={value ?? ''}>
-			{value || '-'}
+			{value || '—'}
 		</span>
 	</div>
 {/snippet}

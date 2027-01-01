@@ -1,9 +1,15 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { ImageSearchResult } from '@getarcaneapp/types';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { Checkbox } from '@getarcaneapp/ui/checkbox';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as Tabs from '@getarcaneapp/ui/tabs';
 	import { createQuery } from '@tanstack/svelte-query';
 	import { onDestroy, tick } from 'svelte';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import KeyValueEditor from '#lib/components/form/key-value-editor.svelte';
 	import NetworkAttachmentEditor from '#lib/components/form/network-attachment-editor.svelte';
@@ -12,11 +18,6 @@
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import VolumeMountEditor from '#lib/components/form/volume-mount-editor.svelte';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		CloseIcon,
 		ContainersIcon,
@@ -29,7 +30,6 @@
 	import { networkListForEnvironmentQuery } from '#lib/query/networks.js';
 	import { volumeListForEnvironmentQuery } from '#lib/query/volumes.js';
 	import { imageService } from '#lib/services/image-service.js';
-	import type { ImageSearchResult } from '#lib/types/image.js';
 	import { preventDefault, createForm } from '#lib/utils/settings.svelte.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -374,6 +374,7 @@
 							<FormInput
 								label={m.common_cpus()}
 								type="number"
+								step="any"
 								placeholder="0"
 								disabled={submitting}
 								bind:input={inputs.cpus}
@@ -497,7 +498,7 @@
 			disabled={submitting}
 			loading={submitting}
 			class="w-full sm:w-auto"
-			customLabel={mode === 'create' ? m.common_create_button({ resource: m.container() }) : m.common_save()}
+			customLabel={mode === 'create' ? undefined : m.common_save_changes()}
 		/>
 	</div>
 </form>

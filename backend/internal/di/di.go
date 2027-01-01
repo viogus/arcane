@@ -21,6 +21,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/config"
 	containerInternal "getarcane.dev/arcane/v3/internal/container"
 	"getarcane.dev/arcane/v3/internal/database"
+	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	diagnosticsInternal "getarcane.dev/arcane/v3/internal/diagnostics"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
@@ -42,7 +43,6 @@ import (
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
-	s3Internal "getarcane.dev/arcane/v3/internal/s3"
 	"getarcane.dev/arcane/v3/internal/scheduler"
 	sessionInternal "getarcane.dev/arcane/v3/internal/session"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
@@ -156,7 +156,6 @@ var (
 				localRegistry *registryInternal.ContainerRegistryService,
 				localUploads *uploadInternal.UploadService,
 				cfg *config.Config,
-				policies *backupInternal.Policies,
 			) *projectInternal.ProjectService {
 				return projectInternal.NewProjectService(projectInternal.ProjectServiceParams{
 					DB:                       db,
@@ -171,7 +170,6 @@ var (
 					Uploads:                  localUploads,
 					Config:                   cfg,
 					KVService:                localKv,
-					Policies:                 policies,
 				})
 			},
 			provideBackupEngine,
@@ -199,11 +197,11 @@ var (
 				})
 			},
 			provideGitRepositoryService,
-			func(db *database.DB, localEnvironment *environmentInternal.EnvironmentService) *s3Internal.S3DestinationService {
-				return s3Internal.NewS3DestinationService(s3Internal.S3DestinationServiceParams{
+			func(db *database.DB, localEnvironment *environmentInternal.EnvironmentService) *destinationInternal.RemoteDestinationService {
+				return destinationInternal.NewRemoteDestinationService(destinationInternal.RemoteDestinationServiceParams{
 					DB:                     db,
-					CheckRemoteReferences:  localEnvironment.CheckS3DestinationReferences,
-					ForgetRemoteReferences: localEnvironment.ForgetS3DestinationReferences,
+					CheckRemoteReferences:  localEnvironment.CheckRemoteDestinationReferences,
+					ForgetRemoteReferences: localEnvironment.ForgetRemoteDestinationReferences,
 				})
 			},
 			func(
@@ -308,9 +306,9 @@ var (
 					MTLS:            mtls,
 				})
 			},
-			func(service *s3Internal.S3DestinationService, localEnvironment *environmentInternal.EnvironmentService) *s3Internal.Module {
-				return s3Internal.New(service, func(ctx context.Context) {
-					localEnvironment.QueueRemoteSync(ctx, "S3 destinations", localEnvironment.SyncS3DestinationsToEnvironment)
+			func(service *destinationInternal.RemoteDestinationService, localEnvironment *environmentInternal.EnvironmentService) *destinationInternal.Module {
+				return destinationInternal.New(service, func(ctx context.Context) {
+					localEnvironment.QueueRemoteSync(ctx, "remote destinations", localEnvironment.SyncRemoteDestinationsToEnvironment)
 				})
 			},
 			func(service *registryInternal.ContainerRegistryService, localEnvironment *environmentInternal.EnvironmentService) *registryInternal.Module {

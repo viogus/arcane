@@ -1,4 +1,6 @@
 <script lang="ts">
+	import type { ContainerRegistry, ContainerRegistryBody } from '@getarcaneapp/types';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
 
@@ -6,10 +8,7 @@
 	import SwitchWithLabel from '#lib/components/form/labeled-switch.svelte';
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { ContainerRegistry } from '#lib/types/containerregistry.js';
-	import type { ContainerRegistryCreate, ContainerRegistryUpdate } from '#lib/types/ui/containerregistry.js';
 	import { parseLines } from '#lib/utils/form-parsers.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
@@ -17,7 +16,7 @@
 	type ContainerRegistryFormProps = {
 		open: boolean;
 		registryToEdit: ContainerRegistry | null;
-		onSubmit: (detail: { registry: ContainerRegistryCreate | ContainerRegistryUpdate; isEditMode: boolean }) => void;
+		onSubmit: (detail: { registry: ContainerRegistryBody; isEditMode: boolean }) => void;
 		isLoading: boolean;
 	};
 
@@ -33,7 +32,7 @@
 	const formSchema = z
 		.object({
 			registryType: z.enum(['generic', 'ecr']),
-			url: z.string().trim().min(1, m.registry_url_is_required()),
+			url: z.string().trim(),
 			username: z.string().trim(),
 			token: z.string().trim(),
 			description: z.string().trim(),
@@ -56,6 +55,7 @@
 
 			// Both key fields empty means the host's IAM role is used; otherwise they must come as a pair.
 			const storedSecretKept = isEditMode && !!registryToEdit?.awsAccessKeyId;
+			if (!data.url) addIssue('url', m.registry_url_is_required());
 			if (!data.awsRegion) addIssue('awsRegion', m.registries_aws_region_required());
 			if (data.awsSecretAccessKey && !data.awsAccessKeyId) {
 				addIssue('awsAccessKeyId', m.registries_aws_access_key_id_required());
@@ -69,7 +69,7 @@
 
 	function formValues(): RegistryFormValues {
 		return {
-			registryType: registryToEdit?.registryType ?? 'generic',
+			registryType: registryToEdit?.registryType === 'ecr' ? 'ecr' : 'generic',
 			url: registryToEdit?.url ?? '',
 			username: registryToEdit?.username ?? '',
 			token: '',
@@ -90,7 +90,7 @@
 
 	let isECR = $derived(form.inputs.registryType.value === 'ecr');
 
-	function registryFields(values: RegistryFormValues): ContainerRegistryCreate {
+	function registryFields(values: RegistryFormValues): ContainerRegistryBody {
 		return {
 			...values,
 			// ECR hides this switch and the server rejects it there, so a value set before switching types must not be sent.
@@ -127,7 +127,7 @@
 			label={m.registries_url()}
 			type="text"
 			placeholder={m.registries_url_placeholder()}
-			description={m.registries_url_description()}
+			description={isECR ? undefined : m.registries_url_description()}
 			bind:input={form.inputs.url}
 		/>
 
@@ -202,7 +202,7 @@
 			loading={isLoading}
 			editing={isEditMode}
 			onSubmit={handleSubmit}
-			submitLabel={isEditMode ? m.common_save_changes() : m.common_add_button({ resource: m.common_registry() })}
+			submitLabel={isEditMode ? m.common_save_changes() : m.common_add()}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

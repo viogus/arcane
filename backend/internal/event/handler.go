@@ -114,7 +114,7 @@ func (h *EventHandler) GetEventStats(ctx context.Context, input *GetEventStatsIn
 
 func (h *EventHandler) GetEventsByEnvironment(ctx context.Context, input *GetEventsByEnvironmentInput) (*handlerutil.Page[types.Event], error) {
 	if input.EnvironmentID == "" {
-		return nil, huma.Error400BadRequest("Environment ID is required")
+		return nil, huma.Error400BadRequest("Agent ID is required")
 	}
 
 	params := handlerutil.PaginationParams(input.Start, input.Limit, input.Sort, input.Order, input.Search)
@@ -126,8 +126,9 @@ func (h *EventHandler) GetEventsByEnvironment(ctx context.Context, input *GetEve
 	if input.Type != "" {
 		params.Filters["type"] = input.Type
 	}
+	params.Filters["environmentId"] = input.EnvironmentID
 
-	events, paginationResp, err := paginateEvents(h.eventService.db.WithContext(ctx).Model(&Event{}).Where("environment_id = ?", input.EnvironmentID), params)
+	events, paginationResp, err := h.eventService.ListEventsPaginated(ctx, params)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to list events: " + err.Error())
 	}

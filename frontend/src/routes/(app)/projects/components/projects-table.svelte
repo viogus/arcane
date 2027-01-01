@@ -1,5 +1,11 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { PaginatedProject, Project, ProjectTag, ProjectTagOption } from '@getarcaneapp/types';
+	import * as ArcaneTooltip from '@getarcaneapp/ui/arcane-tooltip';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { Switch } from '@getarcaneapp/ui/switch';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { mode } from 'mode-watcher';
 	import type { Snippet } from 'svelte';
@@ -7,11 +13,11 @@
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import type { ColumnSpec, MobileFieldVisibility, BulkAction } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
 	import { PortBadge } from '#lib/components/badges/index.js';
 	import ProjectTransferDialog, {
 		projectTransferTargets
@@ -20,10 +26,6 @@
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import ProjectTagEditor from '#lib/components/project-tag-editor.svelte';
 	import ProjectUpdateItem from '#lib/components/project-update-item.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { Switch } from '#lib/components/ui/switch/index.js';
 	import {
 		AlertIcon,
 		ContainersIcon,
@@ -48,8 +50,6 @@
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { projectService } from '#lib/services/project-service.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import type { Project, ProjectTagColor, ProjectTagOption } from '#lib/types/project.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -62,7 +62,7 @@
 		getProjectUpdateVariant
 	} from '#lib/utils/docker.js';
 	import { type EnvironmentPage, type EnvironmentRow, hasShownPermission, rowKey } from '#lib/utils/environments.js';
-	import { capitalizeFirstLetter, formatDateTimeShort } from '#lib/utils/formatting.js';
+	import { capitalizeFirstLetter } from '#lib/utils/formatting.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 	import { summarizeUpdateCheckResult } from '#lib/utils/update-actions.js';
 
@@ -83,7 +83,7 @@
 		availableTags = [],
 		emptyState
 	}: {
-		projects: EnvironmentPage<Paginated<Project>>;
+		projects: EnvironmentPage<PaginatedProject>;
 		selectedIds: string[];
 		requestOptions: SearchPaginationSortRequest;
 		withoutFilters?: boolean;
@@ -144,7 +144,7 @@
 		}
 	}
 
-	async function handleTagToggle(project: ProjectRow, name: string, attached: boolean, color: ProjectTagColor) {
+	async function handleTagToggle(project: ProjectRow, name: string, attached: boolean, color: ProjectTag['color']) {
 		const response = await projectService.updateProjectTag(project.id, name, attached, color, project.environmentId);
 		if (attached && !tagCatalog.some((tag) => tag.name === name)) {
 			tagCatalog = [...tagCatalog, { name, color }].sort((a, b) => a.name.localeCompare(b.name));
@@ -251,7 +251,7 @@
 					sortable: false,
 					cell: PortsCell
 				},
-				{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cell: CreatedCell },
+				{ accessorKey: 'createdAt', title: m.common_created(), sortable: true, cellComponent: RelativeTimeCell },
 				{ accessorKey: 'serviceCount', title: m.services(), sortable: true },
 				{ id: 'label', accessorFn: () => '', title: m.common_labels(), hidden: true }
 			] satisfies ColumnSpec<ProjectRow>[]
@@ -463,10 +463,6 @@
 	<PortBadge ports={getPublishedPorts(item)} environmentId={item.environmentId} />
 {/snippet}
 
-{#snippet CreatedCell({ value }: { value: unknown })}
-	{#if value}{formatDateTimeShort(String(value))}{/if}
-{/snippet}
-
 {#snippet ProjectMobileCardSnippet({
 	item,
 	mobileFieldVisibility
@@ -558,7 +554,7 @@
 			(mobileFieldVisibility['createdAt'] ?? true) && item.createdAt
 				? {
 						label: m.common_created(),
-						getValue: (item: ProjectRow) => formatDateTimeShort(item.createdAt),
+						getValue: (item: ProjectRow) => item.createdAt,
 						icon: CalendarIcon
 					}
 				: undefined
@@ -692,7 +688,7 @@
 		<IfPermitted perm="projects:delete" {envId}>
 			<ActionMenuItem
 				destructive
-				onclick={() => handleDestroyProject(item.id, envId)}
+				onclick={() => handleDestroyProject(item.id, item.name, envId)}
 				disabled={isBulkActionRunning || !!status}
 				icon={TrashIcon}
 				label={m.compose_destroy()}

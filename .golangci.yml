@@ -98,12 +98,14 @@ linters:
           files:
             - '**/internal/database/migrations/**'
           deny:
-            - pkg: gorm.io
-              desc: Go migrations must use raw SQL, not GORM models.
-            - pkg: getarcane.dev/arcane/v3/internal
-              desc: Go migrations must not depend on application packages that change after the migration version.
-            - pkg: getarcane.dev/types
-              desc: Go migrations must not depend on shared contracts that change after the migration version.
+            - pkg: github.com/pressly/goose
+              desc: Write migrations as .sql files, not Go migrations.
+        generate:
+          files:
+            - '**/cli/pkg/generate/**'
+          deny:
+            - pkg: getarcane.dev/cli/v3/internal
+              desc: The backend embeds this package, so it must not pull in the CLI's TUI dependencies.
 
     exhaustruct_v5:
       explicit-mode: true
@@ -152,6 +154,8 @@ linters:
           alias: buildInternal
         - pkg: getarcane.dev/arcane/v3/internal/container
           alias: containerInternal
+        - pkg: getarcane.dev/arcane/v3/internal/destination
+          alias: destinationInternal
         - pkg: getarcane.dev/arcane/v3/internal/diagnostics
           alias: diagnosticsInternal
         - pkg: getarcane.dev/arcane/v3/internal/docker
@@ -206,8 +210,6 @@ linters:
           alias: registryInternal
         - pkg: getarcane.dev/arcane/v3/internal/role
           alias: roleInternal
-        - pkg: getarcane.dev/arcane/v3/internal/s3
-          alias: s3Internal
         - pkg: getarcane.dev/arcane/v3/internal/scim
           alias: scimInternal
         - pkg: getarcane.dev/arcane/v3/internal/search

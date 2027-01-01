@@ -1,18 +1,19 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import type { ContainerRegistry, ContainerRegistryPullUsage, PaginatedContainerRegistry } from '@getarcaneapp/types';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import type { Snippet } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
-	import CreatedAtCell from '#lib/components/arcane-table/cells/created-at-cell.svelte';
 	import EnabledStatusCell from '#lib/components/arcane-table/cells/enabled-status-cell.svelte';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import type { ColumnSpec, MobileFieldVisibility, BulkAction } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import {
 		RegistryIcon,
 		UserIcon,
@@ -25,8 +26,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { containerRegistryService } from '#lib/services/container-registry-service.js';
-	import type { Paginated } from '#lib/types/base.js';
-	import type { ContainerRegistry, ContainerRegistryPullUsage } from '#lib/types/containerregistry.js';
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { bulkConfirmAndRun, confirmAndRun } from '#lib/utils/bulk-actions.js';
@@ -42,7 +41,7 @@
 		onEditRegistry,
 		emptyState
 	}: {
-		registries: Paginated<ContainerRegistry>;
+		registries: PaginatedContainerRegistry;
 		selectedIds: string[];
 		requestOptions: SearchPaginationSortRequest;
 		pullUsageByRegistry?: Record<string, ContainerRegistryPullUsage>;
@@ -70,17 +69,35 @@
 		if (usage.remaining !== undefined && usage.limit !== undefined) {
 			return m.registries_pull_limit_value({ remaining: usage.remaining, limit: usage.limit });
 		}
-		return m.registries_observed_pulls_value({ count: usage.observedPulls });
+		return usage.observedPulls === 1
+			? m.registries_observed_pulls_value_one()
+			: m.registries_observed_pulls_value({ count: usage.observedPulls });
 	}
 
 	function handleDeleteSelected(ids: string[]) {
 		if (!ids?.length) return;
 		const selectedRegistryIds = [...ids];
 
+		const title =
+			selectedRegistryIds.length === 1
+				? m.common_remove_title({ resource: m.common_registry() })
+				: m.registries_remove_selected_title({ count: selectedRegistryIds.length });
+		const message =
+			selectedRegistryIds.length === 1
+				? m.registries_remove_selected_message_one()
+				: m.registries_remove_selected_message({ count: selectedRegistryIds.length });
+		const success =
+			selectedRegistryIds.length === 1
+				? m.common_remove_success({ resource: m.common_registry() })
+				: m.registries_bulk_remove_success({ count: selectedRegistryIds.length });
+		const failure =
+			selectedRegistryIds.length === 1
+				? m.common_remove_failed({ resource: m.resource_registry() })
+				: m.registries_bulk_remove_failed({ count: selectedRegistryIds.length });
 		bulkConfirmAndRun({
 			ids: selectedRegistryIds,
-			title: m.registries_remove_selected_title({ count: selectedRegistryIds.length }),
-			message: m.registries_remove_selected_message({ count: selectedRegistryIds.length }),
+			title,
+			message,
 			confirmLabel: m.common_remove(),
 			destructive: true,
 			run: (id) => {
@@ -88,10 +105,10 @@
 				return containerRegistryService.deleteRegistry(id);
 			},
 			messages: {
-				success: (count) => m.registries_bulk_remove_success({ count }),
+				success: () => success,
 				partial: (success, total, failed) =>
 					m.common_bulk_remove_partial({ success, total, failed, resource: m.registries_title() }),
-				failure: () => m.registries_bulk_remove_failed({ count: selectedRegistryIds.length })
+				failure: () => failure
 			},
 			setLoading: (loading) => (isLoading.removing = loading),
 			onComplete: async ({ success }) => {
@@ -175,7 +192,7 @@
 			accessorKey: 'createdAt',
 			title: m.common_created(),
 			sortable: true,
-			cellComponent: CreatedAtCell
+			cellComponent: RelativeTimeCell
 		}
 	] satisfies ColumnSpec<ContainerRegistry>[];
 
@@ -224,7 +241,7 @@
 	{#if item.registryType === 'ecr'}
 		<span class="font-mono text-sm">{maskAccessKeyId(item.awsAccessKeyId)}</span>
 	{:else}
-		<span class="font-mono text-sm">{String(item.username ?? m.common_na())}</span>
+		<span class="font-mono text-sm">{String(item.username ?? '—')}</span>
 	{/if}
 {/snippet}
 

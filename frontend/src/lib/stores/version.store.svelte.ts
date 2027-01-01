@@ -1,14 +1,9 @@
 import { page } from '$app/state';
+import type { VersionInfo, VersionStreamEvent } from '@getarcaneapp/types';
 
 import { STREAM_CHANNEL_VERSION } from '#lib/services/stream-service.js';
 import { toAppVersionInformation } from '#lib/services/version-service.js';
 import { clientStream } from '#lib/stores/client-stream.js';
-import type { VersionInfo } from '#lib/types/version.js';
-
-type VersionStreamEvent = {
-	type: string;
-	info?: Partial<VersionInfo>;
-};
 
 function createVersionStore() {
 	let streamed = $state.raw<VersionInfo>();

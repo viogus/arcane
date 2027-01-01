@@ -1,6 +1,6 @@
 <script lang="ts">
-	import type { ActivityStatus } from '#lib/types/activity.js';
-	import { cn } from '#lib/utils.js';
+	import type { Activity } from '@getarcaneapp/types';
+	import { cn } from '@getarcaneapp/ui/utils';
 
 	import { activityStatusLabel } from './activity-labels';
 
@@ -9,7 +9,7 @@
 		size = 'default',
 		class: className
 	}: {
-		status: ActivityStatus;
+		status: Activity['status'];
 		size?: 'sm' | 'default';
 		class?: string;
 	} = $props();

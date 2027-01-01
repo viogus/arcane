@@ -1,4 +1,9 @@
 <script lang="ts">
+	import type { EnvironmentRef, PodCreateRequest } from '@getarcaneapp/types';
+	import * as Accordion from '@getarcaneapp/ui/accordion';
+	import { Input } from '@getarcaneapp/ui/input';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { z } from 'zod/v4';
 
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
@@ -9,13 +14,7 @@
 	import SelectWithLabel from '#lib/components/form/select-with-label.svelte';
 	import LabelsAccordionItem from '#lib/components/sheets/labels-accordion-item.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as Accordion from '#lib/components/ui/accordion/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import { m } from '#lib/paraglide/messages.js';
-	import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-	import type { PodCreateRequest } from '#lib/types/podman.js';
 	import { applyApiFieldError } from '#lib/utils/api.js';
 	import { destinationEnvironmentId } from '#lib/utils/environments.js';
 	import { parseList } from '#lib/utils/form-parsers.js';
@@ -964,11 +963,6 @@
 	</form>
 
 	{#snippet footer()}
-		<SheetFooterActions
-			bind:open
-			loading={isLoading}
-			onSubmit={handleSubmit}
-			submitLabel={m.common_create_button({ resource: m.podman_pod() })}
-		/>
+		<SheetFooterActions bind:open loading={isLoading} onSubmit={handleSubmit} />
 	{/snippet}
 </ResponsiveDialog.Root>

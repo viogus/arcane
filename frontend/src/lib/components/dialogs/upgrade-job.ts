@@ -1,32 +1,38 @@
+import type { UpgradeJobResult } from '@getarcaneapp/types';
+import type { CodeBlockLineToken } from '@getarcaneapp/ui/code-block';
 import type { Attachment } from 'svelte/attachments';
+import { on } from 'svelte/events';
 
-import type { CodeBlockLineToken } from '#lib/components/ui/code-block/index.js';
 import { m } from '#lib/paraglide/messages.js';
-import type { UpgradeJobResult, UpgradeJobResultStatus, UpgradeJobStage } from '#lib/types/system.js';
+import { MANAGER_ENVIRONMENT_ID } from '#lib/stores/upgrade-job.store.svelte.js';
 
 const completedColors = {
 	badge: 'border-success/40 bg-success/10 text-success',
-	text: 'text-muted-foreground'
+	text: 'text-muted-foreground',
+	bar: 'bg-success'
 };
 
 const warningColors = {
 	badge: 'border-warning/40 bg-warning/10 text-warning',
-	text: 'text-warning'
+	text: 'text-warning',
+	bar: 'bg-warning'
 };
 
 export const upgradeStatusDisplay: Record<
-	UpgradeJobResultStatus,
-	{ label: () => string; badge: string; text: string }
+	UpgradeJobResult['status'],
+	{ label: () => string; badge: string; text: string; bar: string }
 > = {
 	pending: {
 		label: m.common_pending,
 		badge: 'border-border bg-muted/40 text-muted-foreground/60',
-		text: 'text-muted-foreground'
+		text: 'text-muted-foreground',
+		bar: 'bg-muted'
 	},
 	updating: {
 		label: m.common_action_updating,
 		badge: 'border-primary/40 bg-primary/10 text-primary',
-		text: 'text-primary'
+		text: 'text-primary',
+		bar: 'bg-primary'
 	},
 	updated: { label: m.common_updated, ...completedColors },
 	up_to_date: { label: m.image_update_up_to_date_title, ...completedColors },
@@ -35,11 +41,12 @@ export const upgradeStatusDisplay: Record<
 	failed: {
 		label: m.common_failed,
 		badge: 'border-destructive/40 bg-destructive/10 text-destructive',
-		text: 'text-destructive'
+		text: 'text-destructive',
+		bar: 'bg-destructive'
 	}
 };
 
-export const upgradeStages: Array<{ stage: UpgradeJobStage; label: () => string }> = [
+export const upgradeStages: Array<{ stage: NonNullable<UpgradeJobResult['stage']>; label: () => string }> = [
 	{ stage: 'checking', label: m.environments_update_all_stage_checking },
 	{ stage: 'starting', label: m.environments_update_all_stage_starting },
 	{ stage: 'pulling', label: m.environments_update_all_stage_pulling },
@@ -48,7 +55,7 @@ export const upgradeStages: Array<{ stage: UpgradeJobStage; label: () => string 
 	{ stage: 'verifying', label: m.environments_update_all_stage_verifying }
 ];
 
-export const upgradeStageLabels: Record<UpgradeJobStage, () => string> = {
+export const upgradeStageLabels: Record<NonNullable<UpgradeJobResult['stage']>, () => string> = {
 	checking: m.environments_update_all_stage_checking,
 	starting: m.environments_update_all_stage_starting,
 	pulling: m.environments_update_all_stage_pulling,
@@ -56,6 +63,15 @@ export const upgradeStageLabels: Record<UpgradeJobStage, () => string> = {
 	reconnecting: m.environments_update_all_stage_reconnecting,
 	verifying: m.environments_update_all_stage_verifying
 };
+
+export function upgradeResultLabel(result: UpgradeJobResult): string {
+	const display = upgradeStatusDisplay[result.status] ?? upgradeStatusDisplay.pending;
+	if (result.status !== 'updating' || !result.stage) return display.label();
+	if (result.stage === 'reconnecting' && result.environmentId === MANAGER_ENVIRONMENT_ID) {
+		return m.environments_update_all_stage_manager_restart();
+	}
+	return (upgradeStageLabels[result.stage] ?? display.label)();
+}
 
 export function formatUpgradeVersions(result: Pick<UpgradeJobResult, 'fromVersion' | 'toVersion'>): string {
 	const from = result.fromVersion?.trim() ?? '';
@@ -65,15 +81,25 @@ export function formatUpgradeVersions(result: Pick<UpgradeJobResult, 'fromVersio
 }
 
 export function createLogTailAttachment(getLength: () => number): Attachment<HTMLDivElement> {
+	let following = true;
+	let scroller: HTMLDivElement | undefined;
+	let top = 0;
 	return (node) => {
 		void getLength();
-		node.scrollTop = node.scrollHeight;
+		if (node === scroller && node.scrollTop < top) following = false;
+		if (following) node.scrollTop = node.scrollHeight;
+		scroller = node;
+		top = node.scrollTop;
+		return on(node, 'scroll', () => {
+			following = node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+			top = node.scrollTop;
+		});
 	};
 }
 
 type UpgradeLogLevel = 'info' | 'pull' | 'ok' | 'warn' | 'error';
 
-type ParsedUpgradeLogLine = {
+export type ParsedUpgradeLogLine = {
 	level: UpgradeLogLevel;
 	summary?: { time?: string; message: string; context?: string; class: string };
 	tokens: CodeBlockLineToken[];

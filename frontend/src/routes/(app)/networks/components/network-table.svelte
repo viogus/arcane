@@ -1,6 +1,7 @@
 <script module lang="ts">
-	import type { NetworkSummary } from '#lib/types/network.js';
-	import type { NetworksPaginatedResponse } from '#lib/types/ui/network.js';
+	import type { NetworkSummary, PaginatedWithCountsNetworkSummaryNetworkUsageCounts } from '@getarcaneapp/types';
+
+	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 
 	function ipamValues(item: NetworkSummary, key: 'subnet' | 'gateway'): string[] {
 		return (item.ipam?.config ?? []).map((c) => c[key]).filter((v): v is string => !!v);
@@ -9,6 +10,8 @@
 
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import * as DropdownMenu from '@getarcaneapp/ui/dropdown-menu';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
 
@@ -20,15 +23,12 @@
 	import RowActionsMenu from '#lib/components/arcane-table/row-actions-menu.svelte';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import { EmptyState } from '#lib/components/states/index.js';
-	import { Badge } from '#lib/components/ui/badge/index.js';
-	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { DEFAULT_NETWORK_NAMES } from '#lib/constants.js';
 	import { NetworksIcon, GlobeIcon, InspectIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { networkService } from '#lib/services/network-service.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { activityToastOptions, extractActivityId } from '#lib/utils/activity-toast.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
@@ -39,7 +39,7 @@
 
 	type FieldVisibility = Record<string, boolean>;
 	type NetworkRow = EnvironmentRow<NetworkSummary>;
-	type NetworkPage = EnvironmentPage<NetworksPaginatedResponse>;
+	type NetworkPage = EnvironmentPage<PaginatedWithCountsNetworkSummaryNetworkUsageCounts>;
 
 	let {
 		networks,
@@ -104,18 +104,34 @@
 			return;
 		}
 
+		const title =
+			ids.length === 1
+				? m.common_delete_title({ resource: m.resource_network() })
+				: m.networks_delete_selected_title({ count: ids.length });
+		const message =
+			ids.length === 1
+				? m.networks_delete_selected_message_one()
+				: m.networks_delete_selected_message({ count: ids.length });
+		const success =
+			ids.length === 1
+				? m.common_delete_success({ resource: m.resource_network_cap() })
+				: m.common_bulk_delete_success({ count: ids.length, resource: m.resource_networks_cap() });
+		const failure =
+			ids.length === 1
+				? m.common_delete_failed({ resource: m.resource_network() })
+				: m.common_bulk_delete_failed({ count: ids.length, resource: m.resource_networks_cap() });
 		bulkConfirmAndRun({
 			ids,
-			title: m.networks_delete_selected_title({ count: ids.length }),
-			message: m.networks_delete_selected_message({ count: ids.length }),
+			title,
+			message,
 			confirmLabel: m.common_delete(),
 			destructive: true,
 			runInEnvironment: (id, environmentId) => networkService.deleteNetwork(id, environmentId),
 			messages: {
-				success: (count) => m.common_bulk_delete_success({ count, resource: m.resource_networks_cap() }),
+				success: () => success,
 				partial: (success, total, failed) =>
 					m.common_bulk_delete_partial({ success, total, failed, resource: m.resource_networks_cap() }),
-				failure: () => m.common_bulk_delete_failed({ count: ids.length, resource: m.resource_networks_cap() })
+				failure: () => failure
 			},
 			setLoading: (loading) => (isLoading.remove = loading),
 			onComplete: async (result) => {

@@ -1,16 +1,13 @@
 <script lang="ts">
+	import type { ApiKey, ApiKeyBody, ApiKeyPermissionGrant, PermissionsManifest } from '@getarcaneapp/types';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
 	import { untrack } from 'svelte';
 	import { z } from 'zod/v4';
 
 	import FormInput from '#lib/components/form/form-input.svelte';
 	import PermissionPicker from '#lib/components/role-editor/permission-picker.svelte';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
 	import * as m from '#lib/paraglide/messages.js';
-	import type { ApiKey } from '#lib/types/apikey.js';
-	import type { ApiKeyPermissionGrant } from '#lib/types/apikey.js';
-	import type { PermissionsManifest } from '#lib/types/role.js';
-	import type { ApiKeyUpdate, PersonalApiKeyCreate } from '#lib/types/ui/apikey.js';
 	import { plainDateFromInstant, plainDateToInstantString } from '#lib/utils/formatting.js';
 	import { changedFields } from '#lib/utils/payload.js';
 	import { normalizePermissionSelection } from '#lib/utils/permissions.js';
@@ -24,8 +21,8 @@
 		availablePermissions?: ApiKeyPermissionGrant[];
 		onSubmit: (
 			data:
-				| { isEditMode: true; apiKeyId: string; apiKey: ApiKeyUpdate }
-				| { isEditMode: false; apiKey: PersonalApiKeyCreate & { permissions?: ApiKeyPermissionGrant[] } }
+				| { isEditMode: true; apiKeyId: string; apiKey: ApiKeyBody }
+				| { isEditMode: false; apiKey: ApiKeyBody & { permissions?: ApiKeyPermissionGrant[] } }
 		) => void;
 		isLoading: boolean;
 	};
@@ -193,7 +190,7 @@
 			submitDisabled={isLoading}
 			submitLoading={isLoading}
 			onSubmit={handleSubmit}
-			submitLabel={isEditMode ? m.common_save_changes() : m.create_api_key()}
+			submitLabel={isEditMode ? m.common_save_changes() : undefined}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

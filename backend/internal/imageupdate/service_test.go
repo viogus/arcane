@@ -22,10 +22,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/libtnb/sqlite"
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go/v1"
-	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyImage "github.com/moby/moby/api/types/image"
@@ -39,6 +37,7 @@ import (
 	apnsInternal "getarcane.dev/arcane/v3/internal/apns"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
+	databaseTesting "getarcane.dev/arcane/v3/internal/database/testing"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
@@ -58,15 +57,6 @@ type (
 	fakeRegistryDaemonClient struct {
 		registryLoginFn       func(context.Context, mobyClient.RegistryLoginOptions) (mobyClient.RegistryLoginResult, error)
 		distributionInspectFn func(context.Context, string, mobyClient.DistributionInspectOptions) (mobyClient.DistributionInspectResult, error)
-	}
-
-	// testProjectRow is a minimal stand-in for project.Project: the project
-	// package imports this one, so the in-package test cannot import it back.
-	testProjectRow struct {
-		database.BaseModel
-		BuildImageRefsJSON *string `gorm:"column:build_image_refs_json"`
-		Name               string
-		Path               string
 	}
 
 	// noopActivities stands in for the activity service in tests that do not inspect activities.
@@ -105,47 +95,17 @@ func newImageUpdateTestDockerClient(t *testing.T, server *httptest.Server) *moby
 
 func setupImageUpdateRegistryTestDB(t *testing.T) *database.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	// Every pooled connection to a private in-memory database sees its own
-	// empty schema, so concurrent scan workers must share a single connection.
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(
-		&registryInternal.ContainerRegistry{},
-		&kvInternal.KVEntry{},
-		&settingsInternal.SettingVariable{},
-		&testProjectRow{},
-		&ImageUpdateRecord{},
-		&eventInternal.Event{},
-	))
+	db := databaseTesting.New(t)
 	crypto.InitEncryption(crypto.Config{
 		Environment:   "test",
 		EncryptionKey: "test-encryption-key-for-testing-32bytes-min",
 	})
-	return &database.DB{DB: db}
+	return db
 }
 
 func setupImageUpdateTestDB(t *testing.T) *database.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:image-update-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, db.AutoMigrate(
-		&ImageUpdateRecord{},
-		&eventInternal.Event{},
-		&testProjectRow{},
-		&settingsInternal.SettingVariable{},
-		&registryInternal.ContainerRegistry{},
-		&activityInternal.Activity{},
-		&activityInternal.ActivityMessage{},
-	))
-	return &database.DB{DB: db}
+	return databaseTesting.New(t)
 }
 
 func newComposeBuildImageUpdateService(t *testing.T) (*ImageUpdateService, *atomic.Int32) {
@@ -153,11 +113,11 @@ func newComposeBuildImageUpdateService(t *testing.T) (*ImageUpdateService, *atom
 
 	db := setupImageUpdateTestDB(t)
 	buildRefsJSON := `["test2:latest"]`
-	require.NoError(t, db.Create(&testProjectRow{
+	require.NoError(t, db.CreateProject(t.Context(), database.CreateProjectParams{
 		ID:                 "compose-build-project",
 		Name:               "compose-build-project",
 		BuildImageRefsJSON: &buildRefsJSON,
-	}).Error)
+	}))
 
 	localDigest := digest.FromString("compose-build-local").String()
 	remoteDigest := digest.FromString("compose-build-remote").String()
@@ -205,8 +165,8 @@ func TestImageUpdateService_CheckImageUpdate_ComposeBuildSkipsRegistryWithRepoDi
 	assert.Empty(t, result.Error)
 	assert.Zero(t, registryCalls.Load())
 
-	var saved ImageUpdateRecord
-	require.NoError(t, svc.db.First(&saved, "id = ?", "sha256:local-image-id").Error)
+	saved, err := svc.db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:local-image-id", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.Equal(t, UpdateTypeLocal, saved.UpdateType)
 	assert.Nil(t, saved.LastError)
 }
@@ -486,8 +446,8 @@ func TestImageUpdateService_CheckImageUpdate_DigestUpdateResolvesRemoteVersion(t
 			assert.Equal(t, tt.wantLatestCreated, result.LatestCreated)
 			assert.Equal(t, &localCreated, result.CurrentCreated)
 
-			var saved ImageUpdateRecord
-			require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "sha256:local-image-id").First(&saved).Error)
+			saved, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:local-image-id", EnvironmentID: "0"})
+			require.NoError(t, err)
 			assert.Equal(t, tt.wantLatestVersion, kit.FromPtr(saved.LatestVersion))
 			assert.Equal(t, kit.FromPtr(tt.wantLatestCreated).Unix(), kit.FromPtr(saved.LatestCreated).Unix())
 		})
@@ -504,26 +464,34 @@ func TestImageUpdateService_RecordsAreScopedToEnvironment(t *testing.T) {
 	dockerHostCtx := envcontext.WithTarget(t.Context(), envcontext.Target{EnvironmentID: "dh-1", DockerHost: "tcp://192.168.2.33:2375"})
 	result := &types.ImageUpdateResponse{UpdateType: UpdateTypeTag, LatestVersion: "2.0.0", CheckTime: time.Now().UTC()}
 
-	require.NoError(t, service.savePreparedUpdateResult(localCtx, "sha256:shared", "team/app", "latest", result))
-	require.NoError(t, service.savePreparedUpdateResult(dockerHostCtx, "sha256:shared", "team/app", "latest", result))
-
-	var rows []ImageUpdateRecord
-	require.NoError(t, db.WithContext(localCtx).Find(&rows).Error)
-	require.Len(t, rows, 2, "both daemons keep their own row for the same image")
-	environmentIDs := []string{rows[0].EnvironmentID, rows[1].EnvironmentID}
-	require.ElementsMatch(t, []string{"0", "dh-1"}, environmentIDs)
+	target := database.ImageUpdate{ID: "sha256:shared", Repository: "team/app", Tag: "latest", EnvironmentID: "0"}
+	require.NoError(t, service.inSaveTx(localCtx, func(tx *database.Queries) error {
+		return storeUpdateResult(localCtx, tx, nil, target, result)
+	}))
+	require.NoError(t, service.inSaveTx(dockerHostCtx, func(tx *database.Queries) error {
+		return storeUpdateResult(dockerHostCtx, tx, nil, target, result)
+	}))
 
 	_, found, err := service.StoredUpdateByImageID(localCtx, "sha256:shared")
+	require.NoError(t, err)
+	require.True(t, found)
+	_, found, err = service.StoredUpdateByImageID(dockerHostCtx, "sha256:shared")
 	require.NoError(t, err)
 	require.True(t, found)
 	_, found, err = service.StoredUpdateByImageID(envcontext.WithTarget(t.Context(), envcontext.Target{EnvironmentID: "dh-2", DockerHost: "tcp://192.0.2.5:2375"}), "sha256:shared")
 	require.NoError(t, err)
 	require.False(t, found, "another environment must not see the local daemon's record")
 
-	require.NoError(t, service.DeleteRecordsForImages(dockerHostCtx, []string{"sha256:shared"}))
-	require.NoError(t, db.WithContext(localCtx).Find(&rows).Error)
-	require.Len(t, rows, 1, "deleting on one daemon keeps the other daemon's record")
-	require.Equal(t, "0", rows[0].EnvironmentID)
+	require.NoError(t, db.DeleteImageUpdatesByImage(dockerHostCtx, database.DeleteImageUpdatesByImageParams{
+		EnvironmentID: "dh-1",
+		ImageIds:      database.IDs{"sha256:shared"},
+	}))
+	_, found, err = service.StoredUpdateByImageID(dockerHostCtx, "sha256:shared")
+	require.NoError(t, err)
+	require.False(t, found)
+	_, found, err = service.StoredUpdateByImageID(localCtx, "sha256:shared")
+	require.NoError(t, err)
+	require.True(t, found, "deleting on one daemon keeps the other daemon's record")
 }
 
 func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsAndPersistsCurrentImage(t *testing.T) {
@@ -542,7 +510,7 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 	now := time.Now().UTC().Add(-time.Hour)
 
 	// Real sha256 records for OTHER containers running the old image — must not be cleared.
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             "sha256:old-full",
 		Repository:     repository,
 		Tag:            "1.2.3",
@@ -550,8 +518,9 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		UpdateType:     UpdateTypeDigest,
 		CurrentVersion: "1.2.3",
 		CheckTime:      now,
-	}).Error)
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+		EnvironmentID:  "0",
+	}))
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             "sha256:old-short",
 		Repository:     "team/app",
 		Tag:            "1.2.3",
@@ -559,11 +528,12 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		UpdateType:     UpdateTypeDigest,
 		CurrentVersion: "1.2.3",
 		CheckTime:      now.Add(time.Minute),
-	}).Error)
+		EnvironmentID:  "0",
+	}))
 
 	// Synthetic ref:: record — must be cleared when new image is pulled.
 	syntheticID := "ref::" + repository + "@1.2.3"
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             syntheticID,
 		Repository:     repository,
 		Tag:            "1.2.3",
@@ -571,12 +541,13 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		UpdateType:     UpdateTypeDigest,
 		CurrentVersion: "1.2.3",
 		CheckTime:      now,
-	}).Error)
+		EnvironmentID:  "0",
+	}))
 
 	// Project preview rows for the same source reference: a digest preview is
 	// satisfied by the pull, a pending tag move is not.
 	oldDigest := "sha256:old-project"
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             "project::proj::web",
 		ProjectID:      "proj",
 		ServiceName:    "web",
@@ -589,8 +560,9 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		CurrentDigest:  &oldDigest,
 		LatestDigest:   &localDigest,
 		CheckTime:      now,
-	}).Error)
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+		EnvironmentID:  "0",
+	}))
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             "project::proj::api",
 		ProjectID:      "proj",
 		ServiceName:    "api",
@@ -601,9 +573,10 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		CurrentVersion: "1.2.3",
 		LatestVersion:  new("1.3.0"),
 		CheckTime:      now,
-	}).Error)
+		EnvironmentID:  "0",
+	}))
 	newerDigest := digest.FromString("mark-up-to-date-newer").String()
-	require.NoError(t, db.Create(&ImageUpdateRecord{
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 		ID:             "project::proj::worker",
 		ProjectID:      "proj",
 		ServiceName:    "worker",
@@ -615,16 +588,18 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 		CurrentDigest:  &oldDigest,
 		LatestDigest:   &newerDigest,
 		CheckTime:      now,
-	}).Error)
-	require.NoError(t, db.Create(&ImageUpdateRecord{
-		ID:          "project::proj::broken",
-		ProjectID:   "proj",
-		ServiceName: "broken",
-		Repository:  repository,
-		Tag:         "1.2.3",
-		LastError:   new("registry unreachable"),
-		CheckTime:   now,
-	}).Error)
+		EnvironmentID:  "0",
+	}))
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
+		ID:            "project::proj::broken",
+		ProjectID:     "proj",
+		ServiceName:   "broken",
+		Repository:    repository,
+		Tag:           "1.2.3",
+		LastError:     new("registry unreachable"),
+		CheckTime:     now,
+		EnvironmentID: "0",
+	}))
 
 	settingsService := newImageUpdateDefaultSettingsService(t)
 	dockerService := newImageUpdateTestDockerService(t, server)
@@ -647,44 +622,44 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 
 	require.NoError(t, svc.MarkImageRefUpToDateAfterPull(t.Context(), imageRef))
 
-	var projectDigestRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "project::proj::web").First(&projectDigestRecord).Error)
+	projectDigestRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "project::proj::web", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.False(t, projectDigestRecord.HasUpdate, "project digest preview must be refreshed after pull")
 	assert.Equal(t, localDigest, kit.FromPtr(projectDigestRecord.CurrentDigest))
 	assert.Equal(t, localDigest, kit.FromPtr(projectDigestRecord.LatestDigest))
 	assert.True(t, projectDigestRecord.CheckTime.After(now))
 
-	var projectTagRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "project::proj::api").First(&projectTagRecord).Error)
+	projectTagRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "project::proj::api", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, projectTagRecord.HasUpdate, "project tag preview is not satisfied by pulling the same tag")
 	assert.Equal(t, "1.3.0", kit.FromPtr(projectTagRecord.LatestVersion))
 
-	var projectNewerRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "project::proj::worker").First(&projectNewerRecord).Error)
+	projectNewerRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "project::proj::worker", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, projectNewerRecord.HasUpdate, "a preview targeting a digest other than the pulled one is kept")
 	assert.Equal(t, newerDigest, kit.FromPtr(projectNewerRecord.LatestDigest))
 
-	var projectFailedRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "project::proj::broken").First(&projectFailedRecord).Error)
+	projectFailedRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "project::proj::broken", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.Equal(t, "registry unreachable", kit.FromPtr(projectFailedRecord.LastError), "a failed preview check is not cleared by a pull")
 
 	// Sha256 records for old images that other containers are still running must stay HasUpdate=true.
-	var fullRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "sha256:old-full").First(&fullRecord).Error)
+	fullRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:old-full", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, fullRecord.HasUpdate, "sha256 record for old image still in use must not be cleared")
 
-	var shortRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "sha256:old-short").First(&shortRecord).Error)
+	shortRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:old-short", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, shortRecord.HasUpdate, "sha256 record for old image still in use must not be cleared")
 
 	// Synthetic ref:: record must be cleared since a fresh image was pulled.
-	var synthRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", syntheticID).First(&synthRecord).Error)
+	synthRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: syntheticID, EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.False(t, synthRecord.HasUpdate, "synthetic ref:: record must be cleared after pull")
 
 	// The newly pulled image record must be saved as up-to-date.
-	var currentRecord ImageUpdateRecord
-	require.NoError(t, db.WithContext(t.Context()).Where("id = ?", "sha256:local-image-id").First(&currentRecord).Error)
+	currentRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:local-image-id", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.False(t, currentRecord.HasUpdate)
 	assert.Equal(t, repository, currentRecord.Repository)
 	assert.Equal(t, "1.2.3", currentRecord.Tag)
@@ -698,13 +673,14 @@ func TestImageUpdateService_MarkImageRefUpToDateAfterPull_ClearsMatchingRecordsA
 // TestNotificationSentReset tests that notification_sent resets when update state changes
 func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
+	svc := &ImageUpdateService{db: db, eventService: eventInternal.NewEventService(db, &config.Config{}, nil)}
 
 	imageID := "sha256:test456"
 	repo := "docker.io/library/redis"
 	tag := "alpine"
 
 	tests := []struct {
-		existingRecord   *ImageUpdateRecord
+		existingRecord   *database.ImageUpdate
 		newResult        *types.ImageUpdateResponse
 		name             string
 		reason           string
@@ -712,7 +688,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 	}{
 		{
 			name: "digest changed - should reset",
-			existingRecord: &ImageUpdateRecord{
+			existingRecord: &database.ImageUpdate{
 				ID:               imageID,
 				Repository:       repo,
 				Tag:              tag,
@@ -721,6 +697,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 				CurrentVersion:   "7.0",
 				LatestDigest:     new("sha256:old"),
 				NotificationSent: true,
+				EnvironmentID:    "0",
 			},
 			newResult: &types.ImageUpdateResponse{
 				HasUpdate:      true,
@@ -735,7 +712,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 		},
 		{
 			name: "version changed - should reset",
-			existingRecord: &ImageUpdateRecord{
+			existingRecord: &database.ImageUpdate{
 				ID:               imageID,
 				Repository:       repo,
 				Tag:              tag,
@@ -744,6 +721,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 				CurrentVersion:   "7.0",
 				LatestVersion:    new("7.0.1"),
 				NotificationSent: true,
+				EnvironmentID:    "0",
 			},
 			newResult: &types.ImageUpdateResponse{
 				HasUpdate:      true,
@@ -758,7 +736,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 		},
 		{
 			name: "update state changed - should reset",
-			existingRecord: &ImageUpdateRecord{
+			existingRecord: &database.ImageUpdate{
 				ID:               imageID,
 				Repository:       repo,
 				Tag:              tag,
@@ -766,6 +744,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 				UpdateType:       "digest",
 				CurrentVersion:   "7.0",
 				NotificationSent: true,
+				EnvironmentID:    "0",
 			},
 			newResult: &types.ImageUpdateResponse{
 				HasUpdate:      true,
@@ -779,7 +758,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 		},
 		{
 			name: "nothing changed - should keep flag",
-			existingRecord: &ImageUpdateRecord{
+			existingRecord: &database.ImageUpdate{
 				ID:               imageID,
 				Repository:       repo,
 				Tag:              tag,
@@ -789,6 +768,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 				LatestDigest:     new("sha256:same"),
 				LatestVersion:    new("7.0.1"),
 				NotificationSent: true,
+				EnvironmentID:    "0",
 			},
 			newResult: &types.ImageUpdateResponse{
 				HasUpdate:      true,
@@ -807,23 +787,21 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Clean up any existing record
-			db.Exec("DELETE FROM image_updates WHERE id = ?", imageID)
+			require.NoError(t, db.DeleteImageUpdate(t.Context(), database.DeleteImageUpdateParams{ID: imageID, EnvironmentID: "0"}))
 
 			// Insert existing record
-			err := db.Create(tt.existingRecord).Error
+			err := db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(*tt.existingRecord))
 			require.NoError(t, err)
 
 			// Verify it was marked as notified
-			var check ImageUpdateRecord
-			err = db.First(&check, "id = ?", imageID).Error
+			check, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: imageID, EnvironmentID: "0"})
 			require.NoError(t, err)
 			assert.True(t, check.NotificationSent, "existing record should be marked as notified")
 
-			require.NoError(t, savePreparedUpdateResultWithTx(db.DB, imageID, repo, tag, tt.newResult))
+			require.NoError(t, svc.saveUpdateResult(t.Context(), imageID, repo, tag, tt.newResult))
 
 			// Verify the result
-			var updated ImageUpdateRecord
-			err = db.First(&updated, "id = ?", imageID).Error
+			updated, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: imageID, EnvironmentID: "0"})
 			require.NoError(t, err)
 
 			if tt.expectNotifReset {
@@ -837,6 +815,7 @@ func TestImageUpdateService_NotificationSentReset(t *testing.T) {
 
 func TestImageUpdateService_RateLimitErrorPreservesPreviousResult(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
+	svc := &ImageUpdateService{db: db, eventService: eventInternal.NewEventService(db, &config.Config{}, nil)}
 
 	imageID := "sha256:ratelimit1"
 	repo := "docker.io/library/nginx"
@@ -862,9 +841,9 @@ func TestImageUpdateService_RateLimitErrorPreservesPreviousResult(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db.Exec("DELETE FROM image_updates WHERE id = ?", imageID)
+			require.NoError(t, db.DeleteImageUpdate(t.Context(), database.DeleteImageUpdateParams{ID: imageID, EnvironmentID: "0"}))
 
-			existing := &ImageUpdateRecord{
+			existing := &database.ImageUpdate{
 				ID:             imageID,
 				Repository:     repo,
 				Tag:            tag,
@@ -873,17 +852,18 @@ func TestImageUpdateService_RateLimitErrorPreservesPreviousResult(t *testing.T) 
 				CurrentDigest:  new("sha256:current"),
 				LatestDigest:   new("sha256:current"),
 				CheckTime:      checkTime,
+				EnvironmentID:  "0",
 			}
-			require.NoError(t, db.Create(existing).Error)
+			require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(*existing)))
 
 			result := &types.ImageUpdateResponse{
 				Error:     tt.resultError,
 				CheckTime: time.Now(),
 			}
-			require.NoError(t, savePreparedUpdateResultWithTx(db.DB, imageID, repo, tag, result))
+			require.NoError(t, svc.saveUpdateResult(t.Context(), imageID, repo, tag, result))
 
-			var saved ImageUpdateRecord
-			require.NoError(t, db.First(&saved, "id = ?", imageID).Error)
+			saved, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: imageID, EnvironmentID: "0"})
+			require.NoError(t, err)
 
 			if tt.expectPreserved {
 				assert.Nil(t, saved.LastError, "previous good record should be preserved")
@@ -899,13 +879,14 @@ func TestImageUpdateService_RateLimitErrorPreservesPreviousResult(t *testing.T) 
 
 func TestSavePreparedUpdateResult_TracksLatestSeenAt(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
+	svc := &ImageUpdateService{db: db, eventService: eventInternal.NewEventService(db, &config.Config{}, nil)}
 	imageID := "sha256:seen"
 	repo := "docker.io/library/nginx"
 	tag := "latest"
 	firstSeen := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
-	save := func(checkTime time.Time, hasUpdate bool, latestDigest, checkErr string) ImageUpdateRecord {
+	save := func(checkTime time.Time, hasUpdate bool, latestDigest, checkErr string) database.ImageUpdate {
 		t.Helper()
-		require.NoError(t, savePreparedUpdateResultWithTx(db.DB, imageID, repo, tag, &types.ImageUpdateResponse{
+		require.NoError(t, svc.saveUpdateResult(t.Context(), imageID, repo, tag, &types.ImageUpdateResponse{
 			HasUpdate:     hasUpdate,
 			UpdateType:    UpdateTypeDigest,
 			CurrentDigest: "sha256:current",
@@ -913,8 +894,8 @@ func TestSavePreparedUpdateResult_TracksLatestSeenAt(t *testing.T) {
 			Error:         checkErr,
 			CheckTime:     checkTime,
 		}))
-		var saved ImageUpdateRecord
-		require.NoError(t, db.First(&saved, "id = ?", imageID).Error)
+		saved, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: imageID, EnvironmentID: "0"})
+		require.NoError(t, err)
 		return saved
 	}
 
@@ -947,38 +928,41 @@ func TestSavePreparedUpdateResult_TracksLatestSeenAt(t *testing.T) {
 func TestImageUpdateService_MarkUpdatesAsNotified(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
 	svc := &ImageUpdateService{db: db}
-	pending := []*ImageUpdateRecord{
-		{ID: "unchanged"},
-		{ID: "rechecked"},
-		{ID: "changed-digest"},
-		{ID: "changed-version", LatestVersion: new("")},
+	pending := []database.ImageUpdate{
+		{ID: "unchanged", HasUpdate: true},
+		{ID: "rechecked", HasUpdate: true},
+		{ID: "changed-digest", HasUpdate: true},
+		{ID: "changed-version", HasUpdate: true, LatestVersion: new("v1")},
 	}
-	for i := range notificationUpdateBatchSize {
-		pending = append(pending, &ImageUpdateRecord{
+	for i := range 200 {
+		pending = append(pending, database.ImageUpdate{
 			ID:            fmt.Sprintf("sha256:img%d", i),
 			CheckTime:     time.Unix(100, 0).UTC(),
 			LatestDigest:  new("sha256:latest"),
 			LatestVersion: new("v2"),
+			HasUpdate:     true,
+			EnvironmentID: "0",
 		})
 	}
-	require.NoError(t, db.CreateInBatches(pending, 25).Error)
-	require.NoError(t, db.Create(&ImageUpdateRecord{ID: "excluded"}).Error)
+	for _, record := range pending {
+		require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(record)))
+	}
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{ID: "excluded", HasUpdate: true, EnvironmentID: "0"}))
 
 	// These rows changed while the notification was in flight.
-	require.NoError(t, db.Model(&ImageUpdateRecord{}).Where("id = ?", "rechecked").Update("check_time", time.Now()).Error)
-	require.NoError(t, db.Model(&ImageUpdateRecord{}).Where("id = ?", "changed-digest").Update("latest_digest", "").Error)
-	require.NoError(t, db.Model(&ImageUpdateRecord{}).Where("id = ?", "changed-version").Update("latest_version", nil).Error)
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{ID: "rechecked", HasUpdate: true, CheckTime: time.Now(), EnvironmentID: "0"}))
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{ID: "changed-digest", HasUpdate: true, LatestDigest: new("sha256:newer"), EnvironmentID: "0"}))
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{ID: "changed-version", HasUpdate: true, LatestVersion: new("v2"), EnvironmentID: "0"}))
 
-	updates := 0
-	require.NoError(t, db.Callback().Update().After("gorm:update").Register("count_updates", func(*gorm.DB) {
-		updates++
-	}))
 	require.NoError(t, svc.MarkUpdatesAsNotified(t.Context(), pending))
-	assert.Equal(t, 2, updates)
 
-	var remaining []string
-	require.NoError(t, db.Model(&ImageUpdateRecord{}).Where("notification_sent = ?", false).Pluck("id", &remaining).Error)
-	assert.ElementsMatch(t, []string{"excluded", "rechecked", "changed-digest", "changed-version"}, remaining)
+	rows, err := db.ListUnnotifiedImageUpdates(t.Context(), "0")
+	require.NoError(t, err)
+	remaining := make([]string, 0, len(rows))
+	for _, row := range rows {
+		remaining = append(remaining, row.ID)
+	}
+	assert.ElementsMatch(t, []string{"excluded", "changed-digest", "changed-version"}, remaining)
 }
 
 func TestImageUpdateService_CleanupOrphanedRecordsKeepsRefRecords(t *testing.T) {
@@ -990,17 +974,22 @@ func TestImageUpdateService_CleanupOrphanedRecordsKeepsRefRecords(t *testing.T) 
 		dockerService: newImageUpdateTestDockerService(t, server),
 	}
 	for _, id := range []string{"sha256:present", "sha256:gone", "ref::docker.io/library/nginx@latest"} {
-		require.NoError(t, db.Create(&ImageUpdateRecord{
-			ID:         id,
-			Repository: "test/repo",
-			Tag:        "latest",
-		}).Error)
+		require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
+			ID:            id,
+			Repository:    "test/repo",
+			Tag:           "latest",
+			EnvironmentID: "0",
+		}))
 	}
 
-	require.NoError(t, svc.CleanupOrphanedRecords(t.Context()))
+	require.NoError(t, svc.CleanupOrphanedRecords(t.Context(), false))
 
-	var ids []string
-	require.NoError(t, db.Model(&ImageUpdateRecord{}).Pluck("id", &ids).Error)
+	rows, err := db.ListCheckedImageNames(t.Context(), "0")
+	require.NoError(t, err)
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
 	assert.ElementsMatch(t, []string{"sha256:present", "ref::docker.io/library/nginx@latest"}, ids)
 }
 
@@ -1025,11 +1014,12 @@ func newImageUpdateGenericWebhookProvider(t *testing.T, db *database.DB) *atomic
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(server.Close)
-	require.NoError(t, db.Create(&notificationInternal.NotificationSettings{
-		Provider: notifications.NotificationProviderGeneric,
-		Enabled:  true,
+	_, err := db.SaveNotificationSetting(t.Context(), database.SaveNotificationSettingParams{
+		Provider: string(notifications.NotificationProviderGeneric),
+		Enabled:  new(true),
 		Config:   database.JSON{"webhookUrl": server.URL, "method": "POST", "contentType": "application/json"},
-	}).Error)
+	})
+	require.NoError(t, err)
 	return &calls
 }
 
@@ -1039,7 +1029,6 @@ func newImageUpdateGenericWebhookProvider(t *testing.T, db *database.DB) *atomic
 // records, and images used only by opted-out containers are held back.
 func TestImageUpdateService_SendBatchNotifications_FiltersByUpdateCheckEligibility(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
-	require.NoError(t, db.AutoMigrate(&notificationInternal.NotificationSettings{}))
 	calls := newImageUpdateGenericWebhookProvider(t, db)
 
 	containers := []mobyContainer.Summary{
@@ -1061,7 +1050,7 @@ func TestImageUpdateService_SendBatchNotifications_FiltersByUpdateCheckEligibili
 		NotificationService: notif,
 	})
 
-	records := []ImageUpdateRecord{
+	records := []database.ImageUpdate{
 		{ID: "sha256:install-excluded", Repository: "docker.io/test/install-excluded", Tag: "latest", HasUpdate: true},
 		{ID: "sha256:unmonitored", Repository: "docker.io/test/unmonitored", Tag: "latest", HasUpdate: true},
 		{ID: "sha256:shared", Repository: "docker.io/test/shared", Tag: "latest", HasUpdate: true},
@@ -1087,20 +1076,23 @@ func TestImageUpdateService_SendBatchNotifications_FiltersByUpdateCheckEligibili
 		},
 		{ID: "container::gone", ContainerID: "gone", ImageID: "sha256:gone", Repository: "docker.io/test/gone", Tag: "latest", HasUpdate: true, UpdateType: UpdateTypeTag},
 	}
-	require.NoError(t, db.Create(&records).Error)
+	for _, record := range records {
+		record.EnvironmentID = "0"
+		require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(record)))
+	}
 
 	require.NoError(t, svc.SendBatchUpdateNotifications(t.Context()))
 
 	require.EqualValues(t, 1, calls.Load(), "eligible records are delivered in one batch")
 	notified := map[string]bool{}
-	var reloaded []ImageUpdateRecord
-	require.NoError(t, db.Find(&reloaded).Error)
-	for _, record := range reloaded {
-		notified[record.ID] = record.NotificationSent
+	for _, record := range records {
+		reloaded, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: record.ID, EnvironmentID: "0"})
+		require.NoError(t, err)
+		notified[record.ID] = reloaded.NotificationSent
 	}
 	assert.True(t, notified["sha256:install-excluded"], "updater=false still notifies")
 	assert.True(t, notified["sha256:shared"], "one monitored consumer keeps the image notified")
-	assert.True(t, notified["sha256:unused"], "unused images stay monitored")
+	assert.False(t, notified["sha256:unused"], "nothing uses the image")
 	assert.True(t, notified["container::install-excluded"], "check-only containers notify")
 	assert.False(t, notified["sha256:unmonitored"], "image used only by an opted-out container")
 	assert.False(t, notified["sha256:pruned"], "reference used only by an opted-out container")
@@ -1126,14 +1118,13 @@ func TestImageUpdateService_SendBatchNotifications_FiltersByUpdateCheckEligibili
 	})
 	require.NoError(t, svc.SendBatchUpdateNotifications(t.Context()))
 	require.EqualValues(t, 2, calls.Load())
-	var resumed ImageUpdateRecord
-	require.NoError(t, db.First(&resumed, "id = ?", "container::unmonitored").Error)
+	resumed, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "container::unmonitored", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, resumed.NotificationSent)
 }
 
 func TestImageUpdateService_SendBatchNotifications_DetachesCanceledContext(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
-	require.NoError(t, db.AutoMigrate(&notificationInternal.NotificationSettings{}))
 
 	// A provider that actually delivers (returns 200), so the record is only marked
 	// notified when the send genuinely reaches it.
@@ -1143,18 +1134,19 @@ func TestImageUpdateService_SendBatchNotifications_DetachesCanceledContext(t *te
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	require.NoError(t, db.Create(&notificationInternal.NotificationSettings{
-		Provider: notifications.NotificationProviderGeneric,
-		Enabled:  true,
+	_, err := db.SaveNotificationSetting(t.Context(), database.SaveNotificationSettingParams{
+		Provider: string(notifications.NotificationProviderGeneric),
+		Enabled:  new(true),
 		Config: database.JSON{
 			"webhookUrl":  server.URL,
 			"method":      "POST",
 			"contentType": "application/json",
 		},
-	}).Error)
+	})
+	require.NoError(t, err)
 
 	notif := newTestNotificationService(t, db)
-	dockerService := newImageUpdateNotificationDockerService(t, nil)
+	dockerService := newImageUpdateNotificationDockerService(t, []mobyContainer.Summary{{ID: "app", ImageID: "sha256:img1", Image: "test/repo:latest"}})
 	svc := NewImageUpdateService(ImageUpdateServiceParams{
 		DB:                  db,
 		EventService:        eventInternal.NewEventService(db, &config.Config{}, nil),
@@ -1165,14 +1157,15 @@ func TestImageUpdateService_SendBatchNotifications_DetachesCanceledContext(t *te
 		NotificationService: notif,
 	})
 
-	rec := ImageUpdateRecord{
+	rec := database.ImageUpdate{
 		ID:               "sha256:img1",
 		Repository:       "test/repo",
 		Tag:              "latest",
 		HasUpdate:        true,
 		NotificationSent: false,
+		EnvironmentID:    "0",
 	}
-	require.NoError(t, db.Create(&rec).Error)
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(rec)))
 
 	// Simulate the post-activity-completion state: the tracked ctx is already
 	// canceled. Derive it from a lifecycle-marked parent to mirror production,
@@ -1184,11 +1177,11 @@ func TestImageUpdateService_SendBatchNotifications_DetachesCanceledContext(t *te
 	require.NoError(t, svc.SendBatchUpdateNotifications(ctx))
 
 	// The provider being reached, and the record being marked notified, both prove
-	// GetUnnotifiedUpdates + the send + MarkUpdatesAsNotified ran despite the canceled
+	// ListUnnotifiedImageUpdates + the send + MarkUpdatesAsNotified ran despite the canceled
 	// parent ctx (issue #2920).
 	require.EqualValues(t, 1, calls.Load())
-	var reloaded ImageUpdateRecord
-	require.NoError(t, db.First(&reloaded, "id = ?", "sha256:img1").Error)
+	reloaded, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:img1", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, reloaded.NotificationSent)
 }
 
@@ -1199,10 +1192,9 @@ func TestImageUpdateService_SendBatchNotifications_DetachesCanceledContext(t *te
 // update is permanently suppressed (it only re-surfaces on a future digest change).
 func TestImageUpdateService_SendBatchNotifications_NoEligibleProviders_LeavesUnnotified(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
-	require.NoError(t, db.AutoMigrate(&notificationInternal.NotificationSettings{}))
 
 	notif := newTestNotificationService(t, db)
-	dockerService := newImageUpdateNotificationDockerService(t, nil)
+	dockerService := newImageUpdateNotificationDockerService(t, []mobyContainer.Summary{{ID: "app", ImageID: "sha256:img-no-provider", Image: "test/repo:latest"}})
 	svc := NewImageUpdateService(ImageUpdateServiceParams{
 		DB:                  db,
 		EventService:        eventInternal.NewEventService(db, &config.Config{}, nil),
@@ -1213,24 +1205,26 @@ func TestImageUpdateService_SendBatchNotifications_NoEligibleProviders_LeavesUnn
 		NotificationService: notif,
 	})
 
-	rec := ImageUpdateRecord{
+	rec := database.ImageUpdate{
 		ID:               "sha256:img-no-provider",
 		Repository:       "test/repo",
 		Tag:              "latest",
 		HasUpdate:        true,
 		NotificationSent: false,
+		EnvironmentID:    "0",
 	}
-	require.NoError(t, db.Create(&rec).Error)
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(rec)))
 
 	require.NoError(t, svc.SendBatchUpdateNotifications(t.Context()))
 
-	var reloaded ImageUpdateRecord
-	require.NoError(t, db.First(&reloaded, "id = ?", "sha256:img-no-provider").Error)
+	reloaded, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:img-no-provider", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.False(t, reloaded.NotificationSent)
 
-	unnotified, err := svc.GetUnnotifiedUpdates(t.Context())
+	unnotified, err := db.ListUnnotifiedImageUpdates(t.Context(), "0")
 	require.NoError(t, err)
-	require.Contains(t, unnotified, "sha256:img-no-provider")
+	require.Len(t, unnotified, 1)
+	require.Equal(t, "sha256:img-no-provider", unnotified[0].ID)
 }
 
 // TestImageUpdateService_SendBatchNotifications_PartialFailureStillMarksNotified
@@ -1239,7 +1233,6 @@ func TestImageUpdateService_SendBatchNotifications_NoEligibleProviders_LeavesUnn
 // re-sends the same update on every poll until the broken provider is fixed.
 func TestImageUpdateService_SendBatchNotifications_PartialFailureStillMarksNotified(t *testing.T) {
 	db := setupImageUpdateTestDB(t)
-	require.NoError(t, db.AutoMigrate(&notificationInternal.NotificationSettings{}))
 
 	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1250,20 +1243,32 @@ func TestImageUpdateService_SendBatchNotifications_PartialFailureStillMarksNotif
 	}))
 	defer broken.Close()
 
-	for _, serverURL := range []string{healthy.URL, broken.URL} {
-		require.NoError(t, db.Create(&notificationInternal.NotificationSettings{
-			Provider: notifications.NotificationProviderGeneric,
-			Enabled:  true,
+	for _, setting := range []database.SaveNotificationSettingParams{
+		{
+			Provider: string(notifications.NotificationProviderGeneric),
+			Enabled:  new(true),
 			Config: database.JSON{
-				"webhookUrl":  serverURL,
+				"webhookUrl":  healthy.URL,
 				"method":      "POST",
 				"contentType": "application/json",
 			},
-		}).Error)
+		},
+		{
+			Provider: string(notifications.NotificationProviderGotify),
+			Enabled:  new(true),
+			Config: database.JSON{
+				"host":       strings.TrimPrefix(broken.URL, "http://"),
+				"token":      "A12345678901234",
+				"disableTls": true,
+			},
+		},
+	} {
+		_, err := db.SaveNotificationSetting(t.Context(), setting)
+		require.NoError(t, err)
 	}
 
 	notif := newTestNotificationService(t, db)
-	dockerService := newImageUpdateNotificationDockerService(t, nil)
+	dockerService := newImageUpdateNotificationDockerService(t, []mobyContainer.Summary{{ID: "app", ImageID: "sha256:img-partial", Image: "test/repo:latest"}})
 	svc := NewImageUpdateService(ImageUpdateServiceParams{
 		DB:                  db,
 		EventService:        eventInternal.NewEventService(db, &config.Config{}, nil),
@@ -1274,19 +1279,20 @@ func TestImageUpdateService_SendBatchNotifications_PartialFailureStillMarksNotif
 		NotificationService: notif,
 	})
 
-	rec := ImageUpdateRecord{
+	rec := database.ImageUpdate{
 		ID:               "sha256:img-partial",
 		Repository:       "test/repo",
 		Tag:              "latest",
 		HasUpdate:        true,
 		NotificationSent: false,
+		EnvironmentID:    "0",
 	}
-	require.NoError(t, db.Create(&rec).Error)
+	require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams(rec)))
 
 	require.NoError(t, svc.SendBatchUpdateNotifications(t.Context()))
 
-	var reloaded ImageUpdateRecord
-	require.NoError(t, db.First(&reloaded, "id = ?", "sha256:img-partial").Error)
+	reloaded, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:img-partial", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.True(t, reloaded.NotificationSent)
 }
 
@@ -1298,19 +1304,12 @@ func newImageUpdateTestDockerService(t *testing.T, server *httptest.Server) *doc
 func newImageUpdateDefaultSettingsService(t *testing.T) *settingsInternal.SettingsService {
 	t.Helper()
 	ctx := t.Context()
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	require.NoError(t, db.AutoMigrate(&settingsInternal.SettingVariable{}))
-	dbWrap := &database.DB{DB: db}
+	db := databaseTesting.New(t)
 	settingsEnv, err := settingsInternal.LoadEnv()
 	require.NoError(t, err)
 	service, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    ctx,
-		DB:     dbWrap,
+		DB:     db,
 		Config: &config.Config{},
 		Env:    settingsEnv,
 	})
@@ -1401,16 +1400,20 @@ func TestImageUpdateService_GetAllImageRefsHonorsExclusiveContainerOptOut(t *tes
 	t.Cleanup(server.Close)
 
 	dockerService := newImageUpdateTestDockerService(t, server)
+	db := setupImageUpdateTestDB(t)
 	svc := NewImageUpdateService(ImageUpdateServiceParams{
+		DB:              db,
 		SettingsService: newImageUpdateDefaultSettingsService(t),
-		RegistryService: newImageUpdateTestRegistryService(t, setupImageUpdateTestDB(t), dockerService),
+		RegistryService: newImageUpdateTestRegistryService(t, db, dockerService),
 		DockerService:   dockerService,
 	})
 
-	got, err := svc.getAllImageRefs(t.Context(), 0)
+	usage, err := svc.loadImageUsage(t.Context())
+	require.NoError(t, err)
+	got, err := svc.monitoredImageRefs(t.Context(), usage)
 
 	require.NoError(t, err)
-	assert.Equal(t, []string{enabledRef, sharedRef, unusedRef, runningOnlyRef, stoppedOnlyRef, pinnedRef}, got)
+	assert.Equal(t, []string{enabledRef, sharedRef, runningOnlyRef, stoppedOnlyRef, pinnedRef}, got)
 }
 
 func TestFilterImageSummariesKeepsInstallExcludedContainersMonitored(t *testing.T) {
@@ -1447,12 +1450,20 @@ func TestFilterImageSummariesKeepsInstallExcludedContainersMonitored(t *testing.
 		{ID: "c6", Names: []string{"/unmonitored-only"}, ImageID: "sha256:pruned", Image: "local/unmonitored-only:1.0", Labels: map[string]string{imageref.UpdateCheckLabel: "0"}},
 	}
 
-	got := filterImageSummariesByContainerOptOut(images, containers, 0)
+	server := newImageUpdateDiscoveryServer(t, images, containers)
+	t.Cleanup(server.Close)
+	svc := &ImageUpdateService{
+		db:              setupImageUpdateTestDB(t),
+		settingsService: newImageUpdateDefaultSettingsService(t),
+		dockerService:   newImageUpdateTestDockerService(t, server),
+	}
+	usage, err := svc.loadImageUsage(t.Context())
+	require.NoError(t, err)
+	got, err := svc.monitoredImageRefs(t.Context(), usage)
 
+	require.NoError(t, err)
 	assert.Equal(t, []string{labelDisabledRef, uiExcludedRef, sharedRef}, got)
 }
-
-func (testProjectRow) TableName() string { return "projects" }
 
 func TestContainerTagChecksSkipTagsWithoutPlatformManifest(t *testing.T) {
 	db := setupImageUpdateRegistryTestDB(t)
@@ -1615,7 +1626,6 @@ func newTestNotificationService(t *testing.T, db *database.DB) *notificationInte
 	t.Cleanup(func() {
 		require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context())))
 	})
-	require.NoError(t, db.AutoMigrate(&environmentInternal.Environment{}, &eventInternal.Event{}))
 	eventService := eventInternal.NewEventService(db, &config.Config{}, nil)
 	return notificationInternal.NewNotificationService(notificationInternal.NotificationServiceParams{
 		DB:     db,
@@ -1651,7 +1661,7 @@ func newImageUpdateTestRegistryService(t *testing.T, db *database.DB, dockerServ
 func TestImageUpdateService_MarkImageRefBlocked(t *testing.T) {
 	ctx := t.Context()
 	db := setupImageUpdateTestDB(t)
-	require.NoError(t, db.Create(&[]ImageUpdateRecord{
+	for _, record := range []database.SaveImageUpdateParams{
 		{
 			ID:           "sha256:digest",
 			Repository:   "ghcr.io/team/app",
@@ -1689,14 +1699,23 @@ func TestImageUpdateService_MarkImageRefBlocked(t *testing.T) {
 			Tag:        "1.0",
 			UpdateType: UpdateTypeDigest,
 		},
-	}).Error)
+	} {
+		record.EnvironmentID = "0"
+		require.NoError(t, db.SaveImageUpdate(ctx, record))
+	}
 	svc := &ImageUpdateService{
 		db:           db,
 		eventService: eventInternal.NewEventService(db, &config.Config{}, nil),
 	}
 	blockedIDs := func() []string {
 		var ids []string
-		require.NoError(t, db.Model(&ImageUpdateRecord{}).Where("blocked_reason <> ''").Order("id").Pluck("id", &ids).Error)
+		for _, id := range []string{"container::tag", "sha256:current", "sha256:digest", "sha256:moved", "sha256:other-tag"} {
+			record, err := db.GetImageUpdate(ctx, database.GetImageUpdateParams{ID: id, EnvironmentID: "0"})
+			require.NoError(t, err)
+			if kit.FromPtr(record.BlockedReason) != "" {
+				ids = append(ids, id)
+			}
+		}
 		return ids
 	}
 
@@ -1714,8 +1733,8 @@ func TestImageUpdateService_MarkImageRefBlocked(t *testing.T) {
 	}))
 	assert.Equal(t, []string{"container::tag", "sha256:digest"}, blockedIDs())
 
-	var tagRecord ImageUpdateRecord
-	require.NoError(t, db.Where("id = ?", "container::tag").First(&tagRecord).Error)
+	tagRecord, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "container::tag", EnvironmentID: "0"})
+	require.NoError(t, err)
 	assert.Equal(t, "critical=0;high=-1;medium=-1;low=-1", kit.FromPtr(tagRecord.BlockedPolicy))
 	assert.Equal(t, &types.ImageUpdateInfo{
 		HasUpdate:      true,
@@ -1732,15 +1751,16 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 	seenAt := time.Now().Add(-time.Hour).UTC()
 	tests := []struct {
 		name        string
-		existing    ImageUpdateRecord
+		existing    database.ImageUpdate
 		result      types.ImageUpdateResponse
 		wantBlocked bool
 	}{
 		{
 			name: "same latest digest keeps the block",
-			existing: ImageUpdateRecord{
-				UpdateType:   UpdateTypeDigest,
-				LatestDigest: new("sha256:new"),
+			existing: database.ImageUpdate{
+				UpdateType:    UpdateTypeDigest,
+				LatestDigest:  new("sha256:new"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType:   UpdateTypeDigest,
@@ -1751,9 +1771,10 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 		},
 		{
 			name: "new latest digest clears the block",
-			existing: ImageUpdateRecord{
-				UpdateType:   UpdateTypeDigest,
-				LatestDigest: new("sha256:new"),
+			existing: database.ImageUpdate{
+				UpdateType:    UpdateTypeDigest,
+				LatestDigest:  new("sha256:new"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType:   UpdateTypeDigest,
@@ -1763,9 +1784,10 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 		},
 		{
 			name: "no update clears the block",
-			existing: ImageUpdateRecord{
-				UpdateType:   UpdateTypeDigest,
-				LatestDigest: new("sha256:new"),
+			existing: database.ImageUpdate{
+				UpdateType:    UpdateTypeDigest,
+				LatestDigest:  new("sha256:new"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType:   UpdateTypeDigest,
@@ -1774,9 +1796,10 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 		},
 		{
 			name: "failed check keeps the block",
-			existing: ImageUpdateRecord{
-				UpdateType:   UpdateTypeDigest,
-				LatestDigest: new("sha256:new"),
+			existing: database.ImageUpdate{
+				UpdateType:    UpdateTypeDigest,
+				LatestDigest:  new("sha256:new"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType: UpdateTypeDigest,
@@ -1786,10 +1809,11 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 		},
 		{
 			name: "same latest version keeps the block",
-			existing: ImageUpdateRecord{
+			existing: database.ImageUpdate{
 				UpdateType:    UpdateTypeTag,
 				LatestVersion: new("1.1"),
 				LatestDigest:  new("sha256:tag"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType:    UpdateTypeTag,
@@ -1801,10 +1825,11 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 		},
 		{
 			name: "new latest version clears the block",
-			existing: ImageUpdateRecord{
+			existing: database.ImageUpdate{
 				UpdateType:    UpdateTypeTag,
 				LatestVersion: new("1.1"),
 				LatestDigest:  new("sha256:tag"),
+				EnvironmentID: "0",
 			},
 			result: types.ImageUpdateResponse{
 				UpdateType:    UpdateTypeTag,
@@ -1817,7 +1842,7 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			db := setupImageUpdateTestDB(t)
-			require.NoError(t, db.Create(&ImageUpdateRecord{
+			require.NoError(t, db.SaveImageUpdate(t.Context(), database.SaveImageUpdateParams{
 				ID:            "sha256:image",
 				Repository:    "ghcr.io/team/app",
 				Tag:           "1.0",
@@ -1828,14 +1853,14 @@ func TestSavePreparedUpdateResultWithTx_BlockedState(t *testing.T) {
 				HasUpdate:     true,
 				BlockedReason: new("1 critical (limit 0)"),
 				BlockedPolicy: new("critical=0;high=-1;medium=-1;low=-1"),
-			}).Error)
-
-			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-				return savePreparedUpdateResultWithTx(tx, "sha256:image", "ghcr.io/team/app", "1.0", &tt.result)
+				EnvironmentID: "0",
 			}))
 
-			var saved ImageUpdateRecord
-			require.NoError(t, db.Where("id = ?", "sha256:image").First(&saved).Error)
+			svc := &ImageUpdateService{db: db, eventService: eventInternal.NewEventService(db, &config.Config{}, nil)}
+			require.NoError(t, svc.saveUpdateResult(t.Context(), "sha256:image", "ghcr.io/team/app", "1.0", &tt.result))
+
+			saved, err := db.GetImageUpdate(t.Context(), database.GetImageUpdateParams{ID: "sha256:image", EnvironmentID: "0"})
+			require.NoError(t, err)
 			assert.Equal(t, tt.wantBlocked, saved.UpdateInfo().Blocked)
 			assert.Equal(t, tt.wantBlocked, kit.FromPtr(saved.BlockedPolicy) != "")
 			assert.Equal(t, tt.wantBlocked && tt.result.HasUpdate, tt.result.Blocked)

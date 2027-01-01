@@ -45,6 +45,7 @@ var loggerSkipPatterns = []string{
 	"GET /api/agents/*/ws/containers/*/logs",
 	"GET /api/agents/*/ws/containers/*/stats",
 	"GET /api/agents/*/ws/containers/*/terminal",
+	"GET /api/agents/*/ws/containers/*/exec",
 	"GET /api/agents/*/ws/containers/*/attach",
 	"GET /api/agents/*/ws/projects/*/logs",
 	"GET /api/agents/*/ws/system/stats",
@@ -69,7 +70,7 @@ func newAgentRouter(p AgentRouterParams) *echo.Echo {
 		AppContext: handlerutil.NewActivityAppContext(p.Context),
 		Config:     p.Config,
 		Deps:       p.HandlerDeps,
-	})
+	}).ReleaseResponseSchemas()
 
 	return finishRouter(e, apiGroup, p)
 }
@@ -131,9 +132,6 @@ func newBaseRouter(ctx context.Context, cfg *config.Config, deps api.HandlerDeps
 				return matched
 			})
 		}},
-		WithRequestID: true,
-		WithTraceID:   true,
-		WithSpanID:    true,
 	})
 	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 		logged := requestLogger(next)

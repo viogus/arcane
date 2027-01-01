@@ -1,9 +1,9 @@
 <script lang="ts">
 	import type { ResolvedPathname } from '$app/types';
+	import * as ArcaneTooltip from '@getarcaneapp/ui/arcane-tooltip';
+	import { Skeleton } from '@getarcaneapp/ui/skeleton';
 	import type { Snippet } from 'svelte';
 
-	import * as ArcaneTooltip from '#lib/components/arcane-tooltip/index.js';
-	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { ArrowRightIcon, InfoIcon, type IconType } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -50,7 +50,7 @@
 	{#if Icon}
 		<Icon class="size-3.5 shrink-0" />
 	{/if}
-	<span class="line-clamp-2 sm:line-clamp-1">{label}</span>
+	<span class="line-clamp-2 min-w-0 wrap-anywhere sm:line-clamp-1">{label}</span>
 {/snippet}
 
 <div class="group relative flex min-w-0 flex-col items-center px-2 text-center sm:px-4">
@@ -87,7 +87,7 @@
 			{#if loading}
 				<Skeleton class="h-9 w-14" />
 			{:else if value === null}
-				<span class="text-3xl font-semibold text-muted-foreground" aria-label={unavailableLabel}>–</span>
+				<span class="text-3xl font-semibold text-muted-foreground" aria-label={unavailableLabel}>—</span>
 			{:else}
 				<span class="text-3xl font-semibold tabular-nums">{value}</span>
 			{/if}

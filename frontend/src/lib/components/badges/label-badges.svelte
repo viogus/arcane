@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Badge } from '@getarcaneapp/ui/badge';
 
 	let { labels, limit = 2 }: { labels: Record<string, string> | null | undefined; limit?: number } = $props();
 
@@ -7,7 +7,7 @@
 </script>
 
 {#if entries.length === 0}
-	<span class="text-sm text-muted-foreground">-</span>
+	<span class="text-sm text-muted-foreground">—</span>
 {:else}
 	<div class="flex flex-wrap items-center gap-1.5">
 		{#each entries.slice(0, limit) as [key, value] (key)}

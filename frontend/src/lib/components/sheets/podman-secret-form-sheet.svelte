@@ -1,4 +1,9 @@
 <script lang="ts">
+	import type { EnvironmentRef, PodmanSecret, PodmanSecretCreateResponse } from '@getarcaneapp/types';
+	import * as Accordion from '@getarcaneapp/ui/accordion';
+	import { Label } from '@getarcaneapp/ui/label';
+	import * as ResponsiveDialog from '@getarcaneapp/ui/responsive-dialog';
+	import { Textarea } from '@getarcaneapp/ui/textarea';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { z } from 'zod/v4';
@@ -9,14 +14,8 @@
 	import LabelsField from '#lib/components/sheets/labels-field.svelte';
 	import { describeExisting } from '#lib/components/sheets/sheet-description.js';
 	import SheetFooterActions from '#lib/components/sheets/sheet-footer-actions.svelte';
-	import * as Accordion from '#lib/components/ui/accordion/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import * as ResponsiveDialog from '#lib/components/ui/responsive-dialog/index.js';
-	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { podmanService } from '#lib/services/podman-service.js';
-	import type { EnvironmentRef } from '#lib/stores/environment.store.svelte.js';
-	import type { PodmanSecret, PodmanSecretCreateResponse } from '#lib/types/podman.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { destinationEnvironmentId, type EnvironmentRow } from '#lib/utils/environments.js';
@@ -111,7 +110,7 @@
 <ResponsiveDialog.Root
 	bind:open
 	variant="sheet"
-	title={existing ? m.swarm_secrets_edit_title() : m.create_secret()}
+	title={existing ? m.edit_secret() : m.create_secret()}
 	{description}
 	contentClass="sm:max-w-150"
 >
@@ -200,7 +199,7 @@
 			submitDisabled={submitting || !validation.success}
 			submitLoading={submitting}
 			onSubmit={handleSubmit}
-			submitLabel={existing ? m.common_save_changes() : m.create_secret()}
+			submitLabel={existing ? m.common_save_changes() : undefined}
 		/>
 	{/snippet}
 </ResponsiveDialog.Root>

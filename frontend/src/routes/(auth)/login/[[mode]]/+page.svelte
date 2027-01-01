@@ -1,6 +1,13 @@
 <script lang="ts">
 	import { goto, refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import type { AuthLogin, AuthenticationResponse, MFAChallenge as MFAChallengeData } from '@getarcaneapp/types';
+	import * as Alert from '@getarcaneapp/ui/alert';
+	import { ArcaneButton } from '@getarcaneapp/ui/arcane-button';
+	import * as Card from '@getarcaneapp/ui/card';
+	import * as InputGroup from '@getarcaneapp/ui/input-group';
+	import { Label } from '@getarcaneapp/ui/label';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import {
 		browserSupportsWebAuthn,
 		startAuthentication,
@@ -10,21 +17,15 @@
 	import { mode } from 'mode-watcher';
 	import { z } from 'zod/v4';
 
-	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import AuthAmbient from '#lib/components/auth/auth-ambient.svelte';
 	import MFAChallenge from '#lib/components/auth/mfa-challenge.svelte';
-	import * as Alert from '#lib/components/ui/alert/index.js';
-	import * as Card from '#lib/components/ui/card/index.js';
-	import * as InputGroup from '#lib/components/ui/input-group/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import { AlertIcon, ApiKeyIcon, LockIcon, UserIcon, GithubIcon, OpenIdIcon } from '#lib/icons/index.js';
+	import OidcProviderIcon from '#lib/components/auth/oidc-provider-icon.svelte';
+	import { AlertIcon, ApiKeyIcon, LockIcon, UserIcon, GithubIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import { authService, MFARequiredError } from '#lib/services/auth-service.js';
 	import { passkeyService } from '#lib/services/passkey-service.js';
 	import userStore from '#lib/stores/user-store.svelte.js';
-	import type { AuthenticationResponse, AuthLogin, MFAChallenge as MFAChallengeData } from '#lib/types/auth.js';
-	import { cn } from '#lib/utils.js';
 	import { normalizeAuthenticationError } from '#lib/utils/auth.js';
 	import { logoBranding } from '#lib/utils/branding.js';
 	import { getApplicationLogo } from '#lib/utils/docker.js';
@@ -166,10 +167,6 @@
 	const showDivider = $derived(showProviderRow && showLocalLoginForm);
 </script>
 
-<svelte:head>
-	<title>{m.layout_title()}</title>
-</svelte:head>
-
 <AuthAmbient />
 
 <div class="relative z-(--arcane-z-raised) flex min-h-dvh items-center justify-center p-6">
@@ -189,7 +186,7 @@
 							src={markUrl}
 							alt={m.layout_title()}
 						/>
-						<h1 class="text-2xl font-semibold tracking-tight">
+						<h1 class="text-2xl font-semibold">
 							{m.auth_signin_button()}
 						</h1>
 						<p class="mt-1.5 text-sm text-balance text-muted-foreground">
@@ -354,11 +351,7 @@
 											icon={null}
 											customLabel=""
 										>
-											{#if oidcProviderLogoUrl}
-												<img src={oidcProviderLogoUrl} alt="" class="size-4 object-contain" />
-											{:else}
-												<OpenIdIcon class="size-4" />
-											{/if}
+											<OidcProviderIcon logoUrl={oidcProviderLogoUrl} />
 											<span class="truncate">{oidcButtonLabel}</span>
 										</ArcaneButton>
 									{/if}

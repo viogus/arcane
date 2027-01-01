@@ -1,17 +1,19 @@
 <script lang="ts" generics="T">
+	import { Badge } from '@getarcaneapp/ui/badge';
+	import { cn } from '@getarcaneapp/ui/utils';
 	import type { Snippet } from 'svelte';
 
 	import TableCheckbox from '#lib/components/arcane-table/arcane-table-checkbox.svelte';
 	import {
 		getMobileRowSelection,
-		hasMobileRowSelection
+		hasMobileRowSelection,
+		shouldIgnoreTableRowClick
 	} from '#lib/components/arcane-table/arcane-table.types.svelte.js';
 	import EnvironmentCell from '#lib/components/arcane-table/cells/environment-cell.svelte';
-	import { Badge } from '#lib/components/ui/badge/index.js';
+	import RelativeTimeCell from '#lib/components/arcane-table/cells/relative-time-cell.svelte';
 	import type { IconType } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
-	import { cn } from '#lib/utils.js';
 	import { rowKey } from '#lib/utils/environments.js';
 
 	import { iconBgClass, iconTextClass, type IconVariant } from './icon-variants.js';
@@ -49,7 +51,7 @@
 
 	interface FooterConfig<T> {
 		label: string;
-		getValue: (item: T) => string;
+		getValue: (item: T) => unknown;
 		icon: IconType;
 	}
 
@@ -107,20 +109,31 @@
 	);
 	const visibleFields = $derived(fields.filter((f) => f.show !== false));
 	const subtitleValue = $derived(subtitle?.(item));
-	const footerValue = $derived(footer?.getValue(item));
 	const hrefValue = $derived(href?.(item));
 	const hasFields = $derived(visibleFields.some((field) => isPresent(field.getValue(item))));
+
+	function handleCardClick(event: MouseEvent) {
+		if (!shouldIgnoreTableRowClick(event)) onclick?.(item);
+	}
 
 	function isPresent(value: unknown): boolean {
 		return value !== null && value !== undefined;
 	}
 </script>
 
+{#snippet dateValue(value: unknown)}
+	<span class="relative z-1" data-row-select-ignore>
+		<RelativeTimeCell {value} />
+	</span>
+{/snippet}
+
 {#snippet FieldValue(field: FieldDefinition<T>, value: unknown)}
 	{#if field.type === 'badge' && field.badgeVariant}
 		<Badge variant={field.badgeVariant} size="sm" minWidth="20">{String(value)}</Badge>
 	{:else if field.type === 'mono'}
 		<span class="truncate font-mono text-xs">{value}</span>
+	{:else if field.type === 'date'}
+		{@render dateValue(value)}
 	{:else if field.type === 'component' && field.component}
 		{@render field.component(value as never)}
 	{:else}
@@ -177,6 +190,14 @@
 						>
 							{title(item)}
 						</a>
+					{:else if onclick}
+						<button
+							type="button"
+							class="rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+							onclick={() => onclick?.(item)}
+						>
+							{title(item)}
+						</button>
 					{:else}
 						{title(item)}
 					{/if}
@@ -232,7 +253,7 @@
 {#snippet cardFooter()}
 	{#if footer}
 		<ResourceCardMeta label={footer.label} icon={footer.icon}>
-			<span class="font-mono">{footerValue}</span>
+			{@render dateValue(footer.getValue(item))}
 		</ResourceCardMeta>
 	{/if}
 {/snippet}
@@ -241,14 +262,14 @@
 	<ResourceCard
 		{selected}
 		select={selectable ? cardSelect : undefined}
-		onclick={onclick ? () => onclick(item) : undefined}
+		onclick={onclick ? handleCardClick : undefined}
 		class={hrefValue ? 'stretched-link-host' : undefined}
 		title={cardTitle}
 		context={showEnvironmentContext ? cardContext : undefined}
 		actions={rowActions || expander ? cardActions : undefined}
 		badges={resolvedBadges.length > 0 ? cardBadges : undefined}
 		fields={hasFields ? cardFields : undefined}
-		footer={footerValue ? cardFooter : undefined}
+		footer={footer ? cardFooter : undefined}
 	>
 		{@render children?.()}
 	</ResourceCard>

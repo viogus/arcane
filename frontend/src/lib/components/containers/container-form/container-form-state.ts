@@ -1,3 +1,14 @@
+import type {
+	Container,
+	ContainerEdit,
+	ContainerEditConfig,
+	ContainerEndpointSettingsCreate,
+	ContainerHealthcheckCreate,
+	ContainerHostConfigCreate,
+	ContainerHostConfigEdit,
+	ContainerMountCreate,
+	ContainerPortBindingCreate
+} from '@getarcaneapp/types';
 import { z } from 'zod/v4';
 
 import type { KeyValueRow } from '#lib/components/form/key-value-editor.svelte';
@@ -5,17 +16,6 @@ import type { NetworkAttachmentRow } from '#lib/components/form/network-attachme
 import type { PortMappingRow } from '#lib/components/form/port-mapping-editor.svelte';
 import type { VolumeMountRow } from '#lib/components/form/volume-mount-editor.svelte';
 import { m } from '#lib/paraglide/messages.js';
-import type {
-	ContainerEditConfig,
-	ContainerEdit,
-	ContainerHealthcheckCreate,
-	ContainerHostConfigEdit,
-	ContainerEndpointSettingsCreate,
-	ContainerHostConfigCreate,
-	ContainerMountCreate,
-	ContainerPortBindingCreate
-} from '#lib/types/container.js';
-import type { ContainerCreate } from '#lib/types/ui/container.js';
 import type { FormInputs } from '#lib/types/ui/form.js';
 import { portText } from '#lib/utils/port-schema.js';
 
@@ -433,7 +433,10 @@ function buildMounts(rows: ContainerFormRows): ContainerMountCreate[] {
 	return [...mounts, ...anonymousVolumes];
 }
 
-function buildEndpoints(rows: ContainerFormRows): Record<string, ContainerEndpointSettingsCreate> {
+function buildEndpoints(
+	rows: ContainerFormRows,
+	current?: ContainerEditConfig
+): Record<string, ContainerEndpointSettingsCreate> {
 	const endpoints: Record<string, ContainerEndpointSettingsCreate> = {};
 	for (const row of rows.networks) {
 		if (!row.network.trim()) continue;
@@ -444,6 +447,8 @@ function buildEndpoints(rows: ContainerFormRows): Record<string, ContainerEndpoi
 			.filter(Boolean);
 		if (aliases.length > 0) endpoint.aliases = aliases;
 		if (row.ipv4Address.trim()) endpoint.ipv4Address = row.ipv4Address.trim();
+		const ipv6Address = current?.networks?.[row.network.trim()]?.ipv6Address;
+		if (ipv6Address) endpoint.ipv6Address = ipv6Address;
 		endpoints[row.network.trim()] = endpoint;
 	}
 	return endpoints;
@@ -456,7 +461,7 @@ function buildRestartPolicy(values: ContainerFormValues) {
 	};
 }
 
-export function toCreateRequest(values: ContainerFormValues, rows: ContainerFormRows): ContainerCreate {
+export function toCreateRequest(values: ContainerFormValues, rows: ContainerFormRows): Container {
 	const env = buildEnv(rows);
 	const labels = buildLabels(rows);
 	const portBindings = buildPortBindings(rows);
@@ -542,7 +547,7 @@ export function toEditRequest(
 		healthcheck: healthcheckUnchanged ? undefined : healthcheck,
 		clearHealthcheck: values.healthMode === 'inherit' && initial.healthMode !== 'inherit',
 		hostConfig,
-		networkingConfig: { endpointsConfig: buildEndpoints(rows) }
+		networkingConfig: { endpointsConfig: buildEndpoints(rows, current) }
 	};
 }
 
