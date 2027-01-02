@@ -245,12 +245,28 @@ func LoadComposeProjectFromContent(ctx context.Context, opts types.ComposeConten
 		Environment: composeTypes.Mapping(envMap),
 	}
 
+	confinedLoader := &confinedLocalResourceLoader{rootDir: workingDir}
 	loaderOptions := []func(*loader.Options){func(loaderOpts *loader.Options) {
 		if projectName := strings.TrimSpace(opts.ProjectName); projectName != "" {
 			loaderOpts.SetProjectName(projectName, true)
 		}
+		loaderOpts.ResourceLoaders = append(loaderOpts.ResourceLoaders, confinedLoader)
 		loader.WithDiscardEnvFiles(loaderOpts)
 	}}
+
+	prelimProject, err := loader.LoadWithContext(ctx, configDetails, func(loaderOpts *loader.Options) {
+		for _, apply := range loaderOptions {
+			apply(loaderOpts)
+		}
+		loaderOpts.SkipResolveEnvironment = true
+		loaderOpts.SkipResolveLabels = true
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to load compose project: %w", err)
+	}
+	if confineErr := validateConfinedComposeFileRefs(workingDir, prelimProject); confineErr != nil {
+		return nil, confineErr
+	}
 
 	project, err = loader.LoadWithContext(ctx, configDetails, loaderOptions...)
 	if err != nil {
@@ -266,6 +282,49 @@ func LoadComposeProjectFromContent(ctx context.Context, opts types.ComposeConten
 		injectEnvironment(project, injectionVars)
 	}
 	return project, nil
+}
+
+func validateConfinedComposeFileRefs(workingDir string, project *composeTypes.Project) error {
+	if project == nil || strings.TrimSpace(workingDir) == "" {
+		return nil
+	}
+	check := func(kind, candidate string) error {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" {
+			return nil
+		}
+		if _, err := ValidateIncludePathForWrite(workingDir, trimmed); err != nil {
+			return common.Classify(common.ErrForbidden, fmt.Errorf("%s path %q must reside within the working directory: %w", kind, candidate, err))
+		}
+		return nil
+	}
+	for _, svc := range project.Services {
+		for _, ef := range svc.EnvFiles {
+			if err := check("env_file", ef.Path); err != nil {
+				return err
+			}
+		}
+		for _, lf := range svc.LabelFiles {
+			if err := check("label_file", lf); err != nil {
+				return err
+			}
+		}
+	}
+	for _, secret := range project.Secrets {
+		if !bool(secret.External) {
+			if err := check("secret file", secret.File); err != nil {
+				return err
+			}
+		}
+	}
+	for _, cfg := range project.Configs {
+		if !bool(cfg.External) {
+			if err := check("config file", cfg.File); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // contentConfigFiles lists the files COMPOSE_FILE selects, as for projects, or the compose and its override without it.

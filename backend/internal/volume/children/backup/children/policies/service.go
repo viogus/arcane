@@ -1,6 +1,7 @@
 package policies
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -21,7 +22,6 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/activity"
-	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/types/v3"
 )
 
@@ -179,39 +179,45 @@ func (s *Service) runScheduledBackup(ctx context.Context, t flow.Task) (any, err
 	if err := t.Payload(&input); err != nil {
 		return nil, err
 	}
-	previous, _ := jobcontext.Run(ctx)
+	policy, err := s.deps.Policies.Enabled(ctx, input.PolicyID)
+	if err != nil {
+		return nil, err
+	}
+	execCtx := ctx
+	if policy != nil {
+		var ok bool
+		execCtx, ok, err = s.deps.Policies.ResolveExecutionContext(ctx, policy.EnvironmentID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy environment is disabled or unavailable"}, nil
+		}
+	}
+	previous, _ := jobcontext.Run(execCtx)
 	for _, target := range slices.Backward(previous.Outcome.Targets) {
 		if target.ResourceType != "volume_backup" || len(target.RecoveryData) == 0 {
 			continue
 		}
 		// A retry of a backup that already failed runs a new one below.
-		if outcome, err := s.deps.Reconcile(ctx, previous, target.ID); !errors.Is(err, backupInternal.ErrBackupSettled) {
-			return outcome, err
+		if outcome, reconcileErr := s.deps.Reconcile(execCtx, previous, target.ID); !errors.Is(reconcileErr, backupInternal.ErrBackupSettled) {
+			return outcome, reconcileErr
 		}
 		break
 	}
-	policy, err := s.deps.Policies.Enabled(ctx, input.PolicyID)
-	if err != nil {
-		return nil, err
-	}
 	if policy == nil {
 		return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy disabled or deleted"}, nil
-	}
-	// Scheduled jobs run in the manager's environment, so a policy owned by a docker-host environment
-	// is refused rather than resolving a same-named volume against the wrong daemon.
-	if policy.EnvironmentID != envcontext.EnvironmentIDOrDefault(ctx) {
-		return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy belongs to another environment"}, nil
 	}
 	// The remote is checked once the run is admitted, and the backup runs with the policy that was checked, also when
 	// another destination is saved in between. A missing repository disables S3 (or the policy), so the backup never
 	// recreates it.
 	var remoteDisabled bool
-	entry, err := s.deps.CreateBackup(ctx, policy.SubjectID, policy.ID, func(ctx context.Context) (*database.BackupPolicy, error) {
+	entry, err := s.deps.CreateBackup(execCtx, policy.SubjectID, policy.ID, func(ctx context.Context) (*database.BackupPolicy, error) {
 		current, loadErr := s.deps.Policies.Enabled(ctx, policy.ID)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if current == nil || current.SubjectID != policy.SubjectID {
+		if current == nil || current.SubjectID != policy.SubjectID || current.EnvironmentID != policy.EnvironmentID {
 			return nil, common.ErrVolumeBackupPolicyNotFound
 		}
 		disabled, checkErr := s.deps.Policies.CheckRemote(ctx, current, backupInternal.RemoteCheck{
@@ -251,18 +257,20 @@ func (s *Service) runScheduledBackup(ctx context.Context, t flow.Task) (any, err
 }
 
 func (s *Service) reschedule(ctx context.Context, policy *database.BackupPolicy) {
-	if !policy.Enabled || (policy.EnvironmentID != "" && policy.EnvironmentID != types.LocalDockerEnvironmentID) {
+	if !policy.Enabled {
 		s.jobs.Unregister(ctx, policy.ID)
 		return
 	}
 	policyID, volumeName := policy.ID, policy.SubjectID
+	policyEnvID := cmp.Or(policy.EnvironmentID, types.LocalDockerEnvironmentID)
 	s.jobs.Add(ctx, &flow.Job{
 		Engine:   s.flow,
 		Workflow: s.workflow,
 		JobName:  s.jobs.JobName(policyID),
 		Payload:  scheduledBackupInput{PolicyID: policyID},
 		Activity: activity.StartRequest{
-			ResourceID: new(volumeName), ResourceName: new(volumeName),
+			EnvironmentID: policyEnvID,
+			ResourceID:    new(volumeName), ResourceName: new(volumeName),
 			Metadata: database.JSON{
 				"action": "scheduled_volume_backup", "policyId": policyID, "schedule": policy.Schedule, "volumeName": volumeName,
 				"retentionCount": policy.RetentionCount, "stopContainers": policy.StopContainers,
@@ -271,10 +279,17 @@ func (s *Service) reschedule(ctx context.Context, policy *database.BackupPolicy)
 		},
 		ScheduleFn: s.deps.Policies.Schedule(policyID, policy.Schedule),
 		ShouldRunFn: func(context.Context) bool {
-			return s.deps.Docker.LocalDockerEnabled() && (s.deps.Engine == nil || !s.deps.Engine.Disabled())
+			return (policyEnvID != types.LocalDockerEnvironmentID || s.deps.Docker.LocalDockerEnabled()) && (s.deps.Engine == nil || !s.deps.Engine.Disabled())
 		},
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
-			return s.deps.Reconcile(ctx, previous, volumeName)
+			execCtx, ok, resolveErr := s.deps.Policies.ResolveExecutionContext(ctx, policyEnvID)
+			if resolveErr != nil {
+				return types.SchedulerOutcome{}, resolveErr
+			}
+			if !ok {
+				return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy environment is disabled or unavailable"}, nil
+			}
+			return s.deps.Reconcile(execCtx, previous, volumeName)
 		},
 	})
 }

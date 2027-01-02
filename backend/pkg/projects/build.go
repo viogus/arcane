@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
 
 	kit "kit.getarcane.app"
+	"kit.getarcane.app/acfs"
 	"kit.getarcane.app/builds/pkg/contextsource"
 
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/types/v3"
@@ -27,6 +30,12 @@ func ResolveBuildContext(workingDir string, svc composeTypes.ServiceConfig, serv
 		return "", fmt.Errorf("invalid build context for service %s: %w", serviceName, err)
 	} else if !isGitContext {
 		contextDir = paths.ResolveRelative(workingDir, contextDir)
+		if cleanedRoot := strings.TrimSpace(workingDir); cleanedRoot != "" {
+			root := acfs.Root{Path: filepath.Clean(cleanedRoot)}
+			if _, relErr := root.LogicalPath(filepath.Clean(contextDir)); relErr != nil {
+				return "", common.Classify(common.ErrForbidden, fmt.Errorf("build context for service %s must stay within the project directory", serviceName))
+			}
+		}
 	}
 
 	if contextDir == "" {

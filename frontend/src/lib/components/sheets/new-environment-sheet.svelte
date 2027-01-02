@@ -17,6 +17,7 @@
 	import { environmentManagementService } from '#lib/services/env-mgmt-service.js';
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { extractApiErrorMessage } from '#lib/utils/api.js';
+	import { isGlobalAdmin } from '#lib/utils/auth.js';
 	import { createForm, preventDefault } from '#lib/utils/settings.svelte.js';
 
 	type NewEnvironmentSheetProps = {
@@ -177,17 +178,19 @@
 			<form onsubmit={preventDefault(handleAgentSubmit)} class="space-y-4">
 				<FormInput label={m.common_name()} placeholder={m.env_remote_docker_host()} bind:input={agentInputs.name} />
 
-				<LabeledSwitch
-					id="new-environment-docker-host"
-					label={m.environments_docker_host_enable()}
-					description={m.environments_docker_host_desc()}
-					checked={dockerHostMode}
-					onCheckedChange={(checked) => {
-						dockerHostMode = checked;
-						agentInputs.dockerHost.error = null;
-					}}
-					disabled={isSubmittingNewAgent}
-				/>
+				{#if isGlobalAdmin()}
+					<LabeledSwitch
+						id="new-environment-docker-host"
+						label={m.environments_docker_host_enable()}
+						description={m.environments_docker_host_desc()}
+						checked={dockerHostMode}
+						onCheckedChange={(checked) => {
+							dockerHostMode = checked;
+							agentInputs.dockerHost.error = null;
+						}}
+						disabled={isSubmittingNewAgent}
+					/>
+				{/if}
 
 				{#if dockerHostMode}
 					<FormInput

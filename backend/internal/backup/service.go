@@ -1334,13 +1334,6 @@ func CheckRemoteRepository(ctx context.Context, destinations *destinationInterna
 
 func NewPolicies(db *database.DB) *Policies { return &Policies{db: db} }
 
-func policyEnvID(ctx context.Context, kind string) string {
-	if kind == PolicyVolume {
-		return envcontext.EnvironmentIDOrDefault(ctx)
-	}
-	return types.LocalDockerEnvironmentID
-}
-
 func policyEnvFilter(ctx context.Context, kind string) *string {
 	if kind == PolicyVolume {
 		return new(envcontext.EnvironmentIDOrDefault(ctx))
@@ -1352,7 +1345,7 @@ func (p *Policies) List(ctx context.Context, kind, subjectID string) ([]database
 	policies, err := p.db.ListBackupPolicies(ctx, database.ListBackupPoliciesParams{
 		SubjectKind:   kind,
 		SubjectID:     subjectID,
-		EnvironmentID: policyEnvID(ctx, kind),
+		EnvironmentID: policyEnvFilter(ctx, kind),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load %s backup policies: %w", kind, err)
@@ -1368,7 +1361,7 @@ func (p *Policies) listCurrent(ctx context.Context, kind, subjectID string) (pol
 		policies, listErr = tx.ListBackupPolicies(ctx, database.ListBackupPoliciesParams{
 			SubjectKind:   kind,
 			SubjectID:     subjectID,
-			EnvironmentID: policyEnvID(ctx, kind),
+			EnvironmentID: policyEnvFilter(ctx, kind),
 		})
 		return listErr
 	}); err != nil {
@@ -1397,8 +1390,9 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 	}
 	policies := make([]database.BackupPolicy, 0, len(updates))
 	kept := make(map[string]struct{}, len(updates))
+	currentEnvID := envcontext.EnvironmentIDOrDefault(ctx)
 	for _, update := range updates {
-		policy := database.BackupPolicy{SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: policyEnvID(ctx, r.Kind)}
+		policy := database.BackupPolicy{SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: currentEnvID}
 		if updateID := r.Fields(update).ID; updateID != "" {
 			var ok bool
 			policy, ok = byID[updateID]
@@ -1406,7 +1400,7 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 				if !r.AllowCreateWithID {
 					return common.Classify(common.ErrValidation, fmt.Errorf("%s backup policy not found", r.Domain))
 				}
-				policy = database.BackupPolicy{ID: updateID, SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: policyEnvID(ctx, r.Kind)}
+				policy = database.BackupPolicy{ID: updateID, SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: currentEnvID}
 			}
 			if _, duplicate := kept[updateID]; duplicate {
 				return common.Classify(common.ErrValidation, fmt.Errorf("duplicate %s backup policy", r.Domain))
@@ -1433,7 +1427,7 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 				return lockErr
 			}
 		}
-		current, currentErr := tx.LockBackupPolicies(ctx, database.LockBackupPoliciesParams{SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: policyEnvID(ctx, r.Kind)})
+		current, currentErr := tx.LockBackupPolicies(ctx, database.LockBackupPoliciesParams{SubjectKind: r.Kind, SubjectID: r.SubjectID, EnvironmentID: policyEnvFilter(ctx, r.Kind)})
 		if currentErr != nil {
 			return currentErr
 		}
@@ -1446,6 +1440,7 @@ func (p *Policies) Reconcile[U any](ctx context.Context, r PolicyReconciliation[
 		now := time.Now().UTC()
 		for i := range policies {
 			policies[i].ID = cmp.Or(policies[i].ID, uuid.New().String())
+			policies[i].EnvironmentID = cmp.Or(policies[i].EnvironmentID, types.LocalDockerEnvironmentID)
 			policies[i].CreatedAt = cmp.Or(policies[i].CreatedAt, now.Add(time.Duration(i)*time.Microsecond))
 			policies[i].UpdatedAt = &now
 			saved[i] = database.SaveBackupPolicyParams(policies[i])
@@ -1471,12 +1466,36 @@ func (p *Policies) Get(ctx context.Context, kind, subjectID, id string) (*databa
 		ID:            id,
 		SubjectKind:   kind,
 		SubjectID:     subjectID,
-		EnvironmentID: policyEnvID(ctx, kind),
+		EnvironmentID: policyEnvFilter(ctx, kind),
 	}))
 }
 
 func (p *Policies) Enabled(ctx context.Context, id string) (*database.BackupPolicy, error) {
 	return optionalPolicy(p.db.GetEnabledBackupPolicy(ctx, id))
+}
+
+func (p *Policies) ResolveExecutionContext(ctx context.Context, envID string) (context.Context, bool, error) {
+	targetEnvID := cmp.Or(strings.TrimSpace(envID), types.LocalDockerEnvironmentID)
+	if targetEnvID == types.LocalDockerEnvironmentID {
+		return ctx, true, nil
+	}
+	if p.db == nil {
+		return ctx, false, nil
+	}
+	env, err := p.db.GetEnvironment(ctx, targetEnvID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ctx, false, nil
+	}
+	if err != nil {
+		return ctx, false, fmt.Errorf("failed to resolve backup policy environment %s: %w", targetEnvID, err)
+	}
+	if !env.Enabled || !env.IsDockerHost() {
+		return ctx, false, nil
+	}
+	return envcontext.WithTarget(ctx, envcontext.Target{
+		EnvironmentID: env.ID,
+		DockerHost:    env.DockerHostURL(),
+	}), true, nil
 }
 
 func optionalPolicy(policy database.BackupPolicy, err error) (*database.BackupPolicy, error) {
@@ -1490,7 +1509,7 @@ func optionalPolicy(policy database.BackupPolicy, err error) (*database.BackupPo
 }
 
 func (p *Policies) AllEnabled(ctx context.Context, kind string) ([]database.BackupPolicy, error) {
-	policies, err := p.db.ListEnabledBackupPolicies(ctx, database.ListEnabledBackupPoliciesParams{SubjectKind: kind, EnvironmentID: policyEnvFilter(ctx, kind)})
+	policies, err := p.db.ListEnabledBackupPolicies(ctx, database.ListEnabledBackupPoliciesParams{SubjectKind: kind, EnvironmentID: nil})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load %s backup policies: %w", kind, err)
 	}
@@ -1501,7 +1520,7 @@ func (p *Policies) HasEnabled(ctx context.Context, kind, subjectID string) (bool
 	enabled, err := p.db.HasEnabledBackupPolicy(ctx, database.HasEnabledBackupPolicyParams{
 		SubjectKind:   kind,
 		SubjectID:     subjectID,
-		EnvironmentID: policyEnvID(ctx, kind),
+		EnvironmentID: policyEnvFilter(ctx, kind),
 	})
 	if err != nil {
 		return false, fmt.Errorf("failed to load %s backup policies: %w", kind, err)
@@ -1540,7 +1559,7 @@ func (p *Policies) Remove(ctx context.Context, kind, subjectID string) ([]string
 	ids, err := p.db.DeleteSubjectBackupPolicies(ctx, database.DeleteSubjectBackupPoliciesParams{
 		SubjectKind:   kind,
 		SubjectID:     subjectID,
-		EnvironmentID: policyEnvID(ctx, kind),
+		EnvironmentID: policyEnvFilter(ctx, kind),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to delete %s backup policies: %w", kind, err)
@@ -1843,13 +1862,26 @@ func storageMountFromMounts(ctx context.Context, mounts []mobyContainer.MountPoi
 	return mirroredMount
 }
 
+func localVolumeRepoID(ctx context.Context) string {
+	if envcontext.IsDockerHostTarget(ctx) {
+		if envID := envcontext.EnvironmentIDOrDefault(ctx); envID != "" && envID != types.LocalDockerEnvironmentID {
+			return localVolumeRepositoryID + ":env:" + envID
+		}
+	}
+	return localVolumeRepositoryID
+}
+
+func isLocalVolumeRepositoryID(id string) bool {
+	return id == localVolumeRepositoryID || strings.HasPrefix(id, localVolumeRepositoryID+":env:")
+}
+
 func (r *VolumeRepository) Local(ctx context.Context, dockerClient *mobyClient.Client, opts LocalRepositoryOptions) (Repository, error) {
 	storage, err := r.StorageMount(ctx, dockerClient, "/repository", opts.ReadOnly)
 	if err != nil {
 		return Repository{}, err
 	}
 	return Repository{
-		ID:          localVolumeRepositoryID,
+		ID:          localVolumeRepoID(ctx),
 		Environment: []string{"RUSTIC_REPOSITORY=" + volumeRepositoryPath},
 		Mounts:      []mobyMount.Mount{storage},
 	}, nil
@@ -1933,7 +1965,7 @@ func (r *VolumeRepository) Password(ctx context.Context, dockerClient *mobyClien
 		if done, _ := r.rekeyed.Load(repository.ID); done == key {
 			continue
 		}
-		if repository.ID == localVolumeRepositoryID {
+		if isLocalVolumeRepositoryID(repository.ID) {
 			writable, localErr := r.Local(ctx, dockerClient, LocalRepositoryOptions{})
 			if localErr != nil {
 				slog.WarnContext(ctx, "could not open the local volume backup repository for re-keying", "error", localErr.Error())
@@ -1977,32 +2009,191 @@ func (r *VolumeRepository) Open(ctx context.Context, dockerClient *mobyClient.Cl
 	return RepositoryAccess{Password: r.legacyPassword, Snapshots: legacySnapshots}, nil
 }
 
-func (r *VolumeRepository) Rekey(ctx context.Context, previousKey, newKey string) (func(context.Context) error, error) {
-	dockerClient, err := r.deps.Docker.GetClient(ctx)
+func (r *VolumeRepository) HasExistingLocalVolume(ctx context.Context) bool {
+	_, err := r.deps.Docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.VolumeInspectResult, error) {
+		return dockerClient.VolumeInspect(ctx, r.deps.BackupVolumeName, mobyClient.VolumeInspectOptions{})
+	})
+	return err == nil
+}
+
+func (r *VolumeRepository) enabledDockerHostsForRekey(ctx context.Context) ([]database.Environment, error) {
+	if r.deps.Engine == nil || r.deps.Engine.db == nil {
+		return nil, nil
+	}
+	allDockerHosts, err := r.deps.Engine.db.ListDockerHostEnvironments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	repositories, err := r.Repositories(ctx, dockerClient, LocalRepositoryOptions{})
-	if err != nil {
-		return nil, err
-	}
-	undo, err := r.deps.Engine.RekeyRepositories(ctx, dockerClient, repositories, newKey, previousKey, r.legacyPassword)
-	if err != nil {
-		return nil, err
-	}
-	for _, repository := range repositories {
-		r.rekeyed.Store(repository.ID, newKey)
-	}
-	return func(ctx context.Context) error {
-		for _, repository := range repositories {
-			r.rekeyed.Delete(repository.ID)
+	enabled := make([]database.Environment, 0, len(allDockerHosts))
+	for _, dh := range allDockerHosts {
+		if dh.Enabled {
+			enabled = append(enabled, dh)
+			continue
 		}
-		return undo(ctx)
-	}, nil
+		hasSnapshots, snapErr := r.deps.Engine.db.HasLocalVolumeSnapshots(ctx, dh.ID)
+		if snapErr != nil {
+			return nil, snapErr
+		}
+		if hasSnapshots {
+			return nil, common.Classify(common.ErrConflict, fmt.Errorf("enable or delete Docker host environment %q before rotating the recovery key so its local volume backups can be re-keyed", dh.Name))
+		}
+	}
+	return enabled, nil
+}
+
+func (r *VolumeRepository) collectDockerHostRekeyRepos(
+	ctx context.Context,
+	dh database.Environment,
+	needRemote bool,
+) (context.Context, *mobyClient.Client, []Repository, bool, error) {
+	dhCtx := envcontext.WithTarget(ctx, envcontext.Target{
+		EnvironmentID: dh.ID,
+		DockerHost:    dh.DockerHostURL(),
+	})
+	hasSnapshots := false
+	if r.deps.Engine != nil && r.deps.Engine.db != nil {
+		var snapErr error
+		hasSnapshots, snapErr = r.deps.Engine.db.HasLocalVolumeSnapshots(ctx, dh.ID)
+		if snapErr != nil {
+			return dhCtx, nil, nil, false, snapErr
+		}
+	}
+	dhClient, clientErr := r.deps.Docker.GetClient(dhCtx)
+	if clientErr != nil {
+		if hasSnapshots || needRemote {
+			return dhCtx, nil, nil, false, fmt.Errorf("failed to connect to Docker host environment %s for repository re-keying: %w", dh.Name, clientErr)
+		}
+		return dhCtx, nil, nil, false, nil
+	}
+	var repos []Repository
+	claimedRemote := false
+	if needRemote {
+		destinations, destErr := r.deps.RemoteDestinations.ListAllRemoteDestinations(dhCtx)
+		if destErr != nil {
+			return dhCtx, nil, nil, false, destErr
+		}
+		for _, dest := range destinations {
+			remoteRepo, remoteErr := r.Remote(dhCtx, dest.ID, "")
+			if remoteErr != nil {
+				return dhCtx, nil, nil, false, remoteErr
+			}
+			repos = append(repos, remoteRepo)
+		}
+		claimedRemote = true
+	}
+	if hasSnapshots || r.HasExistingLocalVolume(dhCtx) {
+		localRepo, localErr := r.Local(dhCtx, dhClient, LocalRepositoryOptions{})
+		if localErr != nil {
+			return dhCtx, nil, nil, false, localErr
+		}
+		repos = append(repos, localRepo)
+	}
+	return dhCtx, dhClient, repos, claimedRemote, nil
+}
+
+func (r *VolumeRepository) Rekey(ctx context.Context, previousKey, newKey string) (func(context.Context) error, error) {
+	type rekeyStep struct {
+		undo         func(context.Context) error
+		repositories []Repository
+	}
+	var completed []rekeyStep
+	rollback := func(rollbackCtx context.Context) error {
+		var errs []error
+		for idx := len(completed) - 1; idx >= 0; idx-- {
+			step := completed[idx]
+			for _, repository := range step.repositories {
+				r.rekeyed.Delete(repository.ID)
+			}
+			if step.undo != nil {
+				errs = append(errs, step.undo(rollbackCtx))
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	enabledDockerHosts, err := r.enabledDockerHostsForRekey(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	rekeyedRemote := false
+	if r.deps.Docker.LocalDockerEnabled() {
+		dockerClient, clientErr := r.deps.Docker.GetClient(ctx)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		repositories, repoErr := r.Repositories(ctx, dockerClient, LocalRepositoryOptions{})
+		if repoErr != nil {
+			return nil, repoErr
+		}
+		undo, rekeyErr := r.deps.Engine.RekeyRepositories(ctx, dockerClient, repositories, newKey, previousKey, r.legacyPassword)
+		if rekeyErr != nil {
+			return nil, rekeyErr
+		}
+		for _, repository := range repositories {
+			r.rekeyed.Store(repository.ID, newKey)
+		}
+		completed = append(completed, rekeyStep{undo: undo, repositories: repositories})
+		rekeyedRemote = true
+	}
+
+	for _, dh := range enabledDockerHosts {
+		dhCtx, dhClient, dhRepos, claimedRemote, collectErr := r.collectDockerHostRekeyRepos(ctx, dh, !rekeyedRemote)
+		if collectErr != nil {
+			return nil, errors.Join(collectErr, rollback(context.WithoutCancel(ctx)))
+		}
+		if claimedRemote {
+			rekeyedRemote = true
+		}
+		if len(dhRepos) == 0 {
+			continue
+		}
+		undo, rekeyErr := r.deps.Engine.RekeyRepositories(dhCtx, dhClient, dhRepos, newKey, previousKey, r.legacyPassword)
+		if rekeyErr != nil {
+			return nil, errors.Join(rekeyErr, rollback(context.WithoutCancel(ctx)))
+		}
+		for _, repository := range dhRepos {
+			r.rekeyed.Store(repository.ID, newKey)
+		}
+		completed = append(completed, rekeyStep{undo: undo, repositories: dhRepos})
+	}
+
+	return rollback, nil
 }
 
 func (r *VolumeRepository) HoldLocal(ctx context.Context) (context.Context, func(), error) {
-	return r.deps.Engine.HoldRepository(ctx, localVolumeRepositoryID)
+	return r.deps.Engine.HoldRepository(ctx, localVolumeRepoID(ctx))
+}
+
+func (r *VolumeRepository) HoldAllLocal(ctx context.Context) (context.Context, func(), error) {
+	heldCtx, releasePrimary, err := r.deps.Engine.HoldRepository(ctx, localVolumeRepositoryID)
+	if err != nil {
+		return nil, nil, err
+	}
+	releases := []func(){releasePrimary}
+	releaseAll := func() {
+		for idx := len(releases) - 1; idx >= 0; idx-- {
+			releases[idx]()
+		}
+	}
+	if r.deps.Engine == nil || r.deps.Engine.db == nil {
+		return heldCtx, releaseAll, nil
+	}
+	dockerHosts, listErr := r.deps.Engine.db.ListDockerHostEnvironments(heldCtx)
+	if listErr != nil {
+		releaseAll()
+		return nil, nil, listErr
+	}
+	for _, dh := range dockerHosts {
+		var release func()
+		heldCtx, release, err = r.deps.Engine.HoldRepository(heldCtx, localVolumeRepositoryID+":env:"+dh.ID)
+		if err != nil {
+			releaseAll()
+			return nil, nil, err
+		}
+		releases = append(releases, release)
+	}
+	return heldCtx, releaseAll, nil
 }
 
 func (r *VolumeRepository) WriteRunSnapshots(ctx context.Context, dockerClient *mobyClient.Client, run SnapshotRun, write SnapshotWrite) error {
@@ -2052,7 +2243,7 @@ func (r *VolumeRepository) WriteRunSnapshots(ctx context.Context, dockerClient *
 }
 
 func (r *VolumeRepository) writeRunSnapshot(ctx context.Context, dockerClient *mobyClient.Client, run SnapshotRun, write SnapshotWrite, repository Repository) error {
-	remote := repository.ID != localVolumeRepositoryID
+	remote := !isLocalVolumeRepositoryID(repository.ID)
 	password, err := r.Password(ctx, dockerClient, repository)
 	if err != nil {
 		return err

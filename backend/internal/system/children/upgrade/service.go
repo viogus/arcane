@@ -57,6 +57,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/imageref"
@@ -296,6 +297,9 @@ func (s *Service) CanUpgrade(ctx context.Context, environmentID string) (bool, e
 
 // A zero-value target resolves the image from the version check; an explicit target is used as-is.
 func (s *Service) TriggerUpgradeViaCLI(ctx context.Context, user types.Actor, target updater.SelfUpdateTarget) (string, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return "", common.Classify(common.ErrBadRequest, errors.New("self-upgrade is not supported for Docker host environments"))
+	}
 	prepared, err := s.prepareUpgrade(ctx, user, target, "")
 	if err != nil {
 		return "", err
@@ -304,6 +308,9 @@ func (s *Service) TriggerUpgradeViaCLI(ctx context.Context, user types.Actor, ta
 }
 
 func (s *Service) TriggerUpgradeAsync(ctx context.Context, user types.Actor, targetVersion string) error {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return common.Classify(common.ErrBadRequest, errors.New("self-upgrade is not supported for Docker host environments"))
+	}
 	prepared, err := s.prepareUpgrade(ctx, user, updater.SelfUpdateTarget{}, targetVersion)
 	if err != nil {
 		return err

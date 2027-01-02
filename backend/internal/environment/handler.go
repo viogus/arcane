@@ -64,10 +64,10 @@ type (
 	}
 
 	ListEnvironmentsInput struct {
-		Search string `query:"search" doc:"Search query for filtering by name or API URL"`
+		Search string `query:"search" doc:"Search query for filtering by name, API URL, or Docker host"`
 		Sort   string `query:"sort" doc:"Column to sort by"`
 		Order  string `query:"order" default:"asc" doc:"Sort direction (asc or desc)"`
-		Type   string `query:"type" doc:"Filter by environment type (comma-separated: http,agent,websocket,grpc)"`
+		Type   string `query:"type" doc:"Filter by environment type (comma-separated: agent,docker-host,websocket,grpc)"`
 		Start  int    `query:"start" default:"0" doc:"Start index for pagination"`
 		Limit  int    `query:"limit" default:"20" doc:"Items per page"`
 	}
@@ -438,7 +438,7 @@ func (h *EnvironmentHandler) GetEnvironment(ctx context.Context, input *GetEnvir
 	}
 
 	out := h.environmentService.ApplyRuntimeState(toDTO(env))
-	if env.ID != LocalEnvironmentID {
+	if env.ID != LocalEnvironmentID && !IsDockerHost(env) {
 		out.AgentMTLSCertificate = func() *types.AgentMTLSCertificate { // keep: optional field on a 22-field mapped DTO
 			cert, certErr := h.mtls.ClientCertificate(ctx, env.ID)
 			if certErr != nil {
@@ -876,6 +876,9 @@ func (h *EnvironmentHandler) loadEnvironmentMTLSFiles(ctx context.Context, envir
 	}
 	if env.ID == LocalEnvironmentID {
 		return nil, nil, huma.Error400BadRequest("The local agent has no mTLS assets")
+	}
+	if IsDockerHost(env) {
+		return nil, nil, huma.Error400BadRequest("Docker host environments have no mTLS assets")
 	}
 	snippets, err := h.environmentService.GenerateAgentDeploymentSnippets(ctx, AgentDeploymentSnippetsParams{
 		EnvironmentID: env.ID,

@@ -134,6 +134,14 @@ func (h *UpdaterHandler) GetUpdaterHistory(ctx context.Context, input *GetUpdate
 		}
 		return &handlerutil.Out[[]types.AutoUpdateRecord]{Body: body}, nil
 	}
+	if envcontext.IsDockerHostTarget(ctx) {
+		return &handlerutil.Out[[]types.AutoUpdateRecord]{
+			Body: types.ApiResponse[[]types.AutoUpdateRecord]{
+				Success: true,
+				Data:    []types.AutoUpdateRecord{},
+			},
+		}, nil
+	}
 	history, err := h.updaterService.deps.DB.ListAutoUpdateRecords(ctx, int64(cmp.Or(max(input.Limit, 0), 50)))
 	if err != nil {
 		return nil, huma.Error500InternalServerError("Failed to get updater history: " + err.Error())

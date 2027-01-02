@@ -45,7 +45,7 @@ services:
     profiles: ['agent']
     environment:
       - ARCANE_AGENT=true
-      - ARCANE_AGENT_TOKEN=arc_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+      - ARCANE_AGENT_TOKEN=arc_etkn_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
       # Optional: enrollment tokens carry the manager URL; only set this to override it.
       # - ARCANE_MANAGER_API_URL=https://your-manager.example.com
       # auto (default) prefers gRPC and falls back to websocket; grpc or websocket forces one.

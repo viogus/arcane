@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -851,7 +852,7 @@ func (s *UpdaterService) AcceptSingleContainerUpdate(ctx context.Context, contai
 	if err != nil {
 		return nil, err
 	}
-	detail, err := s.deps.Activity.GetActivityDetail(ctx, "0", activityID, 1)
+	detail, err := s.deps.Activity.GetActivityDetail(ctx, envcontext.EnvironmentIDOrDefault(ctx), activityID, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -875,7 +876,7 @@ func (s *UpdaterService) runSingleContainerUpdate(ctx context.Context, container
 	}()
 	ctx = contextWithActivityID(ctx, activityID)
 	if activityID != "" {
-		if slotErr := s.deps.Activity.AwaitActivitySlotBounded(ctx, activityID, "0"); slotErr != nil {
+		if slotErr := s.deps.Activity.AwaitActivitySlotBounded(ctx, activityID, envcontext.EnvironmentIDOrDefault(ctx)); slotErr != nil {
 			return out, slotErr
 		}
 	}
@@ -1679,6 +1680,27 @@ func (s *UpdaterService) skipReason(ctx context.Context, reason string) string {
 	return reason
 }
 
+func (s *UpdaterService) daemonOwnsManagedComposeProject(ctx context.Context, composeName, projectPath string) bool {
+	cleanedProject := filepath.Clean(strings.TrimSpace(projectPath))
+	if cleanedProject == "" || cleanedProject == "." || s.deps.Docker == nil {
+		return false
+	}
+	containers, _, _, _, err := s.deps.Docker.GetAllContainers(ctx)
+	if err != nil {
+		return false
+	}
+	for _, c := range containers {
+		if !strings.EqualFold(strings.TrimSpace(docker.ComposeProjectLabel(c.Labels)), strings.TrimSpace(composeName)) {
+			continue
+		}
+		workingDir := filepath.Clean(strings.TrimSpace(c.Labels[api.WorkingDirLabel]))
+		if workingDir == cleanedProject || strings.HasPrefix(workingDir, cleanedProject+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *UpdaterService) ProjectByComposeName(ctx context.Context, composeName string) (updater.ComposeProject, error) {
 	project, err := s.deps.Projects.GetProjectByComposeName(ctx, composeName)
 	if err != nil {
@@ -1687,10 +1709,35 @@ func (s *UpdaterService) ProjectByComposeName(ctx context.Context, composeName s
 	if project == nil {
 		return updater.ComposeProject{}, fmt.Errorf("compose project not found: %s", composeName)
 	}
+	if envcontext.IsDockerHostTarget(ctx) && !s.daemonOwnsManagedComposeProject(ctx, composeName, project.Path) {
+		return updater.ComposeProject{}, common.Classify(common.ErrNotFound, fmt.Errorf("compose project %s is not deployed from manager path on this Docker host", composeName))
+	}
+	if _, hasPerms := middleware.PermissionsFromContext(ctx); hasPerms {
+		if permErr := common.Classify(common.ErrForbidden, middleware.RequireResourcePermissions(
+			ctx,
+			envcontext.EnvironmentIDOrDefault(ctx),
+			authz.ResourceTypeProject,
+			project.ID,
+			[]string{authz.PermProjectsDeploy},
+		)); permErr != nil {
+			return updater.ComposeProject{}, permErr
+		}
+	}
 	return updater.ComposeProject{ID: project.ID, Name: project.Name}, nil
 }
 
 func (s *UpdaterService) UpdateServices(ctx context.Context, projectID string, services []string) error {
+	if _, hasPerms := middleware.PermissionsFromContext(ctx); hasPerms {
+		if permErr := common.Classify(common.ErrForbidden, middleware.RequireResourcePermissions(
+			ctx,
+			envcontext.EnvironmentIDOrDefault(ctx),
+			authz.ResourceTypeProject,
+			projectID,
+			[]string{authz.PermProjectsDeploy},
+		)); permErr != nil {
+			return permErr
+		}
+	}
 	patchTargets, _ := ctx.Value(patchTargetsKey{}).(map[string]string)
 	return s.deps.Projects.UpdateProjectServices(ctx, projectID, projectInternal.ServiceUpdateOptions{
 		PatchTargets: patchTargets,
@@ -1702,6 +1749,9 @@ func (s *UpdaterService) UpdateServices(ctx context.Context, projectID string, s
 }
 
 func (s *UpdaterService) TriggerSelfUpdate(ctx context.Context, target updater.SelfUpdateTarget) error {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return common.Classify(common.ErrBadRequest, errors.New("self-update is not supported for Docker host environments"))
+	}
 	if refs.IsImageIDLikeReference(approvedImageRefs(ctx)[refs.NormalizeImageUpdateRef(target.NewImageRef)]) {
 		return errors.New("cannot redeploy Arcane from a local patch; use the system upgrade flow")
 	}
@@ -2228,23 +2278,26 @@ func (s *UpdaterService) RecordUpdateRun(ctx context.Context, result updater.Res
 	now := time.Now().UTC()
 	errorText := s.skipReason(ctx, result.Error)
 	_, blockedReason, blocked := strings.Cut(kit.Ternary(result.Status == updater.StatusFailed, result.Error, ""), vulnerabilityInternal.UpdateGateBlockedPrefix)
-	recordErr := s.deps.DB.CreateAutoUpdateRecord(ctx, database.CreateAutoUpdateRecordParams{ //exhaustruct:enforce
-		ID:               uuid.New().String(),
-		CreatedAt:        now,
-		UpdatedAt:        &now,
-		ResourceID:       result.ResourceID,
-		ResourceType:     string(result.ResourceType),
-		ResourceName:     result.ResourceName,
-		Status:           kit.Ternary(blocked, types.UpdaterStatusBlocked, string(result.Status)),
-		StartTime:        now,
-		EndTime:          &now,
-		UpdateAvailable:  result.UpdateAvailable || result.Status == updater.StatusUpdated || result.Status == updater.StatusUpdateAvailable,
-		UpdateApplied:    result.UpdateApplied,
-		OldImageVersions: kit.Ternary(result.OldImage != "", database.JSON{"main": result.OldImage}, nil),
-		NewImageVersions: kit.Ternary(result.NewImage != "", database.JSON{"main": result.NewImage}, nil),
-		Error:            kit.NonZeroPtr(errorText),
-		Details:          kit.Ternary(len(result.Details) > 0, maps.Clone(result.Details), nil),
-	})
+	var recordErr error
+	if !envcontext.IsDockerHostTarget(ctx) {
+		recordErr = s.deps.DB.CreateAutoUpdateRecord(ctx, database.CreateAutoUpdateRecordParams{ //exhaustruct:enforce
+			ID:               uuid.New().String(),
+			CreatedAt:        now,
+			UpdatedAt:        &now,
+			ResourceID:       result.ResourceID,
+			ResourceType:     string(result.ResourceType),
+			ResourceName:     result.ResourceName,
+			Status:           kit.Ternary(blocked, types.UpdaterStatusBlocked, string(result.Status)),
+			StartTime:        now,
+			EndTime:          &now,
+			UpdateAvailable:  result.UpdateAvailable || result.Status == updater.StatusUpdated || result.Status == updater.StatusUpdateAvailable,
+			UpdateApplied:    result.UpdateApplied,
+			OldImageVersions: kit.Ternary(result.OldImage != "", database.JSON{"main": result.OldImage}, nil),
+			NewImageVersions: kit.Ternary(result.NewImage != "", database.JSON{"main": result.NewImage}, nil),
+			Error:            kit.NonZeroPtr(errorText),
+			Details:          kit.Ternary(len(result.Details) > 0, maps.Clone(result.Details), nil),
+		})
+	}
 	name := cmp.Or(strings.TrimSpace(result.ResourceName), result.ResourceID)
 	if result.ResourceType == updater.ResourceTypeContainer {
 		switch result.Status {

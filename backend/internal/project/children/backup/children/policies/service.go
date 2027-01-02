@@ -217,7 +217,7 @@ func (s *Service) UpdatePolicies(ctx context.Context, requester types.BackupRequ
 				UpdatedAt:       policy.UpdatedAt,
 				SubjectKind:     backupInternal.PolicyProject,
 				SubjectID:       projectID,
-				EnvironmentID:   policy.EnvironmentID,
+				EnvironmentID:   envcontext.EnvironmentIDOrDefault(ctx),
 				Schedule:        normalized.Schedule,
 				S3DestinationID: normalized.S3DestinationID,
 				Options: database.BackupPolicyOptions{
@@ -331,6 +331,7 @@ func (s *Service) reschedule(ctx context.Context, policy *database.BackupPolicy)
 		return
 	}
 	policyID, projectID := policy.ID, policy.SubjectID
+	policyEnvID := cmp.Or(policy.EnvironmentID, types.LocalDockerEnvironmentID)
 	name, err := s.deps.ProjectName(ctx, projectID)
 	if err != nil {
 		slog.WarnContext(ctx, "Failed to load the name of a project with a backup policy", "projectId", projectID, "error", err)
@@ -341,17 +342,27 @@ func (s *Service) reschedule(ctx context.Context, policy *database.BackupPolicy)
 		JobName:  s.jobs.JobName(policyID),
 		Payload:  scheduledRun{PolicyID: policyID},
 		Activity: activity.StartRequest{
-			ResourceID: new(projectID), ResourceName: new(cmp.Or(name, projectID)),
+			EnvironmentID: policyEnvID,
+			ResourceID:    new(projectID), ResourceName: new(cmp.Or(name, projectID)),
 			Metadata: database.JSON{
 				"action": "scheduled_project_backup", "policyId": policyID, "schedule": policy.Schedule, "projectId": projectID,
 				"retentionCount": policy.RetentionCount, "stopContainers": policy.StopContainers,
 				"localEnabled": policy.LocalEnabled, "s3Enabled": policy.S3Enabled, "s3DestinationId": policy.S3DestinationID,
 			},
 		},
-		ScheduleFn:  s.deps.Policies.Schedule(policyID, policy.Schedule),
-		ShouldRunFn: func(context.Context) bool { return s.deps.Config.LocalDockerEnabled && !s.deps.Config.BackupsDisabled },
+		ScheduleFn: s.deps.Policies.Schedule(policyID, policy.Schedule),
+		ShouldRunFn: func(context.Context) bool {
+			return (policyEnvID != types.LocalDockerEnvironmentID || s.deps.Config.LocalDockerEnabled) && !s.deps.Config.BackupsDisabled
+		},
 		FallbackFn: func(ctx context.Context, previous types.SchedulerRun) (types.SchedulerOutcome, error) {
-			outcome, resumed, resumeErr := s.resumeScheduled(ctx, previous, policyID)
+			execCtx, ok, resolveErr := s.deps.Policies.ResolveExecutionContext(ctx, policyEnvID)
+			if resolveErr != nil {
+				return types.SchedulerOutcome{}, resolveErr
+			}
+			if !ok {
+				return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy environment is disabled or unavailable"}, nil
+			}
+			outcome, resumed, resumeErr := s.resumeScheduled(execCtx, previous, policyID)
 			if resumed || resumeErr != nil {
 				return outcome, resumeErr
 			}
@@ -365,25 +376,31 @@ func (s *Service) runScheduled(ctx context.Context, t flow.Task) (any, error) {
 	if decodeErr := t.Payload(&input); decodeErr != nil {
 		return nil, decodeErr
 	}
-	previous, _ := jobcontext.Run(ctx)
-	if outcome, resumed, resumeErr := s.resumeScheduled(ctx, previous, input.PolicyID); resumed || resumeErr != nil {
-		return outcome, resumeErr
-	}
 	canceled := types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy disabled or deleted"}
 	policy, err := s.deps.Policies.Enabled(ctx, input.PolicyID)
 	if err != nil {
 		return nil, err
 	}
+	execCtx := ctx
+	if policy != nil {
+		var ok bool
+		execCtx, ok, err = s.deps.Policies.ResolveExecutionContext(ctx, policy.EnvironmentID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy environment is disabled or unavailable"}, nil
+		}
+	}
+	previous, _ := jobcontext.Run(execCtx)
+	if outcome, resumed, resumeErr := s.resumeScheduled(execCtx, previous, input.PolicyID); resumed || resumeErr != nil {
+		return outcome, resumeErr
+	}
 	if policy == nil {
 		return canceled, nil
 	}
-	// Scheduled jobs run in the manager's environment, so a policy owned by a docker-host environment
-	// is refused rather than backing up the project against the wrong daemon.
-	if policy.EnvironmentID != envcontext.EnvironmentIDOrDefault(ctx) {
-		return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Backup policy belongs to another environment"}, nil
-	}
 	remoteDisabled := false
-	err = s.deps.BackUp(ctx, ScheduledBackup{
+	err = s.deps.BackUp(execCtx, ScheduledBackup{
 		ProjectID: policy.SubjectID,
 		SeriesID:  policy.ID,
 		Read: func(ctx context.Context) (types.CreateProjectBackupRequest, error) {

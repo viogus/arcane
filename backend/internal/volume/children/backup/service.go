@@ -31,6 +31,7 @@ import (
 	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
@@ -175,7 +176,7 @@ func NewService(deps Dependencies) *Service {
 		Containers: deps.Containers,
 		// The safety backup runs under the restore's workspace lock, so executeBackup must not take it again.
 		SafetyBackup: func(ctx context.Context, volumeName string, user types.Actor) (string, error) {
-			ctx = context.WithValue(ctx, lockHeldKey{}, lockHeld{service: s, volumeName: volumeName})
+			ctx = context.WithValue(ctx, lockHeldKey{}, lockHeld{service: s, volumeName: volumeLockKey(ctx, volumeName)})
 			request := types.CreateVolumeBackupRequest{Destination: types.VolumeBackupDestinationLocal}
 			entry, err := s.CreateBackup(ctx, volumeName, user, types.VolumeBackupTriggerSafety, request, nil)
 			if err != nil {
@@ -414,8 +415,9 @@ func (s *Service) completeBackup(ctx context.Context, entry *types.VolumeBackup,
 func (s *Service) executeBackup(ctx context.Context, entry *types.VolumeBackup, user types.Actor, plan backupPlan) (err error) {
 	defer concurrency.RecoverToError(&err, "volume backup")
 	volumeName := entry.VolumeName
-	if held, _ := ctx.Value(lockHeldKey{}).(lockHeld); held.service != s || held.volumeName != volumeName {
-		defer s.deps.Locks.Lock(volumeName)()
+	lockKey := volumeLockKey(ctx, volumeName)
+	if held, _ := ctx.Value(lockHeldKey{}).(lockHeld); held.service != s || held.volumeName != lockKey {
+		defer s.deps.Locks.Lock(lockKey)()
 	}
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return cancelErr
@@ -625,7 +627,7 @@ func (s *Service) DeleteBackup(ctx context.Context, backupID string, user *types
 	if err != nil {
 		return err
 	}
-	unlock, locked := s.deps.Locks.TryLock(entry.VolumeName)
+	unlock, locked := s.deps.Locks.TryLock(volumeLockKey(ctx, entry.VolumeName))
 	if !locked {
 		return s.deps.AlreadyRunning
 	}
@@ -708,7 +710,7 @@ func (s *Service) DeleteExpiredBackups(ctx context.Context, deletion ExpiredBack
 	}()
 	var deleteErr error
 	for _, volumeName := range kit.Unique(backupVolumes) {
-		unlock, locked := s.deps.Locks.TryLock(volumeName)
+		unlock, locked := s.deps.Locks.TryLock(volumeLockKey(ctx, volumeName))
 		if !locked {
 			slog.InfoContext(ctx, "Skipping backup deletion for a busy volume until the next run", "volume", volumeName)
 			continue
@@ -859,7 +861,7 @@ func (s *Service) PruneLocalRepository(ctx context.Context) error {
 }
 
 func (s *Service) pruneDeletedLocalBackups(ctx context.Context) error {
-	hasLocal, err := s.deps.DB.HasLocalVolumeSnapshots(ctx)
+	hasLocal, err := s.deps.DB.HasLocalVolumeSnapshots(ctx, envcontext.EnvironmentIDOrDefault(ctx))
 	if err != nil || !hasLocal {
 		return err
 	}
@@ -951,7 +953,7 @@ func (s *Service) ExportVolumeArchive(ctx context.Context, volumeName string) (*
 	if s.deps.BackupsDisabled {
 		return nil, rustic.ErrDisabled
 	}
-	unlock, err := s.deps.Locks.LockContext(ctx, volumeName)
+	unlock, err := s.deps.Locks.LockContext(ctx, volumeLockKey(ctx, volumeName))
 	if err != nil {
 		return nil, err
 	}
@@ -1050,9 +1052,15 @@ func (s *Service) RestoreFile(ctx context.Context, opts types.VolumeBackupFileRe
 }
 
 func (s *Service) DiscoverBackups(ctx context.Context, request types.DiscoverBackupsRequest) (int, []string, error) {
+	if s.deps.BackupsDisabled {
+		return 0, nil, rustic.ErrDisabled
+	}
 	if request.Destination == types.VolumeBackupDestinationLocal {
 		created, err := s.discoverLocalBackups(ctx)
 		return created, nil, err
+	}
+	if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
+		return 0, nil, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to discover remote S3 volume backups"))
 	}
 	return s.discoverRemoteBackups(ctx, request.S3DestinationID)
 }
@@ -1083,7 +1091,7 @@ func (s *Service) discoverLocalBackups(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("failed to list local volume backups: %w", err)
 	}
-	knownIDs, err := s.deps.DB.ListLocalVolumeSnapshotIDs(ctx)
+	knownIDs, err := s.deps.DB.ListLocalVolumeSnapshotIDs(ctx, envcontext.EnvironmentIDOrDefault(ctx))
 	if err != nil {
 		return 0, err
 	}

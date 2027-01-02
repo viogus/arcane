@@ -25,6 +25,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
@@ -94,6 +95,17 @@ func NewHandler(activityService *ActivityService, localEnvironment EnvironmentDe
 	}
 }
 
+func (h *ActivityHandler) isDockerHostEnvironment(ctx context.Context, envID string) bool {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return true
+	}
+	if envID == "" || envID == "0" || h.activityService == nil || h.activityService.db == nil {
+		return false
+	}
+	env, err := h.activityService.db.GetEnvironment(ctx, envID)
+	return err == nil && env.IsDockerHost()
+}
+
 func (h *ActivityHandler) ListActivities(ctx context.Context, input *ListActivitiesInput) (*handlerutil.Page[types.Activity], error) {
 	if _, ok := httpx.EnvironmentScopeFromContext(ctx); ok {
 		body, err := h.activityService.AggregateActivities(ctx, activityListParams(input))
@@ -102,7 +114,7 @@ func (h *ActivityHandler) ListActivities(ctx context.Context, input *ListActivit
 		}
 		return &handlerutil.Page[types.Activity]{Body: body}, nil
 	}
-	if input.EnvironmentID != "0" {
+	if input.EnvironmentID != "0" && !h.isDockerHostEnvironment(ctx, input.EnvironmentID) {
 		unavailable := false
 		out, err := h.listRemoteActivities(ctx, input, func(path string) (*types.Paginated[types.Activity], error) {
 			var remote types.Paginated[types.Activity]
@@ -153,7 +165,7 @@ func (h *ActivityHandler) GetActivity(ctx context.Context, input *GetActivityInp
 	detail, err := h.activityService.GetActivityDetail(ctx, input.EnvironmentID, input.ActivityID, input.Limit)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			if input.EnvironmentID != "0" {
+			if input.EnvironmentID != "0" && !h.isDockerHostEnvironment(ctx, input.EnvironmentID) {
 				path := fmt.Sprintf("/api/agents/0/activities/%s?limit=%d", url.PathEscape(input.ActivityID), input.Limit)
 				out, proxyErr := h.environment.ProxyJSONRequest.JSON[types.ApiResponse[types.ActivityDetail]](ctx, input.EnvironmentID, http.MethodGet, path, nil)
 				if proxyErr != nil {
@@ -185,7 +197,7 @@ func (h *ActivityHandler) ClearHistory(ctx context.Context, input *types.Environ
 		return nil, huma.Error500InternalServerError(err.Error())
 	}
 
-	if input.EnvironmentID != "0" {
+	if input.EnvironmentID != "0" && !h.isDockerHostEnvironment(ctx, input.EnvironmentID) {
 		out, proxyErr := h.environment.ProxyJSONRequest.JSON[types.ApiResponse[types.ActivityClearHistoryResult]](ctx, input.EnvironmentID, http.MethodDelete, "/api/agents/0/activities/history", nil)
 		if proxyErr != nil {
 			return nil, proxyErr
@@ -217,7 +229,7 @@ func (h *ActivityHandler) CancelActivity(ctx context.Context, input *ActivityAct
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			if input.EnvironmentID != "0" {
+			if input.EnvironmentID != "0" && !h.isDockerHostEnvironment(ctx, input.EnvironmentID) {
 				path := fmt.Sprintf("/api/agents/0/activities/%s?action=cancel", url.PathEscape(input.ActivityID))
 				if requestedBy != "" {
 					path += "&requestedBy=" + url.QueryEscape(requestedBy)
@@ -247,8 +259,12 @@ func (h *ActivityHandler) CancelActivity(ctx context.Context, input *ActivityAct
 }
 
 func (h *ActivityHandler) RunLocalStreamProducer(ctx context.Context, limit int, events chan<- types.ActivityStreamEvent) {
+	h.RunEnvironmentStreamProducer(ctx, "0", limit, events)
+}
+
+func (h *ActivityHandler) RunEnvironmentStreamProducer(ctx context.Context, envID string, limit int, events chan<- types.ActivityStreamEvent) {
 	sendSnapshot := func() bool {
-		activities, _, err := h.activityService.ListActivitiesPaginated(ctx, "0", pagination.QueryParams{
+		activities, _, err := h.activityService.ListActivitiesPaginated(ctx, envID, pagination.QueryParams{
 			Limit:     min(kit.Ternary(limit <= 0, 50, limit), 100),
 			SkipCount: true,
 		})
@@ -256,23 +272,23 @@ func (h *ActivityHandler) RunLocalStreamProducer(ctx context.Context, limit int,
 			if ctx.Err() == nil {
 				agg.Send(ctx, events, types.ActivityStreamEvent{
 					Type:          "error",
-					EnvironmentID: "0",
+					EnvironmentID: envID,
 					Error:         err.Error(),
 					Timestamp:     time.Now(),
 				})
 			}
 			return false
 		}
-		h.applyActivitySourceLabels(ctx, "0", activities)
+		h.applyActivitySourceLabels(ctx, envID, activities)
 		return agg.Send(ctx, events, types.ActivityStreamEvent{
 			Type:          "snapshot",
-			EnvironmentID: "0",
+			EnvironmentID: envID,
 			Activities:    activities,
 			Timestamp:     time.Now(),
 		})
 	}
 
-	eventCh, missedEvents, unsubscribe := h.activityService.pubsub.Subscribe("0")
+	eventCh, missedEvents, unsubscribe := h.activityService.pubsub.Subscribe(envID)
 	defer unsubscribe()
 
 	snapshotOK := sendSnapshot()
@@ -288,15 +304,15 @@ func (h *ActivityHandler) RunLocalStreamProducer(ctx context.Context, limit int,
 			if !ok {
 				return
 			}
-			if !h.canReadActivityStreamEvent(ctx, event) {
+			if !h.canReadActivityStreamEvent(ctx, envID, event) {
 				continue
 			}
-			event.EnvironmentID = "0"
+			event.EnvironmentID = envID
 			if event.Activity != nil {
-				h.applyActivitySourceLabel(ctx, "0", event.Activity)
+				h.applyActivitySourceLabel(ctx, envID, event.Activity)
 			}
 			if len(event.Activities) > 0 {
-				h.applyActivitySourceLabels(ctx, "0", event.Activities)
+				h.applyActivitySourceLabels(ctx, envID, event.Activities)
 			}
 			if !agg.Send(ctx, events, event) {
 				return
@@ -307,6 +323,34 @@ func (h *ActivityHandler) RunLocalStreamProducer(ctx context.Context, limit int,
 			}
 		}
 	}
+}
+
+func (h *ActivityHandler) RunDockerHostStreamProducers(ctx context.Context, ps *authz.PermissionSet, limit int, events chan<- types.ActivityStreamEvent) {
+	if h.activityService == nil || h.activityService.db == nil {
+		return
+	}
+	agg.ReconcilePollersByKey(ctx, agg.PollerConfig[database.Environment]{
+		List: func(ctx context.Context) ([]database.Environment, error) {
+			environments, err := h.activityService.db.ListEnabledDockerHostEnvironments(ctx)
+			if err != nil {
+				return nil, err
+			}
+			allowed := environments[:0]
+			for _, environment := range environments {
+				if ps.Allows(authz.PermActivitiesList, environment.ID) {
+					allowed = append(allowed, environment)
+				}
+			}
+			return allowed, nil
+		},
+		Key:     func(environment database.Environment) string { return environment.ID },
+		Version: environmentInternal.ConnectionKey,
+		Run: func(pollCtx context.Context, dhEnvironment database.Environment) {
+			h.RunEnvironmentStreamProducer(pollCtx, dhEnvironment.ID, limit, events)
+		},
+		Label:    "docker-host activity stream",
+		Interval: activityStreamEnvReconcileInterval,
+	})
 }
 
 func (h *ActivityHandler) RunRemoteStreamPollers(ctx context.Context, ps *authz.PermissionSet, limit int, events chan<- types.ActivityStreamEvent) {

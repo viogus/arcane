@@ -5,9 +5,6 @@ VALUES (@id, @volume_name, COALESCE(NULLIF(CAST(@environment_id AS TEXT), ''), '
 -- name: GetVolumeBackup :one
 SELECT * FROM volume_backups WHERE id = @id AND environment_id = @environment_id;
 
--- name: GetVolumeBackupByID :one
-SELECT * FROM volume_backups WHERE id = @id;
-
 -- name: GetLatestVolumeBackup :one
 SELECT * FROM volume_backups WHERE policy_id = @policy_id AND environment_id = @environment_id ORDER BY created_at DESC, id LIMIT 1;
 
@@ -37,13 +34,13 @@ SELECT id, volume_name, environment_id, CAST(COALESCE(policy_id, '') AS TEXT) AS
 WHERE status <> 'running' AND trigger <> 'safety' AND remote_instance_id = '';
 
 -- name: ListLocalVolumeSnapshotIDs :many
-SELECT local_snapshot_id FROM volume_backups WHERE local_snapshot_id <> '';
+SELECT local_snapshot_id FROM volume_backups WHERE environment_id = @environment_id AND local_snapshot_id <> '';
 
 -- name: ListRemoteVolumeSnapshotIDs :many
 SELECT remote_snapshot_id FROM volume_backups WHERE s3_destination_id = @s3_destination_id AND remote_snapshot_id <> '';
 
 -- name: HasLocalVolumeSnapshots :one
-SELECT EXISTS (SELECT 1 FROM volume_backups WHERE local_snapshot_id <> '');
+SELECT EXISTS (SELECT 1 FROM volume_backups WHERE environment_id = @environment_id AND local_snapshot_id <> '');
 
 -- name: SaveVolumeBackupRun :execrows
 UPDATE volume_backups

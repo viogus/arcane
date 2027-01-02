@@ -10,7 +10,7 @@ Arcane helps people manage Docker and Podman containers. Someone running their f
 
 ## Fork specifics
 
-This is the viogus fork. `main` tracks upstream 3.5.x and `2.x` is the frozen 2.17.x maintenance line. Fork features live
+This is the viogus fork. `main` tracks upstream 3.6.x and `2.x` is the frozen 2.17.x maintenance line. Fork features live
 in the v3 line: docker-host environments (the
 manager serves a Docker API endpoint in-process through `pkg/envcontext`), volume backup history
 and policies scoped by `environment_id`, per-environment daemon event streams, and the

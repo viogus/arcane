@@ -55,7 +55,10 @@ type (
 const secretsVolumeMinAge = time.Hour
 
 func volumeHelperKey(ctx context.Context, volumeName string) string {
-	return envcontext.EnvironmentIDOrDefault(ctx) + "\x00" + volumeName
+	if envID := envcontext.EnvironmentIDOrDefault(ctx); envID != "" && envID != types.LocalDockerEnvironmentID {
+		return envID + "\x00" + volumeName
+	}
+	return volumeName
 }
 
 func helperRemovalContext(ctx context.Context, target envcontext.Target) context.Context {

@@ -356,6 +356,9 @@ func (s *MetricsService) HostHistory(ctx context.Context, r types.MetricsRange) 
 
 func (s *MetricsService) ContainerHistory(ctx context.Context, containerID string, r types.MetricsRange) (types.MetricsHistory[types.ResourceMetricPoint], error) {
 	window := newHistoryWindow(time.Now(), r, s.SampleInterval(ctx))
+	if envcontext.IsDockerHostTarget(ctx) {
+		return newHistory(window, false, []types.ResourceMetricPoint{}), nil
+	}
 	rows, err := s.db.ListContainerMetricBuckets(ctx, database.ListContainerMetricBucketsParams{
 		ContainerID:   strings.TrimSpace(containerID),
 		BucketSeconds: window.bucketSeconds,
@@ -381,9 +384,6 @@ func (s *MetricsService) ProjectHistory(ctx context.Context, projectID string, r
 		return types.MetricsHistory[types.ResourceMetricPoint]{}, err
 	}
 	window := newHistoryWindow(time.Now(), r, s.SampleInterval(ctx))
-	if envcontext.IsDockerHostTarget(ctx) {
-		return newHistory(window, false, []types.ResourceMetricPoint{}), nil
-	}
 	rows, err := s.db.ListProjectMetricBuckets(ctx, database.ListProjectMetricBucketsParams{
 		ProjectID:     &projectID,
 		BucketSeconds: window.bucketSeconds,

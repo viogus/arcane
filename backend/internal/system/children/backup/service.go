@@ -1609,7 +1609,7 @@ func (s *Service) SetRecoveryKey(ctx context.Context, recoveryKey string) (*type
 	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
-	held, releaseRepository, err := s.repository.HoldLocal(ctx)
+	held, releaseRepository, err := s.repository.HoldAllLocal(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1644,11 +1644,11 @@ func (s *Service) rekeyRepositories(ctx context.Context, previous, next string) 
 	if err != nil {
 		return nil, err
 	}
-	if !systemRuns && !volumeRuns && (previous == "" || !s.dockerService.LocalDockerEnabled()) {
+	if !systemRuns && !volumeRuns && previous == "" {
 		return unchanged, nil
 	}
 	undoSystem := unchanged
-	if systemRuns || previous != "" {
+	if (systemRuns || previous != "") && s.dockerService.LocalDockerEnabled() {
 		dockerClient, clientErr := s.dockerService.GetClient(ctx)
 		if clientErr != nil {
 			return nil, clientErr
@@ -1692,7 +1692,7 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
-	held, releaseRepository, err := s.repository.HoldLocal(ctx)
+	held, releaseRepository, err := s.repository.HoldAllLocal(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1704,7 +1704,16 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 	if runningVolumeBackups {
 		return nil, runningVolumeBackupsErr
 	}
-	dockerClient, err := s.dockerService.GetClient(held)
+	var s3CheckCtx context.Context
+	var s3DockerClient *mobyClient.Client
+	if s.dockerService.LocalDockerEnabled() {
+		localClient, clientErr := s.dockerService.GetClient(held)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		s3CheckCtx, s3DockerClient = held, localClient
+	}
+	dockerHosts, err := s.db.ListEnabledDockerHostEnvironments(held)
 	if err != nil {
 		return nil, err
 	}
@@ -1712,11 +1721,19 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remote destinations: %w", err)
 	}
-	checks := make([]types.BackupRepositoryKeyCheck, 0, 2+2*len(destinations))
-	check := func(kind types.BackupRepositoryKind, destination types.RemoteDestination, instanceID string, repository backupInternal.Repository, repositoryErr error) {
+	checks := make([]types.BackupRepositoryKeyCheck, 0, 2+len(dockerHosts)+2*len(destinations))
+	checkWithClient := func(
+		checkCtx context.Context,
+		client *mobyClient.Client,
+		kind types.BackupRepositoryKind,
+		destination types.RemoteDestination,
+		instanceID string,
+		repository backupInternal.Repository,
+		repositoryErr error,
+	) {
 		var snapshots []backupInternal.DiscoveredSnapshot
 		if repositoryErr == nil {
-			snapshots, repositoryErr = s.engine.ListSnapshots(held, dockerClient, repository, key)
+			snapshots, repositoryErr = s.engine.ListSnapshots(checkCtx, client, repository, key)
 		}
 		status, message := types.RecoveryKeyCheckValid, ""
 		switch {
@@ -1738,27 +1755,53 @@ func (s *Service) VerifyRecoveryKey(ctx context.Context, supplied string) (*type
 			Snapshots:         len(snapshots),
 		})
 	}
-	systemLocal, err := s.localRepository(held, dockerClient, true)
-	check(types.BackupRepositoryKindSystem, types.RemoteDestination{}, "", systemLocal, err)
-	volumeLocal, err := s.repository.Local(held, dockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
-	check(types.BackupRepositoryKindVolumes, types.RemoteDestination{}, "", volumeLocal, err)
+	if s3DockerClient != nil {
+		systemLocal, localErr := s.localRepository(held, s3DockerClient, true)
+		checkWithClient(held, s3DockerClient, types.BackupRepositoryKindSystem, types.RemoteDestination{}, "", systemLocal, localErr)
+		volumeLocal, volErr := s.repository.Local(held, s3DockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
+		checkWithClient(held, s3DockerClient, types.BackupRepositoryKindVolumes, types.RemoteDestination{}, "", volumeLocal, volErr)
+	}
+	for _, dh := range dockerHosts {
+		dhCtx := envcontext.WithTarget(held, envcontext.Target{
+			EnvironmentID: dh.ID,
+			DockerHost:    dh.DockerHostURL(),
+		})
+		dhClient, dhErr := s.dockerService.GetClient(dhCtx)
+		if dhErr != nil {
+			continue
+		}
+		if s3DockerClient == nil {
+			s3CheckCtx, s3DockerClient = dhCtx, dhClient
+		}
+		hasSnaps, _ := s.db.HasLocalVolumeSnapshots(held, dh.ID)
+		if hasSnaps || s.repository.HasExistingLocalVolume(dhCtx) {
+			dhRepo, repoErr := s.repository.Local(dhCtx, dhClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
+			checkWithClient(dhCtx, dhClient, types.BackupRepositoryKindVolumes, types.RemoteDestination{}, dh.ID, dhRepo, repoErr)
+		}
+	}
+	if s3DockerClient == nil {
+		if len(destinations) == 0 {
+			return &types.SystemBackupRecoveryKeyCheck{Repositories: checks}, nil
+		}
+		return nil, common.ErrLocalDockerDisabled
+	}
 	ownInstance := s.settingsService.GetSettingsConfig().InstanceID.Value
 	for _, destination := range destinations {
-		systemRemote, remoteErr := s.remoteRepository(held, destination.ID)
-		check(types.BackupRepositoryKindSystem, destination, "", systemRemote, remoteErr)
-		configuration, rootsErr := s.remoteDestinations.Configuration(held, destination.ID)
+		systemRemote, remoteErr := s.remoteRepository(s3CheckCtx, destination.ID)
+		checkWithClient(s3CheckCtx, s3DockerClient, types.BackupRepositoryKindSystem, destination, "", systemRemote, remoteErr)
+		configuration, rootsErr := s.remoteDestinations.Configuration(s3CheckCtx, destination.ID)
 		var roots []string
 		if rootsErr == nil {
-			roots, rootsErr = remotestore.ListRepositoryRoots(held, configuration, backupInternal.VolumeRoot)
+			roots, rootsErr = remotestore.ListRepositoryRoots(s3CheckCtx, configuration, backupInternal.VolumeRoot)
 		}
 		if rootsErr != nil {
-			check(types.BackupRepositoryKindVolumes, destination, "", backupInternal.Repository{}, fmt.Errorf("failed to list volume backup repositories: %w", rootsErr))
+			checkWithClient(s3CheckCtx, s3DockerClient, types.BackupRepositoryKindVolumes, destination, "", backupInternal.Repository{}, fmt.Errorf("failed to list volume backup repositories: %w", rootsErr))
 			continue
 		}
 		roots = slices.DeleteFunc(roots, func(root string) bool { return root == ownInstance })
 		for _, root := range slices.Insert(roots, 0, ownInstance) {
-			volumeRemote, volumeErr := s.repository.Remote(held, destination.ID, root)
-			check(types.BackupRepositoryKindVolumes, destination, kit.Ternary(root == ownInstance, "", root), volumeRemote, volumeErr)
+			volumeRemote, volumeErr := s.repository.Remote(s3CheckCtx, destination.ID, root)
+			checkWithClient(s3CheckCtx, s3DockerClient, types.BackupRepositoryKindVolumes, destination, kit.Ternary(root == ownInstance, "", root), volumeRemote, volumeErr)
 		}
 	}
 	return &types.SystemBackupRecoveryKeyCheck{Repositories: checks}, nil

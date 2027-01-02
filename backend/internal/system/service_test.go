@@ -224,9 +224,10 @@ func TestSystemBackupStoreExpiresRunsOfDeletedPolicies(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	require.NoError(t, db.SaveBackupPolicy(t.Context(), database.SaveBackupPolicyParams{
-		ID:          "nightly",
-		SubjectKind: backupInternal.PolicySystem,
-		Schedule:    "0 2 * * *",
+		ID:            "nightly",
+		SubjectKind:   backupInternal.PolicySystem,
+		EnvironmentID: "0",
+		Schedule:      "0 2 * * *",
 	}))
 	now := time.Now().UTC()
 	old := now.Add(-30 * 24 * time.Hour)

@@ -437,6 +437,9 @@ func (s *Service) backgroundContext(ctx context.Context, p installed) context.Co
 			}
 		} else {
 			ps.AddEnv(envID, permission)
+			if envcontext.IsDockerHostTarget(ctx) && envID != types.LocalDockerEnvironmentID {
+				ps.AddEnv(types.LocalDockerEnvironmentID, permission)
+			}
 		}
 	}
 	actor := &types.Actor{ID: "plugin:" + id, Username: id}

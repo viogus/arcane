@@ -43,6 +43,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/swarm/children/services"
 	"getarcane.dev/arcane/v3/internal/swarm/children/stacks"
 	"getarcane.dev/arcane/v3/pkg/agent"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
@@ -355,7 +356,7 @@ func (s *SwarmService) GetSwarmInfo(ctx context.Context) (*types.SwarmInfo, erro
 }
 
 func (s *SwarmService) InitSwarm(ctx context.Context, environmentID string, req types.SwarmInitRequest) (*types.SwarmInitResponse, error) {
-	if environmentID != types.LocalDockerEnvironmentID {
+	if environmentID != types.LocalDockerEnvironmentID && !envcontext.IsDockerHostTarget(ctx) {
 		env, response, err := s.nodes.RemoteAction[types.SwarmInitResponse](ctx, environmentID, "init", req)
 		if err != nil {
 			return nil, err
@@ -412,7 +413,7 @@ func (s *SwarmService) InitSwarm(ctx context.Context, environmentID string, req 
 }
 
 func (s *SwarmService) JoinSwarm(ctx context.Context, environmentID string, req types.SwarmJoinRequest) error {
-	if environmentID != types.LocalDockerEnvironmentID {
+	if environmentID != types.LocalDockerEnvironmentID && !envcontext.IsDockerHostTarget(ctx) {
 		env, _, err := s.nodes.RemoteAction[types.MessageResponse](ctx, environmentID, "join", req)
 		if err != nil {
 			return err
@@ -442,7 +443,7 @@ func (s *SwarmService) JoinSwarm(ctx context.Context, environmentID string, req 
 }
 
 func (s *SwarmService) LeaveSwarm(ctx context.Context, environmentID string, req types.SwarmLeaveRequest) error {
-	if environmentID != types.LocalDockerEnvironmentID {
+	if environmentID != types.LocalDockerEnvironmentID && !envcontext.IsDockerHostTarget(ctx) {
 		env, _, err := s.nodes.RemoteAction[types.MessageResponse](ctx, environmentID, "leave", req)
 		if err != nil {
 			return err
@@ -745,6 +746,9 @@ func (s *SwarmService) SyncSwarmEnabledState(ctx context.Context) error {
 }
 
 func (s *SwarmService) persistSwarmEnabledState(ctx context.Context, enabled bool) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return
+	}
 	if err := s.kvService.Set(ctx, KVKeySwarmEnabled, strconv.FormatBool(enabled)); err != nil {
 		slog.WarnContext(ctx, "Failed to persist swarm enabled state", "enabled", enabled, "error", err)
 	}

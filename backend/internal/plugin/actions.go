@@ -64,7 +64,7 @@ func (s *Service) registerActionHooks(_ *huma.OpenAPI, op *huma.Operation) {
 			action = ctx.Query(param)
 		}
 		permission := cmp.Or(required, perms[action])
-		plugins := s.actionPlugins(permission, before, after)
+		plugins := s.actionPlugins(envcontext.IsDockerHostTarget(ctx.Context()), permission, before, after)
 		if len(plugins) == 0 {
 			next(ctx)
 			return
@@ -115,7 +115,7 @@ func (s *Service) registerActionHooks(_ *huma.OpenAPI, op *huma.Operation) {
 	})
 }
 
-func (s *Service) actionPlugins(permission, before, after string) []installed {
+func (s *Service) actionPlugins(isDockerHost bool, permission, before, after string) []installed {
 	if !s.manager && authz.IsOrgLevel(permission) {
 		return nil
 	}
@@ -123,6 +123,9 @@ func (s *Service) actionPlugins(permission, before, after string) []installed {
 	defer s.mu.RUnlock()
 	var matches []installed
 	for _, plugin := range s.plugins {
+		if isDockerHost && !plugin.info.Distributed {
+			continue
+		}
 		if slices.Contains(kit.FromPtr(plugin.info.BackgroundPermissions), permission) && (plugin.hook(before) != "" || plugin.hook(after) != "") {
 			matches = append(matches, plugin)
 		}

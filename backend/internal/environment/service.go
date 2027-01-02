@@ -439,12 +439,12 @@ func (s *EnvironmentService) CreateEnvironment(ctx context.Context, env *databas
 	if validateErr := validateEnvironmentTargetInternal(env); validateErr != nil {
 		return nil, validateErr
 	}
-	if isLocalSocketDockerHost(DockerHostURL(env)) {
-		if !s.config.LocalDockerEnabled {
-			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
-		}
+	if IsDockerHost(env) {
 		if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
-			return nil, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure local socket Docker hosts"))
+			return nil, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure Docker host environments"))
+		}
+		if isLocalSocketDockerHost(DockerHostURL(env)) && !s.config.LocalDockerEnabled {
+			return nil, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
 		}
 	}
 	id := uuid.New().String()
@@ -508,6 +508,76 @@ func (s *EnvironmentService) GetEnvironmentByID(ctx context.Context, id string) 
 	return &envRecord, nil
 }
 
+func (s *EnvironmentService) persistEnvironmentUpdate(
+	ctx context.Context,
+	id string,
+	name *string,
+	current *database.Environment,
+	update database.UpdateEnvironmentParams,
+) (database.Environment, bool, error) {
+	dockerHost := update.DockerHost
+	restoredAPIURL := update.ApiURL
+	if update.SetDockerHost {
+		updatesMap := map[string]any{"docker_host": kit.FromPtr(update.DockerHost)}
+		if strings.TrimSpace(kit.FromPtr(update.DockerHost)) == "" && strings.TrimSpace(current.ApiURL) == "" {
+			effectiveName := cmp.Or(strings.TrimSpace(kit.FromPtr(name)), current.Name)
+			generatedURL := "agent://" + cmp.Or(strings.Trim(agentSlugPattern.ReplaceAllString(strings.ToLower(effectiveName), "-"), "-"), id)
+			updatesMap["api_url"] = generatedURL
+			restoredAPIURL = &generatedURL
+		}
+		if applyErr := applyDockerHostUpdateInternal(updatesMap, current); applyErr != nil {
+			return database.Environment{}, false, applyErr
+		}
+		if normalized, ok := updatesMap["docker_host"].(string); ok {
+			dockerHost = kit.NonZeroPtr(normalized)
+		}
+	}
+	effectiveHost := kit.Ternary(update.SetDockerHost, strings.TrimSpace(kit.FromPtr(dockerHost)), DockerHostURL(current))
+	effectiveEnabled := kit.Ternary(update.Enabled != nil, kit.FromPtr(update.Enabled), current.Enabled)
+	if update.SetDockerHost || effectiveHost != "" {
+		if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
+			return database.Environment{}, false, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure Docker host environments"))
+		}
+	}
+	if isLocalSocketDockerHost(effectiveHost) && !s.config.LocalDockerEnabled && (update.SetDockerHost || effectiveEnabled) {
+		return database.Environment{}, false, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
+	}
+	switchingToDockerHost := update.SetDockerHost && dockerHost != nil
+	var stored database.Environment
+	err := s.db.InTx(ctx, func(tx *database.Queries) error {
+		var txErr error
+		stored, txErr = tx.UpdateEnvironment(ctx, database.UpdateEnvironmentParams{ //exhaustruct:enforce
+			ID:            id,
+			Name:          name,
+			Enabled:       update.Enabled,
+			Status:        update.Status,
+			SetDockerHost: update.SetDockerHost,
+			DockerHost:    dockerHost,
+			ApiURL:        restoredAPIURL,
+			UpdatedAt:     new(time.Now().UTC()),
+		})
+		if errors.Is(txErr, sql.ErrNoRows) {
+			return ErrEnvironmentNotFound
+		}
+		if txErr != nil {
+			return fmt.Errorf("failed to update environment: %w", txErr)
+		}
+		if !switchingToDockerHost {
+			return nil
+		}
+		if tokErr := tx.DeleteEnvironmentEnrollmentTokens(ctx, &id); tokErr != nil {
+			return fmt.Errorf("failed to revoke environment enrollment tokens: %w", tokErr)
+		}
+		if current.ApiKeyID != nil {
+			if _, keyErr := tx.DeleteUnlinkedApiKey(ctx, *current.ApiKeyID); keyErr != nil {
+				return fmt.Errorf("failed to delete unlinked agent API key: %w", keyErr)
+			}
+		}
+		return nil
+	})
+	return stored, switchingToDockerHost, err
+}
+
 func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, update database.UpdateEnvironmentParams, userID, username *string) (*database.Environment, error) {
 	id := update.ID
 	name := update.Name
@@ -522,54 +592,22 @@ func (s *EnvironmentService) UpdateEnvironment(ctx context.Context, update datab
 		}
 		previousName = current.Name
 		previousDockerHost := DockerHostURL(current)
-		dockerHost := update.DockerHost
-		if update.SetDockerHost {
-			updatesMap := map[string]any{"docker_host": kit.FromPtr(update.DockerHost)}
-			if applyErr := applyDockerHostUpdateInternal(updatesMap, current); applyErr != nil {
-				return database.Environment{}, applyErr
-			}
-			if normalized, ok := updatesMap["docker_host"].(string); ok {
-				dockerHost = &normalized
-			}
-		}
-		effectiveHost := previousDockerHost
-		if update.SetDockerHost {
-			effectiveHost = strings.TrimSpace(kit.FromPtr(dockerHost))
-		}
-		effectiveEnabled := current.Enabled
-		if update.Enabled != nil {
-			effectiveEnabled = *update.Enabled
-		}
-		if isLocalSocketDockerHost(effectiveHost) {
-			if !s.config.LocalDockerEnabled && (update.SetDockerHost || effectiveEnabled) {
-				return database.Environment{}, invalidTargetErrorf("local socket Docker hosts are disabled when ARCANE_LOCAL_DOCKER_ENABLED=false")
-			}
-			if update.SetDockerHost {
-				if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.IsGlobalAdmin() {
-					return database.Environment{}, common.Classify(common.ErrForbidden, errors.New("global admin permission is required to configure local socket Docker hosts"))
-				}
-			}
-		}
-		stored, updateErr := s.db.UpdateEnvironment(ctx, database.UpdateEnvironmentParams{ //exhaustruct:enforce
-			ID:            id,
-			Name:          name,
-			Enabled:       update.Enabled,
-			Status:        update.Status,
-			SetDockerHost: update.SetDockerHost,
-			DockerHost:    dockerHost,
-			UpdatedAt:     new(time.Now().UTC()),
-		})
-		if errors.Is(updateErr, sql.ErrNoRows) {
-			return stored, ErrEnvironmentNotFound
-		}
+		stored, switchingToDockerHost, updateErr := s.persistEnvironmentUpdate(ctx, id, name, current, update)
 		if updateErr != nil {
-			return stored, fmt.Errorf("failed to update environment: %w", updateErr)
+			return stored, updateErr
+		}
+		if switchingToDockerHost {
+			s.agentTokens.sync(id, "")
+			s.tunnels.Unregister(id)
 		}
 		if s.dockerService != nil && previousDockerHost != DockerHostURL(&stored) {
 			s.dockerService.CloseHostClient(ctx, previousDockerHost)
 		}
 		switch {
 		case update.Enabled == nil:
+			if switchingToDockerHost && stored.Enabled {
+				s.registerHealthJob(ctx, id)
+			}
 		case *update.Enabled:
 			s.registerHealthJob(ctx, id)
 		default:
@@ -611,11 +649,15 @@ func (s *EnvironmentService) DeleteEnvironment(ctx context.Context, id string, u
 	var deleted deletedEnvironment
 	if transactionErr := s.db.InTx(ctx, func(tx *database.Queries) (deleteErr error) {
 		deleted, deleteErr = s.deleteEnvironmentInTx(ctx, tx, id)
-		if deleteErr == nil && IsDockerHost(env) {
-			deleteErr = tx.DeleteEnvironmentKVEntries(ctx, database.DeleteEnvironmentKVEntriesParams{
-				PluginPattern: "plugin:%:env:" + id + ":%",
-				PatchPattern:  "patch-deployment:env:" + id + ":%",
-			})
+		if deleteErr == nil && id != LocalEnvironmentID {
+			deleteErr = errors.Join(
+				tx.DeleteEnvironmentBackupPolicies(ctx, id),
+				tx.DeleteEnvironmentImageUpdates(ctx, id),
+				tx.DeleteEnvironmentKVEntries(ctx, database.DeleteEnvironmentKVEntriesParams{
+					PluginPattern: "plugin:%:env:" + id + ":%",
+					PatchPattern:  "patch-deployment:env:" + id + ":%",
+				}),
+			)
 		}
 		return deleteErr
 	}); transactionErr != nil {
@@ -753,6 +795,9 @@ func (s *EnvironmentService) createEnvironmentEvent(
 }
 
 func (s *EnvironmentService) RegenerateEnvironmentApiKey(ctx context.Context, env *database.Environment, p AgentKeyParams) (string, error) {
+	if IsDockerHost(env) {
+		return "", common.Classify(common.ErrBadRequest, errors.New("docker-host environments do not use an Arcane agent"))
+	}
 	return s.swarm.RotateApiKey(ctx, env.ID,
 		func(linkCtx context.Context, apiKeyID, apiKey string) (*string, error) {
 			return s.linkEnvironmentApiKey(linkCtx, env, apiKeyID, apiKey, p)

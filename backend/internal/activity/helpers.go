@@ -32,7 +32,7 @@ func canReadJobActivity(ctx context.Context, item types.Activity, permission str
 	return permissions.Allows(permission, environmentID)
 }
 
-func (h *ActivityHandler) canReadActivityStreamEvent(ctx context.Context, event types.ActivityStreamEvent) bool {
+func (h *ActivityHandler) canReadActivityStreamEvent(ctx context.Context, envID string, event types.ActivityStreamEvent) bool {
 	if event.Activity != nil {
 		return canReadJobActivity(ctx, *event.Activity, authz.PermActivitiesList)
 	}
@@ -43,7 +43,7 @@ func (h *ActivityHandler) canReadActivityStreamEvent(ctx context.Context, event 
 		return true
 	}
 	// Message events carry no activity metadata. Check the owning row before output.
-	model, err := h.activityService.db.GetEnvironmentActivity(ctx, database.GetEnvironmentActivityParams{ID: event.ActivityID, EnvironmentID: "0"})
+	model, err := h.activityService.db.GetEnvironmentActivity(ctx, database.GetEnvironmentActivityParams{ID: event.ActivityID, EnvironmentID: cmp.Or(envID, "0")})
 	if err != nil {
 		return false
 	}

@@ -30,8 +30,11 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
@@ -297,6 +300,19 @@ func (s *Service) Aggregate(ctx context.Context, params pagination.QueryParams) 
 	}, nil
 }
 
+func (s *Service) stackGlobalEnvScope(ctx context.Context) (context.Context, string) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		ps, hasPerms := middleware.PermissionsFromContext(ctx)
+		allowed := !hasPerms || ps.IsGlobalAdmin() ||
+			(ps.Allows(authz.PermProjectsRead, types.LocalDockerEnvironmentID) &&
+				ps.Allows(authz.PermVariablesRead, types.LocalDockerEnvironmentID))
+		if !allowed {
+			return projects.WithoutGlobalEnv(ctx), ""
+		}
+	}
+	return ctx, s.projectsDirectory(ctx)
+}
+
 func (s *Service) DeployStack(ctx context.Context, environmentID string, req types.SwarmStackDeployRequest) (*composeTypes.Project, error) {
 	if err := s.ensureManager(ctx); err != nil {
 		return nil, err
@@ -350,7 +366,8 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		dockerClient,
 	)
 
-	model, deployStackErr := swarm.DeployStack(ctx, dockerClient, swarm.StackDeployOptions{
+	loadCtx, projectsDir := s.stackGlobalEnvScope(ctx)
+	model, deployStackErr := swarm.DeployStack(loadCtx, dockerClient, swarm.StackDeployOptions{
 		Name:                 stackName,
 		ComposeContent:       req.ComposeContent,
 		OverrideContent:      overrideContent,
@@ -361,7 +378,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		ResolveImage:         req.ResolveImage,
 		WorkingDir:           workingDir,
 		PathMapper:           pm,
-		ProjectsDirectory:    s.projectsDirectory(ctx),
+		ProjectsDirectory:    projectsDir,
 	})
 	if deployStackErr != nil {
 		var restoreErr error
@@ -870,14 +887,15 @@ func (s *Service) RenderStackConfig(ctx context.Context, environmentID string, r
 		dockerClient,
 	)
 
-	result, err := swarm.RenderStackConfig(ctx, swarm.StackRenderOptions{
+	loadCtx, projectsDir := s.stackGlobalEnvScope(ctx)
+	result, err := swarm.RenderStackConfig(loadCtx, swarm.StackRenderOptions{
 		Name:              req.Name,
 		ComposeContent:    req.ComposeContent,
 		OverrideContent:   req.OverrideContent,
 		EnvContent:        req.EnvContent,
 		WorkingDir:        stackSourceDir,
 		PathMapper:        pm,
-		ProjectsDirectory: s.projectsDirectory(ctx),
+		ProjectsDirectory: projectsDir,
 	})
 	if err != nil {
 		return nil, classifySwarmStackError(err)

@@ -57,6 +57,9 @@ CREATE INDEX idx_image_updates_has_update_notification ON image_updates(has_upda
 CREATE INDEX idx_image_updates_check_time ON image_updates(check_time);
 CREATE INDEX idx_image_updates_notification_sent ON image_updates(notification_sent);
 CREATE INDEX idx_image_updates_repository_tag ON image_updates(repository, tag);
+CREATE INDEX IF NOT EXISTS idx_image_updates_container_id ON image_updates(container_id);
+CREATE INDEX IF NOT EXISTS idx_image_updates_image_id ON image_updates(image_id);
+CREATE INDEX IF NOT EXISTS idx_image_updates_project_id ON image_updates(project_id);
 CREATE INDEX idx_image_updates_environment_id ON image_updates(environment_id);
 
 -- +goose Down
@@ -117,3 +120,6 @@ CREATE INDEX idx_image_updates_has_update_notification ON image_updates(has_upda
 CREATE INDEX idx_image_updates_check_time ON image_updates(check_time);
 CREATE INDEX idx_image_updates_notification_sent ON image_updates(notification_sent);
 CREATE INDEX idx_image_updates_repository_tag ON image_updates(repository, tag);
+CREATE INDEX IF NOT EXISTS idx_image_updates_container_id ON image_updates(container_id);
+CREATE INDEX IF NOT EXISTS idx_image_updates_image_id ON image_updates(image_id);
+CREATE INDEX IF NOT EXISTS idx_image_updates_project_id ON image_updates(project_id);

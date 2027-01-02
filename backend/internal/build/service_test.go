@@ -14,6 +14,7 @@ import (
 	"kit.getarcane.app/sys/crypto"
 	"kit.getarcane.app/updater/labels"
 
+	"getarcane.dev/arcane/v3/internal/build/children/workspace"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -21,7 +22,9 @@ import (
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	gitrepoInternal "getarcane.dev/arcane/v3/internal/gitrepo"
 	"getarcane.dev/arcane/v3/internal/middleware"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	git "getarcane.dev/arcane/v3/pkg/gitutil"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/types/v3"
@@ -269,4 +272,85 @@ func encryptSecretForTest(t *testing.T, value string) string {
 	encrypted, err := crypto.Encrypt(value)
 	require.NoError(t, err)
 	return encrypted
+}
+
+func TestBuildService_ResolveBuildRequest_ConfinesLocalContextsAndBackgroundCache(t *testing.T) {
+	db := databaseTesting.New(t)
+	buildsDir := t.TempDir()
+	projectsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outsideDir, "secret.db"), []byte("secret"), 0o600))
+
+	settingsSvc, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
+		Ctx:    t.Context(),
+		DB:     db,
+		Config: &config.Config{},
+	})
+	require.NoError(t, err)
+	settingsSvc.GetSettingsConfig().BuildsDirectory.Value = buildsDir
+	settingsSvc.GetSettingsConfig().ProjectsDirectory.Value = projectsDir
+
+	svc := &BuildService{
+		db:        db,
+		settings:  settingsSvc,
+		workspace: workspace.NewService(settingsSvc),
+	}
+
+	// Background jobs without PermissionSet in context must still reject type=local build caches.
+	_, _, err = svc.resolveBuildRequest(t.Context(), types.BuildRequest{
+		ContextDir:       buildsDir,
+		DockerfileInline: "FROM alpine\n",
+		CacheFrom:        []string{"type=local,src=" + outsideDir},
+	}, nil, "", "")
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	// Non-global-admin with manager build perms cannot escape build workspace root via contextDir.
+	nonAdminPerms := &authz.PermissionSet{
+		PerEnv: map[string]map[string]struct{}{
+			"0":    {authz.PermImagesBuild: {}, authz.PermBuildWorkspacesRead: {}},
+			"dh-1": {authz.PermImagesBuild: {}},
+		},
+	}
+	dhCtx := envcontext.WithTarget(
+		context.WithValue(t.Context(), middleware.ContextKeyUserPermissions, nonAdminPerms),
+		envcontext.Target{EnvironmentID: "dh-1", DockerHost: "tcp://10.0.0.10:2375"},
+	)
+	_, _, err = svc.resolveBuildRequest(dhCtx, types.BuildRequest{
+		ContextDir:       outsideDir,
+		DockerfileInline: "FROM alpine\nCOPY . /out\n",
+	}, nil, "", "")
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	// Compose service build on docker-host cannot use a directory outside ProjectsDirectory.
+	_, _, err = svc.resolveBuildRequest(dhCtx, types.BuildRequest{
+		ContextDir:       outsideDir,
+		DockerfileInline: "FROM alpine\nCOPY . /out\n",
+	}, nil, "web", "")
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	// CSV-quoted type=local build cache options must not bypass validation.
+	_, _, err = svc.resolveBuildRequest(dhCtx, types.BuildRequest{
+		ContextDir:       buildsDir,
+		DockerfileInline: "FROM alpine\n",
+		CacheFrom:        []string{`"type=local",src=` + outsideDir},
+	}, nil, "", "")
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	// ProjectsDirectory configured as container_path:host_path must still allow valid project subdirectories.
+	projSubdir := filepath.Join(projectsDir, "my-app")
+	require.NoError(t, os.MkdirAll(projSubdir, 0o755))
+	settingsSvc.GetSettingsConfig().ProjectsDirectory.Value = projectsDir + ":/host/projects"
+	_, _, err = svc.resolveBuildRequest(dhCtx, types.BuildRequest{
+		ContextDir:       projSubdir,
+		DockerfileInline: "FROM alpine\n",
+	}, nil, "web", "")
+	require.NoError(t, err)
+
+	// Symlinked .dockerignore escaping the build context must be rejected.
+	require.NoError(t, os.Symlink(filepath.Join(outsideDir, "secret.db"), filepath.Join(projSubdir, ".dockerignore")))
+	_, _, err = svc.resolveBuildRequest(dhCtx, types.BuildRequest{
+		ContextDir:       projSubdir,
+		DockerfileInline: "FROM alpine\n",
+	}, nil, "web", "")
+	require.ErrorIs(t, err, common.ErrBadRequest)
 }

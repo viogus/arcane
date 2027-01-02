@@ -210,52 +210,23 @@ func (q *Queries) GetVolumeBackup(ctx context.Context, arg GetVolumeBackupParams
 	return i, err
 }
 
-const getVolumeBackupByID = `-- name: GetVolumeBackupByID :one
-SELECT id, volume_name, size, created_at, updated_at, status, trigger, s3_destination_id, error, destination, local_snapshot_id, remote_snapshot_id, policy_id, format, remote_instance_id, orphaned_at, environment_id FROM volume_backups WHERE id = $1
-`
-
-func (q *Queries) GetVolumeBackupByID(ctx context.Context, id string) (VolumeBackup, error) {
-	row := q.db.QueryRowContext(ctx, getVolumeBackupByID, id)
-	var i VolumeBackup
-	err := row.Scan(
-		&i.ID,
-		&i.VolumeName,
-		&i.Size,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.Status,
-		&i.Trigger,
-		&i.S3DestinationID,
-		&i.Error,
-		&i.Destination,
-		&i.LocalSnapshotID,
-		&i.RemoteSnapshotID,
-		&i.PolicyID,
-		&i.Format,
-		&i.RemoteInstanceID,
-		&i.OrphanedAt,
-		&i.EnvironmentID,
-	)
-	return i, err
-}
-
 const hasLocalVolumeSnapshots = `-- name: HasLocalVolumeSnapshots :one
-SELECT EXISTS (SELECT 1 FROM volume_backups WHERE local_snapshot_id <> '')
+SELECT EXISTS (SELECT 1 FROM volume_backups WHERE environment_id = $1 AND local_snapshot_id <> '')
 `
 
-func (q *Queries) HasLocalVolumeSnapshots(ctx context.Context) (bool, error) {
-	row := q.db.QueryRowContext(ctx, hasLocalVolumeSnapshots)
+func (q *Queries) HasLocalVolumeSnapshots(ctx context.Context, environmentID string) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasLocalVolumeSnapshots, environmentID)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
 }
 
 const listLocalVolumeSnapshotIDs = `-- name: ListLocalVolumeSnapshotIDs :many
-SELECT local_snapshot_id FROM volume_backups WHERE local_snapshot_id <> ''
+SELECT local_snapshot_id FROM volume_backups WHERE environment_id = $1 AND local_snapshot_id <> ''
 `
 
-func (q *Queries) ListLocalVolumeSnapshotIDs(ctx context.Context) ([]*string, error) {
-	rows, err := q.db.QueryContext(ctx, listLocalVolumeSnapshotIDs)
+func (q *Queries) ListLocalVolumeSnapshotIDs(ctx context.Context, environmentID string) ([]*string, error) {
+	rows, err := q.db.QueryContext(ctx, listLocalVolumeSnapshotIDs, environmentID)
 	if err != nil {
 		return nil, err
 	}

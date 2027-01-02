@@ -28,6 +28,15 @@ func (q *Queries) DeleteBackupRepositoryStats(ctx context.Context, id string) er
 	return err
 }
 
+const deleteEnvironmentBackupPolicies = `-- name: DeleteEnvironmentBackupPolicies :exec
+DELETE FROM backup_policies WHERE environment_id = $1
+`
+
+func (q *Queries) DeleteEnvironmentBackupPolicies(ctx context.Context, environmentID string) error {
+	_, err := q.db.ExecContext(ctx, deleteEnvironmentBackupPolicies, environmentID)
+	return err
+}
+
 const deleteRecoveryKey = `-- name: DeleteRecoveryKey :exec
 DELETE FROM system_backup_recovery_config WHERE id = $1
 `
@@ -38,13 +47,13 @@ func (q *Queries) DeleteRecoveryKey(ctx context.Context, id string) error {
 }
 
 const deleteSubjectBackupPolicies = `-- name: DeleteSubjectBackupPolicies :many
-DELETE FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND environment_id = $3 RETURNING id
+DELETE FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND (CAST($3 AS TEXT) IS NULL OR environment_id = $3) RETURNING id
 `
 
 type DeleteSubjectBackupPoliciesParams struct {
 	SubjectKind   string
 	SubjectID     string
-	EnvironmentID string
+	EnvironmentID *string
 }
 
 func (q *Queries) DeleteSubjectBackupPolicies(ctx context.Context, arg DeleteSubjectBackupPoliciesParams) ([]string, error) {
@@ -96,14 +105,14 @@ func (q *Queries) DisableBackupPolicyRemote(ctx context.Context, arg DisableBack
 }
 
 const getBackupPolicy = `-- name: GetBackupPolicy :one
-SELECT id, subject_kind, subject_id, environment_id, enabled, schedule, retention_count, stop_containers, local_enabled, s3_enabled, s3_destination_id, options, created_at, updated_at FROM backup_policies WHERE id = $1 AND subject_kind = $2 AND subject_id = $3 AND environment_id = $4
+SELECT id, subject_kind, subject_id, environment_id, enabled, schedule, retention_count, stop_containers, local_enabled, s3_enabled, s3_destination_id, options, created_at, updated_at FROM backup_policies WHERE id = $1 AND subject_kind = $2 AND subject_id = $3 AND (CAST($4 AS TEXT) IS NULL OR environment_id = $4)
 `
 
 type GetBackupPolicyParams struct {
 	ID            string
 	SubjectKind   string
 	SubjectID     string
-	EnvironmentID string
+	EnvironmentID *string
 }
 
 func (q *Queries) GetBackupPolicy(ctx context.Context, arg GetBackupPolicyParams) (BackupPolicy, error) {
@@ -182,13 +191,13 @@ func (q *Queries) GetEncryptedRecoveryKey(ctx context.Context, id string) (strin
 }
 
 const hasEnabledBackupPolicy = `-- name: HasEnabledBackupPolicy :one
-SELECT EXISTS (SELECT 1 FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND environment_id = $3 AND enabled = TRUE)
+SELECT EXISTS (SELECT 1 FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND (CAST($3 AS TEXT) IS NULL OR environment_id = $3) AND enabled = TRUE)
 `
 
 type HasEnabledBackupPolicyParams struct {
 	SubjectKind   string
 	SubjectID     string
-	EnvironmentID string
+	EnvironmentID *string
 }
 
 func (q *Queries) HasEnabledBackupPolicy(ctx context.Context, arg HasEnabledBackupPolicyParams) (bool, error) {
@@ -233,13 +242,13 @@ func (q *Queries) HasRemoteVolumeSnapshots(ctx context.Context, destinationID st
 }
 
 const listBackupPolicies = `-- name: ListBackupPolicies :many
-SELECT id, subject_kind, subject_id, environment_id, enabled, schedule, retention_count, stop_containers, local_enabled, s3_enabled, s3_destination_id, options, created_at, updated_at FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND environment_id = $3 ORDER BY created_at, id
+SELECT id, subject_kind, subject_id, environment_id, enabled, schedule, retention_count, stop_containers, local_enabled, s3_enabled, s3_destination_id, options, created_at, updated_at FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND (CAST($3 AS TEXT) IS NULL OR environment_id = $3) ORDER BY created_at, id
 `
 
 type ListBackupPoliciesParams struct {
 	SubjectKind   string
 	SubjectID     string
-	EnvironmentID string
+	EnvironmentID *string
 }
 
 func (q *Queries) ListBackupPolicies(ctx context.Context, arg ListBackupPoliciesParams) ([]BackupPolicy, error) {
@@ -566,13 +575,13 @@ func (q *Queries) ListPolicyRuns(ctx context.Context, arg ListPolicyRunsParams) 
 }
 
 const lockBackupPolicies = `-- name: LockBackupPolicies :many
-SELECT id, updated_at FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND environment_id = $3 ORDER BY created_at, id FOR UPDATE
+SELECT id, updated_at FROM backup_policies WHERE subject_kind = $1 AND subject_id = $2 AND (CAST($3 AS TEXT) IS NULL OR environment_id = $3) ORDER BY created_at, id FOR UPDATE
 `
 
 type LockBackupPoliciesParams struct {
 	SubjectKind   string
 	SubjectID     string
-	EnvironmentID string
+	EnvironmentID *string
 }
 
 type LockBackupPoliciesRow struct {

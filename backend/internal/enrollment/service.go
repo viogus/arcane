@@ -128,6 +128,9 @@ func (s *EnrollmentService) Enroll(ctx context.Context, p EnrollParams) (enrolle
 		if getErr != nil {
 			return nil, getErr
 		}
+		if environmentInternal.IsDockerHost(env) {
+			return nil, common.Classify(common.ErrBadRequest, errors.New("docker-host environments do not use an Arcane agent"))
+		}
 		// Only an environment-specific pairing can establish a remote manager's identity.
 		apiKey, rotateErr := s.environmentService.RegenerateEnvironmentApiKey(ctx, env, environmentInternal.AgentKeyParams{
 			EnrollmentRequestHash: stamp,

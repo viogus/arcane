@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -724,6 +725,19 @@ func (s *ContainerService) CommitContainer(ctx context.Context, containerID stri
 	return &types.ContainerCommitResult{ID: result.ID}, nil
 }
 
+func containerMatchesManagedProject(ctx context.Context, containerLabels map[string]string, projectPath string) bool {
+	cleanedProject := filepath.Clean(strings.TrimSpace(projectPath))
+	if cleanedProject == "" || cleanedProject == "." {
+		return false
+	}
+	workingDir := strings.TrimSpace(containerLabels[api.WorkingDirLabel])
+	if workingDir == "" {
+		return !envcontext.IsDockerHostTarget(ctx)
+	}
+	cleanedWorkingDir := filepath.Clean(workingDir)
+	return cleanedWorkingDir == cleanedProject || strings.HasPrefix(cleanedWorkingDir, cleanedProject+string(filepath.Separator))
+}
+
 func (s *ContainerService) RedeployContainer(ctx context.Context, containerID string, user types.Actor) (string, error) {
 	unlock, err := s.lockContainer(ctx, "redeploy container", containerID)
 	if err != nil {
@@ -807,7 +821,18 @@ func (s *ContainerService) RedeployContainer(ctx context.Context, containerID st
 		if projectErr != nil && !errors.Is(projectErr, common.ErrNotFound) {
 			return "", fmt.Errorf("failed to look up compose project %s: %w", projectName, projectErr)
 		}
-		if projectErr == nil {
+		if projectErr == nil && containerMatchesManagedProject(ctx, containerInfo.Config.Labels, proj.Path) {
+			if _, hasPerms := middleware.PermissionsFromContext(ctx); hasPerms {
+				if permErr := common.Classify(common.ErrForbidden, middleware.RequireResourcePermissions(
+					ctx,
+					envcontext.EnvironmentIDOrDefault(ctx),
+					authz.ResourceTypeProject,
+					proj.ID,
+					[]string{authz.PermProjectsDeploy},
+				)); permErr != nil {
+					return "", permErr
+				}
+			}
 			slog.InfoContext(
 				ctx, "RedeployContainer: detected compose container, using project-based redeploy",
 				"containerId", containerID,
@@ -827,7 +852,7 @@ func (s *ContainerService) RedeployContainer(ctx context.Context, containerID st
 					ResourceName:  containerName,
 					UserID:        user.ID,
 					Username:      user.Username,
-					EnvironmentID: "0",
+					EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 					Metadata: database.JSON{
 						"action":      "redeploy",
 						"step":        "compose_update_services",

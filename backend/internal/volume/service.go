@@ -175,7 +175,7 @@ func (s *VolumeService) LockVolumes(ctx context.Context, names []string) (func()
 		}
 	}
 	for _, name := range slices.Compact(slices.Sorted(slices.Values(names))) {
-		unlock, err := s.workspaceLocks.LockContext(ctx, name)
+		unlock, err := s.workspaceLocks.LockContext(ctx, volumeHelperKey(ctx, name))
 		if err != nil {
 			release()
 			return nil, err
@@ -271,7 +271,29 @@ func (s *VolumeService) ReconcileInterruptedBackups(ctx context.Context, protect
 
 // PruneLocalBackupRepository frees the space of deleted local volume backups.
 func (s *VolumeService) PruneLocalBackupRepository(ctx context.Context) error {
-	return s.backup.PruneLocalRepository(ctx)
+	var pruneErr error
+	if envcontext.IsDockerHostTarget(ctx) {
+		return s.backup.PruneLocalRepository(ctx)
+	}
+	if s.dockerService == nil || s.dockerService.LocalDockerEnabled() {
+		pruneErr = s.backup.PruneLocalRepository(ctx)
+	}
+	if s.db != nil {
+		dockerHosts, err := s.db.ListEnabledDockerHostEnvironments(ctx)
+		if err != nil {
+			return errors.Join(pruneErr, fmt.Errorf("list Docker host environments for volume repository prune: %w", err))
+		}
+		for _, dh := range dockerHosts {
+			dhCtx := envcontext.WithTarget(ctx, envcontext.Target{
+				EnvironmentID: dh.ID,
+				DockerHost:    dh.DockerHostURL(),
+			})
+			if dhErr := s.backup.PruneLocalRepository(dhCtx); dhErr != nil {
+				pruneErr = errors.Join(pruneErr, fmt.Errorf("prune volume backup repository for environment %s: %w", dh.Name, dhErr))
+			}
+		}
+	}
+	return pruneErr
 }
 
 func (s *VolumeService) ApplySeriesRetention(ctx context.Context, retention types.BackupSeriesRetention) error {
@@ -392,7 +414,7 @@ func (s *VolumeService) CreateVolume(ctx context.Context, options mobyClient.Vol
 			ResourceName:  options.Name,
 			UserID:        user.ID,
 			Username:      user.Username,
-			EnvironmentID: "0",
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 			Metadata:      database.JSON{"action": "create", "driver": options.Driver},
 		}, err)
 		return nil, fmt.Errorf("failed to connect to Docker: %w", err)
@@ -409,7 +431,7 @@ func (s *VolumeService) CreateVolume(ctx context.Context, options mobyClient.Vol
 			ResourceName:  options.Name,
 			UserID:        user.ID,
 			Username:      user.Username,
-			EnvironmentID: "0",
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 			Metadata:      database.JSON{"action": "create", "driver": options.Driver},
 		}, err)
 		return nil, fmt.Errorf("failed to create volume: %w", err)
@@ -427,7 +449,7 @@ func (s *VolumeService) CreateVolume(ctx context.Context, options mobyClient.Vol
 			ResourceName:  created.Volume.Name,
 			UserID:        user.ID,
 			Username:      user.Username,
-			EnvironmentID: "0",
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 			Metadata: database.JSON{
 				"action": "create",
 				"driver": options.Driver,
@@ -449,7 +471,7 @@ func (s *VolumeService) CreateVolume(ctx context.Context, options mobyClient.Vol
 		ResourceName:  vol.Volume.Name,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume creation action", "volume", vol.Volume.Name, "error", logErr.Error())
@@ -481,7 +503,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, name string, force boo
 			ResourceName:  name,
 			UserID:        user.ID,
 			Username:      user.Username,
-			EnvironmentID: "0",
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 			Metadata:      database.JSON{"action": "delete", "force": force},
 		}, err)
 		return fmt.Errorf("failed to connect to Docker: %w", err)
@@ -504,7 +526,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, name string, force boo
 			ResourceName:  name,
 			UserID:        user.ID,
 			Username:      user.Username,
-			EnvironmentID: "0",
+			EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 			Metadata:      database.JSON{"action": "delete", "force": force},
 		}, volumeRemoveErr)
 		return fmt.Errorf("failed to remove volume: %w", volumeRemoveErr)
@@ -521,7 +543,7 @@ func (s *VolumeService) DeleteVolume(ctx context.Context, name string, force boo
 		ResourceName:  name,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume deletion action", "volume", name, "error", logErr.Error())
@@ -571,7 +593,7 @@ func (s *VolumeService) PruneVolumes(ctx context.Context) (*types.VolumePruneRep
 		ResourceName:  "bulk_prune",
 		UserID:        types.SystemUser.ID,
 		Username:      types.SystemUser.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume prune action", "error", logErr.Error())
@@ -1130,7 +1152,7 @@ func (s *VolumeService) RenameVolume(ctx context.Context, oldName, newName strin
 		ResourceName:  newName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume rename action", "oldVolume", oldName, "newVolume", newName, "error", logErr)
@@ -1160,7 +1182,7 @@ func RenameBackupMetadata(ctx context.Context, db *database.DB, tx *database.Que
 		if err := tx.LockBackupPolicySubject(ctx, backupInternal.PolicyVolume+":"+oldName); err != nil {
 			return fmt.Errorf("lock volume backup policies: %w", err)
 		}
-		if _, err := tx.LockBackupPolicies(ctx, database.LockBackupPoliciesParams{SubjectKind: backupInternal.PolicyVolume, SubjectID: oldName, EnvironmentID: envID}); err != nil {
+		if _, err := tx.LockBackupPolicies(ctx, database.LockBackupPoliciesParams{SubjectKind: backupInternal.PolicyVolume, SubjectID: oldName, EnvironmentID: &envID}); err != nil {
 			return fmt.Errorf("lock volume backup policies: %w", err)
 		}
 	}
@@ -1184,7 +1206,7 @@ func (s *VolumeService) logVolumeRenameError(ctx context.Context, oldName, newNa
 		ResourceName:  oldName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata: database.JSON{
 			"action":  "rename",
 			"step":    step,

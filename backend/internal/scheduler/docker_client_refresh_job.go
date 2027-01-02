@@ -7,6 +7,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	scheduleutil "getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/types/v3"
 )
 
@@ -33,8 +34,8 @@ func (j *DockerClientRefreshJob) Name() string {
 	return DockerClientRefreshJobName
 }
 
-func (j *DockerClientRefreshJob) ShouldSchedule(context.Context) bool {
-	return j.dockerClientService.LocalDockerEnabled()
+func (j *DockerClientRefreshJob) ShouldSchedule(ctx context.Context) bool {
+	return j.dockerClientService.LocalDockerEnabled() || envcontext.IsDockerHostTarget(ctx)
 }
 
 func (j *DockerClientRefreshJob) Schedule(ctx context.Context) string {

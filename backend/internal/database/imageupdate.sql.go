@@ -212,6 +212,15 @@ func (q *Queries) DeleteCheckedImageName(ctx context.Context, arg DeleteCheckedI
 	return result.RowsAffected()
 }
 
+const deleteEnvironmentImageUpdates = `-- name: DeleteEnvironmentImageUpdates :exec
+DELETE FROM image_updates WHERE environment_id = $1
+`
+
+func (q *Queries) DeleteEnvironmentImageUpdates(ctx context.Context, environmentID string) error {
+	_, err := q.db.ExecContext(ctx, deleteEnvironmentImageUpdates, environmentID)
+	return err
+}
+
 const deleteImageUpdate = `-- name: DeleteImageUpdate :exec
 DELETE FROM image_updates WHERE id = $1 AND environment_id = $2
 `
@@ -684,33 +693,6 @@ func (q *Queries) ListImagesWithUpdatesOrErrors(ctx context.Context, environment
 			return nil, err
 		}
 		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listPatchedImageRefs = `-- name: ListPatchedImageRefs :many
-SELECT DISTINCT patched_ref FROM image_patches WHERE status = 'completed'
-`
-
-func (q *Queries) ListPatchedImageRefs(ctx context.Context) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listPatchedImageRefs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []string
-	for rows.Next() {
-		var patched_ref string
-		if err := rows.Scan(&patched_ref); err != nil {
-			return nil, err
-		}
-		items = append(items, patched_ref)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

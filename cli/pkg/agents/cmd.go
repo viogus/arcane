@@ -110,8 +110,8 @@ func newListCmd() *cobra.Command {
 	command.Flags().IntVarP(&opts.limit, "limit", "n", 20, "Number of agents to show")
 	command.Flags().IntVar(&opts.start, "start", 0, cmdutil.StartFlagUsage)
 	command.Flags().BoolVarP(&opts.all, "all", "a", false, cmdutil.AllFlagUsage)
-	command.Flags().StringVar(&opts.search, "search", "", "Only show agents whose name or API URL contains this text")
-	command.Flags().StringSliceVar(&opts.connection, "type", nil, "Only show agents with this connection (grpc, websocket, or agent for one that never connected)")
+	command.Flags().StringVar(&opts.search, "search", "", "Only show agents whose name, API URL, or Docker host contains this text")
+	command.Flags().StringSliceVar(&opts.connection, "type", nil, "Only show agents with this connection (grpc, websocket, docker-host, or agent for one that never connected)")
 	cmdutil.EnumVarP(command, command.Flags(), &opts.sort, "sort", "", "", "Field to sort by", "name", "status", "enabled", "apiUrl", "id")
 	cmdutil.EnumVarP(command, command.Flags(), &opts.order, "order", "", "", "Sort order", "asc", "desc")
 	return command
@@ -324,8 +324,9 @@ func newTunnelRestartCmd() *cobra.Command {
 
 func newUpdateCmd() *cobra.Command {
 	var opts struct {
-		name    string
-		enabled bool
+		name       string
+		dockerHost string
+		enabled    bool
 	}
 	command := &cobra.Command{
 		Use:          "update <agent-id|name>",
@@ -340,8 +341,11 @@ func newUpdateCmd() *cobra.Command {
 			if cmd.Flags().Changed("enabled") {
 				req["enabled"] = opts.enabled
 			}
+			if cmd.Flags().Changed("docker-host") {
+				req["dockerHost"] = opts.dockerHost
+			}
 			if len(req) == 0 {
-				return errors.New("nothing to change; pass at least one of --name or --enabled")
+				return errors.New("nothing to change; pass at least one of --name, --enabled, or --docker-host")
 			}
 			c, err := cmdutil.ClientFromCommand(cmd)
 			if err != nil {
@@ -374,13 +378,15 @@ func newUpdateCmd() *cobra.Command {
 	}
 	command.Flags().StringVar(&opts.name, "name", "", "Agent name")
 	command.Flags().BoolVar(&opts.enabled, "enabled", false, "Enable the agent, or disable it with --enabled=false")
+	command.Flags().StringVar(&opts.dockerHost, "docker-host", "", "Direct Docker API endpoint (e.g. tcp://192.168.2.33:2375)")
 	return command
 }
 
 func newCreateCmd() *cobra.Command {
 	var opts struct {
-		name    string
-		enabled bool
+		name       string
+		dockerHost string
+		enabled    bool
 	}
 	command := &cobra.Command{
 		Use:          "create",
@@ -393,24 +399,33 @@ func newCreateCmd() *cobra.Command {
 				return err
 			}
 
+			body := map[string]any{
+				"name":    opts.name,
+				"enabled": opts.enabled,
+			}
+			if cmd.Flags().Changed("docker-host") {
+				body["dockerHost"] = opts.dockerHost
+			}
+
 			return cmdutil.Run(cmd, c, cmdutil.Spec[types.Environment]{
 				Method:         http.MethodPost,
 				Path:           clitypes.Environments(),
 				FailureMessage: "failed to create agent",
-				Body: map[string]any{
-					"name":    opts.name,
-					"enabled": opts.enabled,
-				},
+				Body:           body,
 				Render: func(data types.Environment) error {
 					output.Success("Agent %s created", data.Name)
 					output.KeyValue("ID", data.ID)
 					output.KeyValue("Name", data.Name)
-					if dockerHost := strings.TrimSpace(kit.FromPtr(data.DockerHost)); dockerHost != "" {
+					dockerHost := strings.TrimSpace(kit.FromPtr(data.DockerHost))
+					if dockerHost != "" {
 						output.KeyValue("Docker Host", dockerHost)
 					} else {
 						output.KeyValue("API URL", data.ApiUrl)
 					}
 					output.KeyValue("Enabled", data.Enabled)
+					if dockerHost != "" {
+						return nil
+					}
 
 					snippets, snippetsErr := c.PostJSON[types.DeploymentSnippet](cmd.Context(), clitypes.EnvironmentDeployment(data.ID), nil)
 					if snippetsErr != nil {
@@ -425,6 +440,7 @@ func newCreateCmd() *cobra.Command {
 	}
 	command.Flags().StringVar(&opts.name, "name", "", "Agent name (required)")
 	command.Flags().BoolVar(&opts.enabled, "enabled", true, "Enable agent")
+	command.Flags().StringVar(&opts.dockerHost, "docker-host", "", "Direct Docker API endpoint instead of an agent (e.g. tcp://192.168.2.33:2375)")
 	_ = command.MarkFlagRequired("name")
 	return command
 }

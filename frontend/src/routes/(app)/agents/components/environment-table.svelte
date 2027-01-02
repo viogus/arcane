@@ -34,7 +34,7 @@
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { GLOBAL_SCOPE } from '#lib/types/ui/role.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
-	import { hasPermission } from '#lib/utils/auth.js';
+	import { hasPermission, isGlobalAdmin } from '#lib/utils/auth.js';
 	import {
 		getEnvironmentStatusLabel,
 		getEnvironmentStatusVariant,
@@ -533,15 +533,17 @@
 				onSelect={handleUpgradeSelected}
 			/>
 
-			<DropdownMenu.Item onclick={() => handleToggleEnabled(item)} disabled={isLoading.toggling}>
-				{#if item.enabled}
-					<EyeOffIcon class="size-4" />
-					{m.common_disable()}
-				{:else}
-					<EyeOnIcon class="size-4" />
-					{m.common_enable()}
-				{/if}
-			</DropdownMenu.Item>
+			{#if hasPermission('environments:update', item.id) && (!item.dockerHost?.trim() || isGlobalAdmin())}
+				<DropdownMenu.Item onclick={() => handleToggleEnabled(item)} disabled={isLoading.toggling}>
+					{#if item.enabled}
+						<EyeOffIcon class="size-4" />
+						{m.common_disable()}
+					{:else}
+						<EyeOnIcon class="size-4" />
+						{m.common_enable()}
+					{/if}
+				</DropdownMenu.Item>
+			{/if}
 
 			<DropdownMenu.Separator />
 

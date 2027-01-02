@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -20,6 +19,7 @@ import (
 	destinationInternal "getarcane.dev/arcane/v3/internal/destination"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
@@ -40,7 +40,8 @@ type (
 
 	Service struct {
 		deps        Dependencies
-		lastRefresh atomic.Int64
+		lastRefresh map[string]int64
+		refreshMu   sync.Mutex
 	}
 
 	target struct {
@@ -67,12 +68,28 @@ func (s *Service) Get(ctx context.Context) (types.BackupStorageStats, error) {
 	}
 	destinations := s.deps.RemoteDestinations.DestinationsByID(ctx)
 	instanceID := strings.TrimSpace(s.deps.Settings.GetSettingsConfig().InstanceID.Value)
+	isDockerHost := envcontext.IsDockerHostTarget(ctx)
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
 	repositories := make([]types.BackupRepositoryStats, 0, len(stored))
 	for _, entry := range stored {
 		kind, rest, _ := strings.Cut(entry.ID, ":")
 		destination, rest, _ := strings.Cut(rest, ":")
+		if isDockerHost && (kind == backupInternal.PolicySystem || destination != string(types.SystemBackupDestinationLocal)) {
+			continue
+		}
+		if destination == string(types.SystemBackupDestinationLocal) {
+			if isDockerHost {
+				if rest != "env:"+envID {
+					continue
+				}
+			} else if rest != "" {
+				continue
+			}
+		}
 		destinationID, repositoryInstanceID, _ := strings.Cut(rest, ":")
-		if (destinationID != "" && destinations[destinationID].ID == "") || (repositoryInstanceID != "" && repositoryInstanceID != instanceID) {
+		unknownDestination := destinationID != "" && destinations[destinationID].ID == ""
+		foreignInstance := repositoryInstanceID != "" && repositoryInstanceID != instanceID
+		if destination != string(types.SystemBackupDestinationLocal) && (unknownDestination || foreignInstance) {
 			continue
 		}
 		repositories = append(repositories, types.BackupRepositoryStats{ //exhaustruct:enforce
@@ -125,8 +142,14 @@ func (s *Service) Aggregate(ctx context.Context, timeout time.Duration) (types.A
 	}
 	return httpx.CollectEnvironmentData(ctx, nil, func(environments []types.EnvironmentData[types.BackupStorageStats]) types.BackupStorageStats {
 		var merged types.BackupStorageStats
+		seen := make(map[string]struct{})
 		for _, environment := range environments {
-			merged.Repositories = append(merged.Repositories, environment.Data.Repositories...)
+			for _, repo := range environment.Data.Repositories {
+				if _, duplicate := seen[repo.ID]; !duplicate {
+					seen[repo.ID] = struct{}{}
+					merged.Repositories = append(merged.Repositories, repo)
+				}
+			}
 			if latest := environment.Data.LastBackup; latest != nil && (merged.LastBackup == nil || latest.CreatedAt.After(merged.LastBackup.CreatedAt)) {
 				merged.LastBackup = latest
 			}
@@ -135,12 +158,25 @@ func (s *Service) Aggregate(ctx context.Context, timeout time.Duration) (types.A
 	})
 }
 
+func (s *Service) claimRefreshSlot(envID string) bool {
+	now := time.Now().UnixNano()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if s.lastRefresh == nil {
+		s.lastRefresh = make(map[string]int64)
+	}
+	if last := s.lastRefresh[envID]; last != 0 && now-last < int64(refreshCooldown) {
+		return false
+	}
+	s.lastRefresh[envID] = now
+	return true
+}
+
 func (s *Service) Refresh(ctx context.Context) (types.BackupStorageStats, error) {
-	if !s.deps.Docker.LocalDockerEnabled() || s.deps.Engine.Disabled() {
+	if (!s.deps.Docker.LocalDockerEnabled() && !envcontext.IsDockerHostTarget(ctx)) || s.deps.Engine.Disabled() {
 		return s.Get(ctx)
 	}
-	now, last := time.Now().UnixNano(), s.lastRefresh.Load()
-	if (last != 0 && now-last < int64(refreshCooldown)) || !s.lastRefresh.CompareAndSwap(last, now) {
+	if !s.claimRefreshSlot(envcontext.EnvironmentIDOrDefault(ctx)) {
 		return s.Get(ctx)
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, timeouts.DefaultAgentProxy)
@@ -201,7 +237,7 @@ func (s *Service) targets(ctx context.Context, dockerClient *mobyClient.Client) 
 	if keyErr != nil && !errors.Is(keyErr, backupInternal.ErrRecoveryKeyNotConfigured) {
 		return nil, keyErr
 	}
-	if keyErr == nil {
+	if keyErr == nil && !envcontext.IsDockerHostTarget(ctx) {
 		systemRepositories, err := s.deps.SystemRepositories(ctx, dockerClient)
 		if err != nil {
 			return nil, err
@@ -209,6 +245,14 @@ func (s *Service) targets(ctx context.Context, dockerClient *mobyClient.Client) 
 		for _, repository := range systemRepositories {
 			targets = append(targets, target{repository: repository, password: systemKey, volume: false})
 		}
+	}
+	if envcontext.IsDockerHostTarget(ctx) {
+		localRepo, err := s.deps.Repository.Local(ctx, dockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, target{repository: localRepo, password: "", volume: true})
+		return targets, nil
 	}
 	volumeRepositories, err := s.deps.Repository.Repositories(ctx, dockerClient, backupInternal.LocalRepositoryOptions{ReadOnly: true})
 	if err != nil {

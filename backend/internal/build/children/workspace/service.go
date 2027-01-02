@@ -152,6 +152,10 @@ func (s *Service) resolveFile(ctx context.Context, relativePath string) (string,
 	return root, rel, entry, nil
 }
 
+func (s *Service) RootDir(ctx context.Context) (string, error) {
+	return s.resolveRoot(ctx)
+}
+
 func (s *Service) resolveRoot(ctx context.Context) (string, error) {
 	root := cmp.Or(strings.TrimSpace(s.settingsService.GetSettingsConfig().BuildsDirectory.Value), defaultBuildsDirectory)
 

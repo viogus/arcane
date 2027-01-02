@@ -41,7 +41,7 @@
 	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { featureStore } from '#lib/stores/features.store.svelte.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
-	import { hasPermission } from '#lib/utils/auth.js';
+	import { hasPermission, isGlobalAdmin } from '#lib/utils/auth.js';
 	import { createDashboardWidget, pinDashboardAction } from '#lib/utils/dashboard-layout.js';
 	import { getEnvironmentStatusLabel, isEnvironmentOnline, resolveEnvironmentStatus } from '#lib/utils/docker.js';
 	import { changedFields } from '#lib/utils/payload.js';
@@ -133,9 +133,15 @@
 			isCurrentlyOnline &&
 			easyJoinCandidates.isCandidate(runtimeEnvironment.id)
 	);
+	const canUpdateEnvironment = $derived(
+		hasPermission('environments:update', environment.id) && (!runtimeEnvironment.dockerHost?.trim() || isGlobalAdmin())
+	);
+	const canSaveAnyChanges = $derived(
+		canUpdateEnvironment || hasPermission('environment-settings:update', environment.id)
+	);
 	let headerActions = $derived.by((): ActionButton[] => {
 		const actions: ActionButton[] = [];
-		if (hasChanges) {
+		if (hasChanges && canSaveAnyChanges) {
 			actions.push({
 				id: 'reset',
 				action: 'base',
@@ -146,16 +152,18 @@
 				icon: ResetIcon
 			});
 		}
-		actions.push({
-			id: 'save',
-			action: 'save',
-			placement: 'primary',
-			label: m.common_save(),
-			loadingLabel: m.common_saving(),
-			onclick: saveForm,
-			disabled: !hasChanges || settingsForm.isLoading,
-			loading: settingsForm.isLoading
-		});
+		if (canSaveAnyChanges) {
+			actions.push({
+				id: 'save',
+				action: 'save',
+				placement: 'primary',
+				label: m.common_save(),
+				loadingLabel: m.common_saving(),
+				onclick: saveForm,
+				disabled: !hasChanges || settingsForm.isLoading,
+				loading: settingsForm.isLoading
+			});
+		}
 		if (showSettingsAction) {
 			actions.push({
 				id: 'settings',
@@ -532,10 +540,12 @@
 {/snippet}
 
 {#snippet enabledIndicator()}
-	<label for="env-enabled-header" class="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
-		<span class="hidden sm:inline">{formValues.enabled ? m.common_enabled() : m.common_disabled()}</span>
-		<Switch id="env-enabled-header" bind:checked={() => formValues.enabled, (value) => setField('enabled', value)} />
-	</label>
+	{#if canUpdateEnvironment}
+		<label for="env-enabled-header" class="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+			<span class="hidden sm:inline">{formValues.enabled ? m.common_enabled() : m.common_disabled()}</span>
+			<Switch id="env-enabled-header" bind:checked={() => formValues.enabled, (value) => setField('enabled', value)} />
+		</label>
+	{/if}
 {/snippet}
 
 {#snippet environmentHeader()}
@@ -545,6 +555,7 @@
 				bind:value={() => formValues.name, (value) => setField('name', value)}
 				bind:ref={nameInputRef}
 				variant="inline"
+				canEdit={canUpdateEnvironment}
 				error={formInputs.name.error ?? undefined}
 				originalValue={environment.name}
 				placeholder={m.environments_name_placeholder()}

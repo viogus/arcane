@@ -71,6 +71,12 @@ SELECT id, access_token FROM environments WHERE access_token IS NOT NULL AND acc
 -- name: HasDockerHostEnvironments :one
 SELECT EXISTS (SELECT 1 FROM environments WHERE id <> '0' AND docker_host IS NOT NULL AND TRIM(docker_host) <> '');
 
+-- name: HasDisabledDockerHostEnvironments :one
+SELECT EXISTS (SELECT 1 FROM environments WHERE id <> '0' AND enabled = FALSE AND docker_host IS NOT NULL AND TRIM(docker_host) <> '');
+
+-- name: ListDockerHostEnvironments :many
+SELECT * FROM environments WHERE id <> '0' AND docker_host IS NOT NULL AND TRIM(docker_host) <> '' ORDER BY id;
+
 -- name: ListEnabledDockerHostEnvironments :many
 SELECT * FROM environments WHERE id <> '0' AND enabled = TRUE AND docker_host IS NOT NULL AND TRIM(docker_host) <> '' ORDER BY id;
 
@@ -84,8 +90,18 @@ RETURNING *;
 UPDATE environments
 SET name = COALESCE(sqlc.narg('name'), name),
     enabled = COALESCE(sqlc.narg('enabled'), enabled),
-    status = COALESCE(sqlc.narg('status'), status),
-    docker_host = CASE WHEN CAST(@set_docker_host AS BOOLEAN) THEN sqlc.narg('docker_host') ELSE docker_host END,
+    status = COALESCE(sqlc.narg('status'), CASE WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NULL THEN 'offline' WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL AND status = 'pending' THEN 'offline' ELSE status END),
+    docker_host = CASE WHEN CAST(@set_docker_host AS BOOLEAN) THEN CAST(sqlc.narg('docker_host') AS TEXT) ELSE docker_host END,
+    api_url = CASE
+      WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL THEN ''
+      WHEN CAST(sqlc.narg('api_url') AS TEXT) IS NOT NULL THEN
+        CASE WHEN CAST(sqlc.narg('api_url') AS TEXT) <> '' AND EXISTS (SELECT 1 FROM environments AS taken WHERE taken.id <> '0' AND taken.id <> @id AND taken.api_url <> '' AND LOWER(taken.api_url) = LOWER(CAST(sqlc.narg('api_url') AS TEXT))) THEN CAST(sqlc.narg('api_url') AS TEXT) || '-' || @id ELSE CAST(sqlc.narg('api_url') AS TEXT) END
+      ELSE api_url
+    END,
+    access_token = CASE WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL THEN NULL ELSE access_token END,
+    api_key_id = CASE WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL THEN NULL ELSE api_key_id END,
+    enrollment_request_hash = CASE WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL THEN NULL ELSE enrollment_request_hash END,
+    paired_swarm_manager_id = CASE WHEN CAST(@set_docker_host AS BOOLEAN) AND CAST(sqlc.narg('docker_host') AS TEXT) IS NOT NULL THEN NULL ELSE paired_swarm_manager_id END,
     updated_at = @updated_at
 WHERE id = @id
 RETURNING *;
@@ -242,3 +258,6 @@ DELETE FROM environments WHERE id = @id;
 
 -- name: DeleteEnvironmentKVEntries :exec
 DELETE FROM kv WHERE key LIKE CAST(@plugin_pattern AS TEXT) OR key LIKE CAST(@patch_pattern AS TEXT);
+
+-- name: DeleteEnvironmentEnrollmentTokens :exec
+DELETE FROM enrollment_tokens WHERE environment_id = @environment_id;

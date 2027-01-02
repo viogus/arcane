@@ -391,7 +391,7 @@ func (h *WebSocketHandler) ContainerLogs(c *echo.Context) error {
 	return nil
 }
 
-func (h *WebSocketHandler) serviceLogNormalizers(serviceID string) (func(string) types.LogMessage, func(string) string) {
+func (h *WebSocketHandler) serviceLogNormalizers(baseCtx context.Context, serviceID string) (func(string) types.LogMessage, func(string) string) {
 	names := map[string]string{}
 	normalizeJSON := func(line string) types.LogMessage {
 		message := normalizeContainerLogMessage(line)
@@ -403,9 +403,9 @@ func (h *WebSocketHandler) serviceLogNormalizers(serviceID string) (func(string)
 		taskID, _, _ = strings.Cut(taskID, ",")
 		if _, known := names[taskID]; !known {
 			names[taskID] = taskID[:min(len(taskID), 12)]
-			taskNames, err := h.swarmService.ServiceTaskNames(h.ctx, serviceID)
+			taskNames, err := h.swarmService.ServiceTaskNames(baseCtx, serviceID)
 			if err != nil {
-				slog.DebugContext(h.ctx, "Could not read the task names of a service", "serviceId", serviceID, "error", err)
+				slog.DebugContext(baseCtx, "Could not read the task names of a service", "serviceId", serviceID, "error", err)
 			}
 			maps.Copy(names, taskNames)
 		}
@@ -434,7 +434,11 @@ func (h *WebSocketHandler) ServiceLogs(c *echo.Context) error {
 	}
 
 	params := parseLogStreamParams(c)
-	normalizeJSON, normalizeText := h.serviceLogNormalizers(serviceID)
+	baseCtx := h.ctx
+	if target, hasTarget := envcontext.TargetFromContext(c.Request().Context()); hasTarget {
+		baseCtx = envcontext.WithTarget(baseCtx, target)
+	}
+	normalizeJSON, normalizeText := h.serviceLogNormalizers(baseCtx, serviceID)
 	h.serveLogStream(c, types.WSKindServiceLogs, serviceID, params, func(streamKey string, onEmpty func(*wsLogStream)) *wsLogStream {
 		return h.startLogHub(
 			c.Request().Context(),

@@ -917,9 +917,31 @@ func TestMigration120_HardensPostgresSchema(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')`)
 	require.Error(t, err)
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 117))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 119))
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')`)
 	require.NoError(t, err)
+}
+
+func TestMigration118_ScopesVolumeBackupsByEnvironmentUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 117)
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO volume_backups (id, volume_name, size, status, trigger, destination, format, created_at)
+		VALUES ('vb-local', 'app-data', 100, 'succeeded', 'manual', 'local', 'rustic', CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
+	var environmentID string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT environment_id FROM volume_backups WHERE id = 'vb-local'`).Scan(&environmentID))
+	require.Equal(t, "0", environmentID)
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO volume_backups (id, volume_name, environment_id, size, status, trigger, destination, format, created_at)
+		VALUES ('vb-dh1', 'app-data', 'dh-1', 200, 'succeeded', 'manual', 'local', 'rustic', CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 117))
+	var colCount int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('volume_backups') WHERE name = 'environment_id'`).Scan(&colCount))
+	require.Zero(t, colCount)
 }
 
 // The per-environment image update key is (id, environment_id): after 122 the same image id must
@@ -938,6 +960,11 @@ func TestMigration122_ScopesImageUpdatesByEnvironment(t *testing.T) {
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT environment_id FROM image_updates WHERE id = 'sha256:shared'`).Scan(&environmentID))
 	require.Equal(t, "0", environmentID, "rows written before the migration belong to the local environment")
 
+	var indexCount int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_index_list('image_updates')
+		WHERE name IN ('idx_image_updates_container_id', 'idx_image_updates_image_id', 'idx_image_updates_project_id')`).Scan(&indexCount))
+	require.Equal(t, 3, indexCount)
+
 	// The same image on a docker-host environment is a separate row.
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO image_updates (id, environment_id, repository, tag, current_version, check_time)
 		VALUES ('sha256:shared', 'dh-1', 'team/app', 'latest', '1.0.0', CURRENT_TIMESTAMP)`)
@@ -951,6 +978,13 @@ func TestMigration122_ScopesImageUpdatesByEnvironment(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO image_updates (id, environment_id, repository, tag, current_version, check_time)
 		VALUES ('sha256:shared', 'dh-1', 'team/app', 'latest', '1.0.0', CURRENT_TIMESTAMP)`)
 	require.Error(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 121))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_updates WHERE id = 'sha256:shared'`).Scan(&count))
+	require.Equal(t, 1, count, "downgrading keeps the local environment row")
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_index_list('image_updates')
+		WHERE name IN ('idx_image_updates_container_id', 'idx_image_updates_image_id', 'idx_image_updates_project_id')`).Scan(&indexCount))
+	require.Equal(t, 3, indexCount)
 }
 
 func TestMigration121_GrantsProjectsExport(t *testing.T) {
@@ -984,7 +1018,7 @@ func TestMigration121_GrantsProjectsExport(t *testing.T) {
 	assert.JSONEq(t, `["projects:list","projects:read"]`, reader)
 	assert.Equal(t, "global,xe1", scopes)
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 118))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 120))
 	creator, reader, scopes = granted()
 	assert.JSONEq(t, `["projects:list","projects:read","projects:create"]`, creator)
 	assert.JSONEq(t, `["projects:list","projects:read"]`, reader)
@@ -2285,4 +2319,43 @@ func TestMigration00139_WebhookTargetsUpDown(t *testing.T) {
 	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 139))
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('webhooks') WHERE name IN ('targets', 'user_id', 'api_key_id')`).Scan(&count))
 	assert.Zero(t, count)
+}
+
+func TestMigration00170_EnvironmentConsistencyAllowsMultipleDockerHostsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 170)
+
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO environments (id, name, api_url, docker_host, status, enabled)
+		VALUES ('dh-1', 'Docker Host 1', '', 'tcp://10.0.0.1:2375', 'online', TRUE),
+		       ('dh-2', 'Docker Host 2', '', 'tcp://10.0.0.2:2375', 'online', TRUE)`)
+	require.NoError(t, err, "multiple docker-host environments with empty api_url must coexist")
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO environments (id, name, api_url, status, enabled)
+		VALUES ('ag-1', 'Agent 1', 'agent://dup', 'offline', TRUE)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO environments (id, name, api_url, status, enabled)
+		VALUES ('ag-2', 'Agent 2', 'AGENT://DUP', 'offline', TRUE)`)
+	require.Error(t, err, "duplicate non-empty agent URLs must still be rejected")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 169))
+	var idxCount int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_index_list('environments') WHERE name = 'idx_environments_agent_url'`).Scan(&idxCount))
+	require.Zero(t, idxCount)
+}
+
+func TestMigration00179_RestoresImageUpdatesIndexesUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB := migratedSQLiteDB(t, 178)
+	for _, idx := range []string{"idx_image_updates_container_id", "idx_image_updates_image_id", "idx_image_updates_project_id"} {
+		_, err := rawDB.ExecContext(ctx, "DROP INDEX IF EXISTS "+idx)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 179))
+	var indexCount int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_index_list('image_updates')
+		WHERE name IN ('idx_image_updates_container_id', 'idx_image_updates_image_id', 'idx_image_updates_project_id')`).Scan(&indexCount))
+	require.Equal(t, 3, indexCount)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 178))
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/imageref"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/types/v3"
 )
 
@@ -324,11 +326,44 @@ func (s *BuildService) effectiveBuildProvider(provider string) string {
 
 func validateBuildCacheOptions(entries []string) error {
 	for _, raw := range entries {
-		for part := range strings.SplitSeq(raw, ",") {
+		trimmedRaw := strings.TrimSpace(raw)
+		if trimmedRaw == "" {
+			continue
+		}
+		fields, err := csv.NewReader(strings.NewReader(trimmedRaw)).Read()
+		if err != nil {
+			return common.Classify(common.ErrBadRequest, fmt.Errorf("invalid build cache option %q: %w", raw, err))
+		}
+		for _, part := range fields {
 			key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
 			if ok && strings.EqualFold(strings.TrimSpace(key), "type") && strings.EqualFold(strings.TrimSpace(val), "local") {
 				return common.Classify(common.ErrForbidden, errors.New("local build cache sources and destinations are not permitted"))
 			}
+		}
+	}
+	return nil
+}
+
+func validateConfinedIgnoreFiles(ctx context.Context, contextDir, dockerfile string, hasInline bool) error {
+	candidates := []string{"/.dockerignore"}
+	if !hasInline {
+		rel := cmp.Or(strings.TrimSpace(dockerfile), "Dockerfile")
+		if filepath.IsAbs(rel) || !filepath.IsLocal(filepath.FromSlash(rel)) {
+			return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerfile %q must be a relative path inside the build context", rel))
+		}
+		candidates = append(candidates, path.Clean("/"+filepath.ToSlash(rel))+".dockerignore")
+	}
+	root := acfs.Root{Path: contextDir}
+	for _, candidate := range candidates {
+		entry, err := root.Stat(ctx, candidate, acfs.StatOptions{})
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerignore %q must reside within the build context without symlink escapes", strings.TrimPrefix(candidate, "/")))
+		}
+		if entry.IsSymlink || entry.IsDirectory {
+			return common.Classify(common.ErrBadRequest, fmt.Errorf("dockerignore %q must be a regular file inside the build context", strings.TrimPrefix(candidate, "/")))
 		}
 	}
 	return nil
@@ -355,6 +390,115 @@ func validateConfinedDockerfile(ctx context.Context, contextDir, dockerfile stri
 	return nil
 }
 
+func validateConfinedContextDir(ctx context.Context, rootDir, contextDir, scope string) error {
+	cleanedRoot := filepath.Clean(rootDir)
+	cleanedContext := filepath.Clean(contextDir)
+	logicalPath, err := acfs.Root{Path: cleanedRoot}.LogicalPath(cleanedContext)
+	if err != nil {
+		return common.Classify(common.ErrForbidden, fmt.Errorf("build context must reside within the %s directory", scope))
+	}
+	if logicalPath == "/" {
+		info, statErr := os.Lstat(cleanedRoot)
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return common.Classify(common.ErrBadRequest, fmt.Errorf("build context must be a directory inside the %s directory", scope))
+		}
+		return nil
+	}
+	entry, statErr := acfs.Root{Path: cleanedRoot}.Stat(ctx, logicalPath, acfs.StatOptions{})
+	if statErr != nil {
+		if errors.Is(statErr, acfs.ErrOutsideRoot) || errors.Is(statErr, acfs.ErrSymlink) || errors.Is(statErr, acfs.ErrSymlinkLoop) {
+			return common.Classify(common.ErrForbidden, fmt.Errorf("build context must reside within the %s directory without symlink escapes", scope))
+		}
+		return common.Classify(common.ErrBadRequest, fmt.Errorf("build context must be an existing directory inside the %s directory", scope))
+	}
+	if entry.IsSymlink || !entry.IsDirectory {
+		return common.Classify(common.ErrBadRequest, fmt.Errorf("build context must be a regular directory inside the %s directory", scope))
+	}
+	return nil
+}
+
+func (s *BuildService) resolvedProjectRoots(ctx context.Context) []string {
+	primary := paths.ResolveConfiguredContainerDirectory(
+		ctx,
+		strings.TrimSpace(s.settings.GetSettingsConfig().ProjectsDirectory.Value),
+		"/app/data/projects",
+	)
+	roots := []string{filepath.Clean(primary)}
+	entries, err := s.settings.ProjectsDirectories()
+	if err != nil {
+		return roots
+	}
+	for _, entry := range entries {
+		if !entry.Enabled {
+			continue
+		}
+		resolved := strings.TrimSpace(paths.ResolveConfiguredContainerDirectory(ctx, entry.Path, ""))
+		if resolved != "" {
+			roots = append(roots, filepath.Clean(resolved))
+		}
+	}
+	return kit.Unique(roots)
+}
+
+func (s *BuildService) validateLocalBuildContext(
+	ctx context.Context,
+	req types.BuildRequest,
+	serviceName string,
+	ps *authz.PermissionSet,
+	hasPerms bool,
+) error {
+	if gitkit.IsSupportedRepositoryURL(req.ContextDir) {
+		return fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
+	}
+	isGlobalAdmin := hasPerms && ps.IsGlobalAdmin()
+	mustConfine := !isGlobalAdmin || envcontext.IsDockerHostTarget(ctx)
+	if serviceName == "" {
+		if envcontext.IsDockerHostTarget(ctx) && !isGlobalAdmin {
+			allowed := hasPerms &&
+				ps.Allows(authz.PermImagesBuild, types.LocalDockerEnvironmentID) &&
+				ps.Allows(authz.PermBuildWorkspacesRead, types.LocalDockerEnvironmentID)
+			if !allowed {
+				return common.Classify(
+					common.ErrForbidden,
+					errors.New("local filesystem build contexts are not allowed for Docker host environments without manager build permissions; use a Git repository URL instead"),
+				)
+			}
+		}
+		if !isGlobalAdmin && s.workspace != nil {
+			workspaceRoot, rootErr := s.workspace.RootDir(ctx)
+			if rootErr != nil {
+				return rootErr
+			}
+			if dirErr := validateConfinedContextDir(ctx, workspaceRoot, req.ContextDir, "build workspace"); dirErr != nil {
+				return dirErr
+			}
+		}
+	} else if mustConfine && s.settings != nil {
+		var lastErr error
+		matched := false
+		for _, root := range s.resolvedProjectRoots(ctx) {
+			if dirErr := validateConfinedContextDir(ctx, root, req.ContextDir, "projects"); dirErr == nil {
+				matched = true
+				break
+			} else {
+				lastErr = dirErr
+			}
+		}
+		if !matched {
+			return cmp.Or(lastErr, common.Classify(common.ErrForbidden, errors.New("build context must reside within a configured projects directory")))
+		}
+	}
+	if mustConfine && (s.workspace != nil || s.settings != nil || envcontext.IsDockerHostTarget(ctx)) {
+		if req.DockerfileInline == "" {
+			if dfErr := validateConfinedDockerfile(ctx, req.ContextDir, req.Dockerfile); dfErr != nil {
+				return dfErr
+			}
+		}
+		return validateConfinedIgnoreFiles(ctx, req.ContextDir, req.Dockerfile, req.DockerfileInline != "")
+	}
+	return nil
+}
+
 func (s *BuildService) resolveBuildRequest(
 	ctx context.Context,
 	req types.BuildRequest,
@@ -363,7 +507,7 @@ func (s *BuildService) resolveBuildRequest(
 	buildRecordID string,
 ) (types.BuildRequest, func() error, error) {
 	ps, hasPerms := middleware.PermissionsFromContext(ctx)
-	if hasPerms && !ps.IsGlobalAdmin() {
+	if !hasPerms || !ps.IsGlobalAdmin() {
 		if cacheErr := validateBuildCacheOptions(req.CacheFrom); cacheErr != nil {
 			return types.BuildRequest{}, func() error { return nil }, cacheErr
 		}
@@ -377,24 +521,8 @@ func (s *BuildService) resolveBuildRequest(
 		return types.BuildRequest{}, func() error { return nil }, err
 	}
 	if !ok || source == nil {
-		if gitkit.IsSupportedRepositoryURL(req.ContextDir) {
-			return types.BuildRequest{}, func() error { return nil }, fmt.Errorf("unsupported remote build context source %q: only git repository URLs are supported", req.ContextDir)
-		}
-		if envcontext.IsDockerHostTarget(ctx) && hasPerms && serviceName == "" {
-			allowed := ps.IsGlobalAdmin() ||
-				(ps.Allows(authz.PermImagesBuild, types.LocalDockerEnvironmentID) &&
-					ps.Allows(authz.PermBuildWorkspacesRead, types.LocalDockerEnvironmentID))
-			if !allowed {
-				return types.BuildRequest{}, func() error { return nil }, common.Classify(
-					common.ErrForbidden,
-					errors.New("local filesystem build contexts are not allowed for Docker host environments without manager build permissions; use a Git repository URL instead"),
-				)
-			}
-			if req.DockerfileInline == "" && !ps.IsGlobalAdmin() {
-				if dfErr := validateConfinedDockerfile(ctx, req.ContextDir, req.Dockerfile); dfErr != nil {
-					return types.BuildRequest{}, func() error { return nil }, dfErr
-				}
-			}
+		if localErr := s.validateLocalBuildContext(ctx, req, serviceName, ps, hasPerms); localErr != nil {
+			return types.BuildRequest{}, func() error { return nil }, localErr
 		}
 		return req, func() error { return nil }, nil
 	}
@@ -443,6 +571,10 @@ func (s *BuildService) resolveBuildRequest(
 			_ = s.cleanupGitContext(repoPath)
 			return types.BuildRequest{}, func() error { return nil }, dfErr
 		}
+	}
+	if ignoreErr := validateConfinedIgnoreFiles(ctx, contextDir, req.Dockerfile, req.DockerfileInline != ""); ignoreErr != nil {
+		_ = s.cleanupGitContext(repoPath)
+		return types.BuildRequest{}, func() error { return nil }, ignoreErr
 	}
 
 	writeBuildProgressStatus(ctx, progressWriter, serviceName, "using remote build context "+source.Raw)

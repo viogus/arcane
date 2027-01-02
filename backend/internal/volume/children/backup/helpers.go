@@ -74,8 +74,15 @@ func (s *Service) snapshotRepository(ctx context.Context, dockerClient *mobyClie
 	return backupInternal.Repository{}, "", common.ErrVolumeBackupNoSnapshot
 }
 
+func volumeLockKey(ctx context.Context, volumeName string) string {
+	if envID := envcontext.EnvironmentIDOrDefault(ctx); envID != "" && envID != types.LocalDockerEnvironmentID {
+		return envID + "\x00" + volumeName
+	}
+	return volumeName
+}
+
 func (s *Service) acquireVolumeRun(ctx context.Context, volumeName string) (*runs.Lease, error) {
-	lease, admitted, err := s.deps.Engine.TryAcquireRun(ctx, backupInternal.VolumeAdmissionScope, volumeName)
+	lease, admitted, err := s.deps.Engine.TryAcquireRun(ctx, backupInternal.VolumeAdmissionScope, volumeLockKey(ctx, volumeName))
 	if err != nil {
 		return nil, err
 	}

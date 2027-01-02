@@ -31,6 +31,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/pkg/agent"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
@@ -113,7 +114,7 @@ func NewService(p ServiceParams) *Service {
 }
 
 func (s *Service) ListNodesPaginated(ctx context.Context, environmentID string, params pagination.QueryParams) ([]types.SwarmNode, pagination.Response, error) {
-	if environmentID != "0" {
+	if environmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
 		var remote struct {
 			Data    []types.SwarmNode `json:"data"`
 			Success bool              `json:"success"`
@@ -168,7 +169,7 @@ func (s *Service) GetNode(ctx context.Context, environmentID, nodeID string) (*t
 }
 
 func (s *Service) inspectNode(ctx context.Context, environmentID, nodeID string) (*types.SwarmNode, error) {
-	if environmentID != "0" {
+	if environmentID != "0" && !envcontext.IsDockerHostTarget(ctx) {
 		var remote struct {
 			Data    types.SwarmNode `json:"data"`
 			Success bool            `json:"success"`

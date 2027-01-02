@@ -34,6 +34,7 @@ import (
 	scheduleutil "getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	updaterInternal "getarcane.dev/arcane/v3/internal/updater"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/types/v3"
@@ -120,7 +121,7 @@ func (j *AutoHealJob) Name() string {
 }
 
 func (j *AutoHealJob) ShouldSchedule(ctx context.Context) bool {
-	return j.dockerService.LocalDockerEnabled() && j.settingsService.GetBoolSetting(ctx, "autoHealEnabled")
+	return (j.dockerService.LocalDockerEnabled() || envcontext.IsDockerHostTarget(ctx)) && j.settingsService.GetBoolSetting(ctx, "autoHealEnabled")
 }
 
 func (j *AutoHealJob) Schedule(ctx context.Context) string {

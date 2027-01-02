@@ -208,6 +208,15 @@ func (q *Queries) DeleteEnvironment(ctx context.Context, id string) error {
 	return err
 }
 
+const deleteEnvironmentEnrollmentTokens = `-- name: DeleteEnvironmentEnrollmentTokens :exec
+DELETE FROM enrollment_tokens WHERE environment_id = $1
+`
+
+func (q *Queries) DeleteEnvironmentEnrollmentTokens(ctx context.Context, environmentID *string) error {
+	_, err := q.db.ExecContext(ctx, deleteEnvironmentEnrollmentTokens, environmentID)
+	return err
+}
+
 const deleteEnvironmentFederatedCredentials = `-- name: DeleteEnvironmentFederatedCredentials :many
 DELETE FROM federated_credentials WHERE environment_id = $1 RETURNING identity_user_id
 `
@@ -587,6 +596,17 @@ func (q *Queries) GetSwarmNodeEnvironment(ctx context.Context, arg GetSwarmNodeE
 	return i, err
 }
 
+const hasDisabledDockerHostEnvironments = `-- name: HasDisabledDockerHostEnvironments :one
+SELECT EXISTS (SELECT 1 FROM environments WHERE id <> '0' AND enabled = FALSE AND docker_host IS NOT NULL AND TRIM(docker_host) <> '')
+`
+
+func (q *Queries) HasDisabledDockerHostEnvironments(ctx context.Context) (bool, error) {
+	row := q.db.QueryRowContext(ctx, hasDisabledDockerHostEnvironments)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasDockerHostEnvironments = `-- name: HasDockerHostEnvironments :one
 SELECT EXISTS (SELECT 1 FROM environments WHERE id <> '0' AND docker_host IS NOT NULL AND TRIM(docker_host) <> '')
 `
@@ -684,6 +704,52 @@ SELECT id, api_url, status, enabled, last_seen, created_at, updated_at, access_t
 
 func (q *Queries) ListChildEnvironments(ctx context.Context, parentEnvironmentID *string) ([]Environment, error) {
 	rows, err := q.db.QueryContext(ctx, listChildEnvironments, parentEnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Environment
+	for rows.Next() {
+		var i Environment
+		if err := rows.Scan(
+			&i.ID,
+			&i.ApiURL,
+			&i.Status,
+			&i.Enabled,
+			&i.LastSeen,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.AccessToken,
+			&i.Name,
+			&i.ApiKeyID,
+			&i.Hidden,
+			&i.ParentEnvironmentID,
+			&i.SwarmNodeID,
+			&i.LastAgentTransport,
+			&i.EnrollmentRequestHash,
+			&i.DockerHost,
+			&i.SwarmManagerNodeID,
+			&i.PairedSwarmManagerID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDockerHostEnvironments = `-- name: ListDockerHostEnvironments :many
+SELECT id, api_url, status, enabled, last_seen, created_at, updated_at, access_token, name, api_key_id, hidden, parent_environment_id, swarm_node_id, last_agent_transport, enrollment_request_hash, docker_host, swarm_manager_node_id, paired_swarm_manager_id FROM environments WHERE id <> '0' AND docker_host IS NOT NULL AND TRIM(docker_host) <> '' ORDER BY id
+`
+
+func (q *Queries) ListDockerHostEnvironments(ctx context.Context) ([]Environment, error) {
+	rows, err := q.db.QueryContext(ctx, listDockerHostEnvironments)
 	if err != nil {
 		return nil, err
 	}
@@ -1448,9 +1514,19 @@ const updateEnvironment = `-- name: UpdateEnvironment :one
 UPDATE environments
 SET name = COALESCE($1, name),
     enabled = COALESCE($2, enabled),
-    status = COALESCE($3, status),
-    docker_host = CASE WHEN CAST($4 AS BOOLEAN) THEN $5 ELSE docker_host END,
-    updated_at = $6
+    status = COALESCE($3, CASE WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NULL THEN 'offline' WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL AND status = 'pending' THEN 'offline' ELSE status END),
+    docker_host = CASE WHEN CAST($4 AS BOOLEAN) THEN CAST($5 AS TEXT) ELSE docker_host END,
+    api_url = CASE
+      WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL THEN ''
+      WHEN CAST($6 AS TEXT) IS NOT NULL THEN
+        CASE WHEN CAST($6 AS TEXT) <> '' AND EXISTS (SELECT 1 FROM environments AS taken WHERE taken.id <> '0' AND taken.id <> $7 AND taken.api_url <> '' AND LOWER(taken.api_url) = LOWER(CAST($6 AS TEXT))) THEN CAST($6 AS TEXT) || '-' || $7 ELSE CAST($6 AS TEXT) END
+      ELSE api_url
+    END,
+    access_token = CASE WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL THEN NULL ELSE access_token END,
+    api_key_id = CASE WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL THEN NULL ELSE api_key_id END,
+    enrollment_request_hash = CASE WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL THEN NULL ELSE enrollment_request_hash END,
+    paired_swarm_manager_id = CASE WHEN CAST($4 AS BOOLEAN) AND CAST($5 AS TEXT) IS NOT NULL THEN NULL ELSE paired_swarm_manager_id END,
+    updated_at = $8
 WHERE id = $7
 RETURNING id, api_url, status, enabled, last_seen, created_at, updated_at, access_token, name, api_key_id, hidden, parent_environment_id, swarm_node_id, last_agent_transport, enrollment_request_hash, docker_host, swarm_manager_node_id, paired_swarm_manager_id
 `
@@ -1461,8 +1537,9 @@ type UpdateEnvironmentParams struct {
 	Status        *string
 	SetDockerHost bool
 	DockerHost    *string
-	UpdatedAt     *time.Time
+	ApiURL        *string
 	ID            string
+	UpdatedAt     *time.Time
 }
 
 func (q *Queries) UpdateEnvironment(ctx context.Context, arg UpdateEnvironmentParams) (Environment, error) {
@@ -1472,8 +1549,9 @@ func (q *Queries) UpdateEnvironment(ctx context.Context, arg UpdateEnvironmentPa
 		arg.Status,
 		arg.SetDockerHost,
 		arg.DockerHost,
-		arg.UpdatedAt,
+		arg.ApiURL,
 		arg.ID,
+		arg.UpdatedAt,
 	)
 	var i Environment
 	err := row.Scan(

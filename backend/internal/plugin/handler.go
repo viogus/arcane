@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"getarcane.dev/arcane/v3/internal/middleware"
+	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/types/v3"
@@ -61,11 +63,25 @@ func (h *handler) list(ctx context.Context, _ *ListInput) (*handlerutil.Out[[]ty
 		}
 		return &handlerutil.Out[[]types.PluginInfo]{Body: body}, nil
 	}
-	return handlerutil.OK(h.service.List()), nil
+	items := h.service.List()
+	if envcontext.IsDockerHostTarget(ctx) {
+		if ps, ok := middleware.PermissionsFromContext(ctx); ok && !ps.Allows(authz.PermPluginsList, types.LocalDockerEnvironmentID) {
+			items = slices.DeleteFunc(slices.Clone(items), func(item types.PluginInfo) bool {
+				return !item.Distributed
+			})
+		}
+	}
+	return handlerutil.OK(items), nil
 }
 
-func (h *handler) page(_ context.Context, input *PageInput) (*handlerutil.Out[string], error) {
-	html := h.service.lookup(input.PluginID).html
+func (h *handler) page(ctx context.Context, input *PageInput) (*handlerutil.Out[string], error) {
+	p := h.service.lookup(input.PluginID)
+	if envcontext.IsDockerHostTarget(ctx) && !p.info.Distributed {
+		if err := middleware.RequirePermissions(ctx, types.LocalDockerEnvironmentID, []string{authz.PermPluginsRead}); err != nil {
+			return nil, err
+		}
+	}
+	html := p.html
 	if html == "" {
 		return nil, handlerutil.APIError(errUnavailable)
 	}
@@ -85,6 +101,15 @@ func (h *handler) call(ctx context.Context, input *callInput) (*handlerutil.Out[
 	p := h.service.lookup(input.PluginID)
 	if reserved(p.info.Hooks, input.Method) {
 		return nil, handlerutil.APIError(errUnavailable)
+	}
+	if envcontext.IsDockerHostTarget(ctx) && !p.info.Distributed {
+		requiredPerms := []string{authz.PermPluginsExecute}
+		if slices.Contains(p.rbac.Permissions, input.Method) {
+			requiredPerms = append(requiredPerms, "plugin:"+input.PluginID+":"+input.Method)
+		}
+		if err := middleware.RequirePermissions(ctx, types.LocalDockerEnvironmentID, requiredPerms); err != nil {
+			return nil, err
+		}
 	}
 	if slices.Contains(p.rbac.Permissions, input.Method) {
 		if err := middleware.RequirePermissions(ctx, input.EnvironmentID, []string{"plugin:" + input.PluginID + ":" + input.Method}); err != nil {

@@ -1,8 +1,8 @@
 -- name: ListBackupPolicies :many
-SELECT * FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND environment_id = @environment_id ORDER BY created_at, id;
+SELECT * FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id')) ORDER BY created_at, id;
 
 -- name: LockBackupPolicies :many
-SELECT id, updated_at FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND environment_id = @environment_id ORDER BY created_at, id FOR UPDATE;
+SELECT id, updated_at FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id')) ORDER BY created_at, id FOR UPDATE;
 
 -- name: ListEnabledBackupPolicies :many
 SELECT * FROM backup_policies WHERE subject_kind = @subject_kind AND enabled = TRUE AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id'));
@@ -14,7 +14,7 @@ SELECT id FROM backup_policies WHERE subject_kind = @subject_kind AND (CAST(sqlc
 SELECT DISTINCT subject_id FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id <> '' AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id'));
 
 -- name: GetBackupPolicy :one
-SELECT * FROM backup_policies WHERE id = @id AND subject_kind = @subject_kind AND subject_id = @subject_id AND environment_id = @environment_id;
+SELECT * FROM backup_policies WHERE id = @id AND subject_kind = @subject_kind AND subject_id = @subject_id AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id'));
 
 -- name: GetEnabledBackupPolicy :one
 SELECT * FROM backup_policies WHERE id = @id AND enabled = TRUE;
@@ -23,7 +23,7 @@ SELECT * FROM backup_policies WHERE id = @id AND enabled = TRUE;
 SELECT schedule FROM backup_policies WHERE id = @id;
 
 -- name: HasEnabledBackupPolicy :one
-SELECT EXISTS (SELECT 1 FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND environment_id = @environment_id AND enabled = TRUE);
+SELECT EXISTS (SELECT 1 FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id')) AND enabled = TRUE);
 
 -- name: LockBackupPolicySubject :exec
 SELECT pg_advisory_xact_lock(hashtext('backup_policies.subject'), hashtext(@subject));
@@ -44,7 +44,10 @@ WHERE id = @id AND s3_destination_id = @s3_destination_id AND enabled = TRUE AND
 DELETE FROM backup_policies WHERE id IN (SELECT key FROM json_each(sqlc.narg('ids')));
 
 -- name: DeleteSubjectBackupPolicies :many
-DELETE FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND environment_id = @environment_id RETURNING id;
+DELETE FROM backup_policies WHERE subject_kind = @subject_kind AND subject_id = @subject_id AND (CAST(sqlc.narg('environment_id') AS TEXT) IS NULL OR environment_id = sqlc.narg('environment_id')) RETURNING id;
+
+-- name: DeleteEnvironmentBackupPolicies :exec
+DELETE FROM backup_policies WHERE environment_id = @environment_id;
 
 -- name: HasRecoveryKey :one
 SELECT EXISTS (SELECT 1 FROM system_backup_recovery_config WHERE id = @id AND encrypted_recovery_key <> '');

@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -76,13 +75,14 @@ type (
 		releaseLinks       *cache.Cache[string, string]
 		activityBatches    map[string][]activityInternal.AppendActivityMessageRequest
 		activityTimers     map[string]*time.Timer
+		changePending      map[string]struct{}
 		activityFlushLocks concurrency.KeyedMutex
 		activityFlushWG    sync.WaitGroup
 		notifyWG           sync.WaitGroup
 		notifyStopMu       sync.RWMutex
 		notifyMu           sync.Mutex
 		activityBatchMu    sync.Mutex
-		changePending      atomic.Bool
+		changeMu           sync.Mutex
 		activityStopped    bool
 		notifyStopped      bool
 	}
@@ -238,8 +238,12 @@ func (s *ImageUpdateService) Stop(ctx context.Context) error {
 	}
 	flushErr := concurrency.WaitGroup(ctx, &s.activityFlushWG)
 
-	if s.changePending.Swap(false) {
-		s.eventService.PublishChange("0", "image_update")
+	s.changeMu.Lock()
+	pendingEnvs := slices.Collect(maps.Keys(s.changePending))
+	clear(s.changePending)
+	s.changeMu.Unlock()
+	for _, envID := range pendingEnvs {
+		s.eventService.PublishChange(envID, "image_update")
 	}
 
 	s.notifyStopMu.Lock()
@@ -255,7 +259,7 @@ func (s *ImageUpdateService) composeBuildImageRefs(ctx context.Context) (map[str
 	}
 
 	// Copacetic-patched tags exist only locally, so treat them as local builds; patch history never fails a check.
-	patchedRefs, err := s.db.ListPatchedImageRefs(ctx)
+	patchedRefs, err := s.db.ListCompletedPatchRefs(ctx, envcontext.EnvironmentIDOrDefault(ctx))
 	if err != nil {
 		slog.DebugContext(ctx, "failed to load patched image references", "error", err)
 	}
@@ -372,9 +376,22 @@ func (s *ImageUpdateService) publishImageUpdateChange(ctx context.Context) {
 		s.eventService.PublishChange(environmentID, "image_update")
 		return
 	}
-	if s.changePending.CompareAndSwap(false, true) {
+	s.changeMu.Lock()
+	if s.changePending == nil {
+		s.changePending = make(map[string]struct{})
+	}
+	_, alreadyPending := s.changePending[environmentID]
+	if !alreadyPending {
+		s.changePending[environmentID] = struct{}{}
+	}
+	s.changeMu.Unlock()
+	if !alreadyPending {
 		time.AfterFunc(imageUpdateChangeInterval, func() {
-			if s.changePending.Swap(false) {
+			s.changeMu.Lock()
+			_, pending := s.changePending[environmentID]
+			delete(s.changePending, environmentID)
+			s.changeMu.Unlock()
+			if pending {
 				s.eventService.PublishChange(environmentID, "image_update")
 			}
 		})
@@ -2056,8 +2073,11 @@ func (s *ImageUpdateService) finalizeImageCheck(ctx context.Context, t flow.Task
 			slog.WarnContext(ctx, "failed to cleanup orphaned image update records after check", "error", cleanupErr.Error())
 		}
 	}
-	s.changePending.Store(false)
-	s.eventService.PublishChange(envcontext.EnvironmentIDOrDefault(ctx), "image_update")
+	envID := envcontext.EnvironmentIDOrDefault(ctx)
+	s.changeMu.Lock()
+	delete(s.changePending, envID)
+	s.changeMu.Unlock()
+	s.eventService.PublishChange(envID, "image_update")
 	s.notifyStopMu.RLock()
 	if s.notifyStopped {
 		s.notifyStopMu.RUnlock()

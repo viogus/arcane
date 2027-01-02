@@ -15,6 +15,7 @@ import (
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/pkg/paths"
 )
 
@@ -31,7 +32,28 @@ type (
 		projectPath string
 		tempDir     string
 	}
+
+	confinedLocalResourceLoader struct {
+		rootDir string
+	}
 )
+
+func (l *confinedLocalResourceLoader) Accept(ref string) bool {
+	trimmed := strings.TrimSpace(ref)
+	return trimmed != "" && !strings.Contains(trimmed, "://") && !strings.HasPrefix(trimmed, "git@")
+}
+
+func (l *confinedLocalResourceLoader) Load(_ context.Context, filePath string) (string, error) {
+	resolved, err := ValidateIncludePathForWrite(l.rootDir, filePath)
+	if err != nil {
+		return "", common.Classify(common.ErrForbidden, fmt.Errorf("compose resource %q must reside within the working directory: %w", filePath, err))
+	}
+	return resolved, nil
+}
+
+func (l *confinedLocalResourceLoader) Dir(localPath string) string {
+	return filepath.Dir(localPath)
+}
 
 func (l *MissingIncludeStubLoader) Accept(localPath string) bool {
 	_, ok := l.resolveMissingInclude(localPath).Get()

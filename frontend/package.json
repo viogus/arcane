@@ -1,6 +1,6 @@
 {
 	"name": "arcane-frontend",
-	"version": "3.6.0+cdf.1",
+	"version": "3.6.0+cdf.2",
 	"private": true,
 	"type": "module",
 	"imports": {

@@ -22,15 +22,18 @@ import (
 	"kit.getarcane.app/sys/crypto"
 
 	apikeyInternal "getarcane.dev/arcane/v3/internal/apikey"
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
 	databaseTesting "getarcane.dev/arcane/v3/internal/database/testing"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	"getarcane.dev/arcane/v3/internal/middleware"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	roleInternal "getarcane.dev/arcane/v3/internal/role"
 	sessionInternal "getarcane.dev/arcane/v3/internal/session"
 	userInternal "getarcane.dev/arcane/v3/internal/user"
 	"getarcane.dev/arcane/v3/pkg/agent"
+	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
@@ -1238,6 +1241,83 @@ func TestListerApplyRuntimeState_DisconnectedAgentKeepsTunnelHistory(t *testing.
 	assert.NotNil(t, env.AgentTunnelStats.LastDisconnectAt)
 	assert.Zero(t, env.AgentTunnelStats.BytesIn)
 	assert.False(t, kit.FromPtr(env.Connected))
+}
+
+func TestEnvironmentService_DockerHostRequiresGlobalAdminAndClearsAgentCredentialsOnSwitch(t *testing.T) {
+	db := databaseTesting.New(t)
+	tunnels := agent.NewTunnelRegistry()
+	service := NewEnvironmentService(EnvironmentServiceParams{
+		Tunnels:         tunnels,
+		DB:              db,
+		RemoteTransport: NewRemoteTransport(db, nil, tunnels),
+		EventService:    eventInternal.NewEventService(db, &config.Config{}, nil),
+		VariableSyncer:  &environmentTestVariableSyncer{},
+		Config:          &config.Config{LocalDockerEnabled: true},
+		Ctx:             t.Context(),
+		Scheduler:       &environmentTestScheduler{},
+	})
+
+	nonAdminCtx := context.WithValue(t.Context(), middleware.ContextKeyUserPermissions, &authz.PermissionSet{
+		Global: map[string]struct{}{authz.PermEnvironmentsCreate: {}, authz.PermEnvironmentsUpdate: {}},
+	})
+	_, err := service.CreateEnvironment(nonAdminCtx, &database.Environment{
+		Name:       "hijack",
+		DockerHost: new("tcp://10.0.0.25:2375"),
+		Enabled:    true,
+	}, nil, nil)
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	require.NoError(t, db.SaveApiKey(t.Context(), database.SaveApiKeyParams{
+		ID:        "ak-stale",
+		Name:      "stale-agent-key",
+		KeyHash:   "hash-stale",
+		KeyPrefix: "arc_stale",
+		CreatedAt: time.Now().UTC(),
+	}))
+	_, err = db.CreateEnvironment(t.Context(), database.CreateEnvironmentParams{
+		ID:          "agent-to-dh",
+		Name:        "Agent Before Switch",
+		ApiURL:      "agent://agent-before-switch",
+		Status:      string(EnvironmentStatusPending),
+		Enabled:     true,
+		AccessToken: new("stale-access-token"),
+		ApiKeyID:    new("ak-stale"),
+		CreatedAt:   time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	_, err = service.UpdateEnvironment(nonAdminCtx, database.UpdateEnvironmentParams{
+		ID:            "agent-to-dh",
+		SetDockerHost: true,
+		DockerHost:    new("tcp://10.0.0.25:2375"),
+	}, nil, nil)
+	require.ErrorIs(t, err, common.ErrForbidden)
+
+	updated, err := service.UpdateEnvironment(t.Context(), database.UpdateEnvironmentParams{
+		ID:            "agent-to-dh",
+		SetDockerHost: true,
+		DockerHost:    new("tcp://10.0.0.25:2375"),
+	}, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "tcp://10.0.0.25:2375", kit.FromPtr(updated.DockerHost))
+	assert.Empty(t, updated.ApiURL)
+	assert.Nil(t, updated.AccessToken)
+	assert.Nil(t, updated.ApiKeyID)
+	assert.Equal(t, string(EnvironmentStatusOffline), updated.Status)
+
+	_, err = db.GetApiKey(t.Context(), "ak-stale")
+	require.Error(t, err, "stale agent API key must be deleted when switching to dockerHost")
+
+	// Clearing dockerHost restores an agent:// URL and resets status to offline.
+	cleared, err := service.UpdateEnvironment(t.Context(), database.UpdateEnvironmentParams{
+		ID:            "agent-to-dh",
+		SetDockerHost: true,
+		DockerHost:    new(""),
+	}, nil, nil)
+	require.NoError(t, err)
+	assert.Nil(t, cleared.DockerHost)
+	assert.Equal(t, "agent://agent-before-switch", cleared.ApiURL)
+	assert.Equal(t, string(EnvironmentStatusOffline), cleared.Status)
 }
 
 func (s *environmentTestVariableSyncer) SyncEnvironment(context.Context, string) error {

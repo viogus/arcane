@@ -9,6 +9,7 @@ import (
 	scheduleutil "getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	systemInternal "getarcane.dev/arcane/v3/internal/system"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
 )
@@ -45,7 +46,7 @@ func (j *ScheduledPruneJob) Name() string {
 }
 
 func (j *ScheduledPruneJob) ShouldSchedule(ctx context.Context) bool {
-	return j.dockerService.LocalDockerEnabled() && j.settingsService.GetBoolSetting(ctx, "scheduledPruneEnabled")
+	return (j.dockerService.LocalDockerEnabled() || envcontext.IsDockerHostTarget(ctx)) && j.settingsService.GetBoolSetting(ctx, "scheduledPruneEnabled")
 }
 
 func (j *ScheduledPruneJob) Schedule(ctx context.Context) string {

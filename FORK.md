@@ -8,7 +8,7 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 
 | Branch | Tracks          | Notes                                                                          |
 | ------ | --------------- | ------------------------------------------------------------------------------ |
-| `main` | upstream 3.5.x  | Current line. Carries the fork features below.                                 |
+| `main` | upstream 3.6.x  | Current line. Carries the fork features below.                                 |
 | `2.x`  | upstream 2.17.x | Frozen maintenance line, the former `main`. Only versioned images are updated. |
 
 `main` moved to the v3 line once the v3 images were published; 2.x deployments stay on the
@@ -19,11 +19,11 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
 
 | Image                         | Tags                       |
 | ----------------------------- | -------------------------- |
-| `ghcr.io/viogus/arcane`       | `latest`, `3.6.0-cdf.1`, … |
-| `ghcr.io/viogus/arcane-agent` | `latest`, `3.6.0-cdf.1`, … |
+| `ghcr.io/viogus/arcane`       | `latest`, `3.6.0-cdf.2`, … |
+| `ghcr.io/viogus/arcane-agent` | `latest`, `3.6.0-cdf.2`, … |
 
-- `+` is not valid in a Docker tag, so a build labelled `3.6.0+cdf.1` is published as
-  `3.6.0-cdf.1`; the version embedded in the binary keeps the `+`.
+- `+` is not valid in a Docker tag, so a build labelled `3.6.0+cdf.2` is published as
+  `3.6.0-cdf.2`; the version embedded in the binary keeps the `+`.
 - Images are the **lean** variant: the same static binary on `scratch`, with the CA bundle
   and embedded zoneinfo (`time/tzdata`) inside the image. They are about 34 MB smaller than the
   distroless build. Note that because `scratch` ships no glibc/shared libraries, Arcane
@@ -32,7 +32,7 @@ upstream's and lives at [getarcane.app](https://getarcane.app).
   `.github/workflows/publish.yml` on GitHub-hosted runners:
 
   ```bash
-  gh workflow run publish.yml -f version=3.6.0+cdf.1 -f move_latest=true
+  gh workflow run publish.yml -f version=3.6.0+cdf.2 -f move_latest=true
   ```
 
   `--ref` defaults to `main`; pass `--ref 2.x` to build the frozen 2.x line.
@@ -86,8 +86,8 @@ A ready-to-edit version of that file, including the agent side, is in
 ## Upstream merges and migrations
 
 The fork owns migrations 00117 (`docker_host`), 00118 (`volume_backups.environment_id`),
-00119 (grants `projects:jobs:run`), 00121 (grants `projects:export`), and 00122
-(`image_updates.environment_id`). When upstream adds a migration numbered 00118 or later,
+00119 (grants `projects:jobs:run`), 00121 (grants `projects:export`), 00122
+(`image_updates.environment_id`), and 00179 (`restore_image_updates_indexes`). When upstream adds a migration numbered 00118 or later,
 renumber it past the fork's versions instead of moving an applied migration: upstream's 3.1.1
 `projects:jobs:run` grant became 00119, the 3.1.2 backup rewrite (upstream 00120
 `project_backups`, 00122 `backup_policies`, 00123 schedule move, 00124 `user_groups`) became

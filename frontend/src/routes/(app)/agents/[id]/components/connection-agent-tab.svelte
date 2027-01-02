@@ -64,13 +64,6 @@
 							{#if cert.commonName}
 								<div class="mt-1 font-mono text-xs break-all text-muted-foreground select-all">{cert.commonName}</div>
 							{/if}
-							{#if cert.daysRemaining !== undefined}
-								<div class="font-medium">
-									{cert.daysRemaining === 1
-										? m.environments_agent_mtls_certificate_days_remaining_one()
-										: m.environments_agent_mtls_certificate_days_remaining({ count: cert.daysRemaining })}
-								</div>
-							{/if}
 						</div>
 						{#if cert.expiresAt}
 							<div class="text-right text-xs">
@@ -81,7 +74,9 @@
 								</div>
 								{#if cert.daysRemaining !== undefined}
 									<div class="font-medium">
-										{m.environments_agent_mtls_certificate_days_remaining({ count: cert.daysRemaining })}
+										{cert.daysRemaining === 1
+											? m.environments_agent_mtls_certificate_days_remaining_one()
+											: m.environments_agent_mtls_certificate_days_remaining({ count: cert.daysRemaining })}
 									</div>
 								{/if}
 							</div>

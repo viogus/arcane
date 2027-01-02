@@ -183,12 +183,20 @@ func (h *StreamHandler) StreamClient(ctx context.Context, input *StreamClientInp
 		if !slices.ContainsFunc(activityPerms, func(perm string) bool {
 			return !ps.AllowsAny(perm)
 		}) {
-			producers = append(producers, forwardStreamChannel(
-				types.StreamChannelActivities, wrapActivity,
-				func(producerCtx context.Context, events chan<- types.ActivityStreamEvent) {
-					h.activity.RunRemoteStreamPollers(producerCtx, ps, input.Limit, events)
-				},
-			))
+			producers = append(producers,
+				forwardStreamChannel(
+					types.StreamChannelActivities, wrapActivity,
+					func(producerCtx context.Context, events chan<- types.ActivityStreamEvent) {
+						h.activity.RunDockerHostStreamProducers(producerCtx, ps, input.Limit, events)
+					},
+				),
+				forwardStreamChannel(
+					types.StreamChannelActivities, wrapActivity,
+					func(producerCtx context.Context, events chan<- types.ActivityStreamEvent) {
+						h.activity.RunRemoteStreamPollers(producerCtx, ps, input.Limit, events)
+					},
+				),
+			)
 		}
 	}
 

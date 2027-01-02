@@ -19,6 +19,8 @@ import (
 	"kit.getarcane.app/docker/compat"
 	"kit.getarcane.app/sys/cgroup"
 	"kit.getarcane.app/updater/labels"
+
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 )
 
 const (
@@ -95,6 +97,9 @@ func RunningInContainer() bool {
 }
 
 func FindArcaneContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client) string {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return ""
+	}
 	agentMode, _ := strconv.ParseBool(kit.TrimQuotes(os.Getenv("ARCANE_AGENT")))
 	return findArcaneContainerIDByLabel(ctx, dockerClient, agentMode)
 }
@@ -138,6 +143,9 @@ func findContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client
 }
 
 func InspectCurrentArcaneContainer(ctx context.Context, dockerClient *mobyClient.Client) (*mobyContainer.InspectResponse, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return nil, errors.New("current Arcane container does not run on Docker host target")
+	}
 	// Behind a network_mode sidecar, hostname and cgroup resolve the sidecar, so only a labeled hit is trusted (#3544, #3693).
 	var unlabeled *mobyContainer.InspectResponse
 	if target, err := CurrentContainerInspectTarget(cgroup.CurrentContainerID, os.Hostname); err == nil && target != "" {

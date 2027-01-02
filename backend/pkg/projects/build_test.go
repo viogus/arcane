@@ -22,6 +22,15 @@ func TestResolveBuildContext_AllowsRemoteGitContextWithoutGitSuffix(t *testing.T
 	assert.Equal(t, "https://git.sr.ht/~jordanreger/nws-alerts#main:docker/app", contextDir)
 }
 
+func TestResolveBuildContext_RejectsEscapeOutsideProjectDir(t *testing.T) {
+	for _, escape := range []string{"/app/data", "../other-project", "../../app/data"} {
+		_, err := ResolveBuildContext("/projects/demo", composeTypes.ServiceConfig{
+			Build: &composeTypes.BuildConfig{Context: escape},
+		}, "web")
+		require.Error(t, err, escape)
+	}
+}
+
 func TestPrepareServiceBuildRequest_MapsComposeFields(t *testing.T) {
 	proj := &composeTypes.Project{WorkingDir: "/tmp/project", Name: "demo"}
 

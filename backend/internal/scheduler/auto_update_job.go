@@ -8,6 +8,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	updaterInternal "getarcane.dev/arcane/v3/internal/updater"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 )
 
 const (
@@ -29,7 +30,7 @@ func NewAutoUpdateJob(
 			return schedule.Or(ctx, settingsService.GetStringSetting(ctx, "autoUpdateInterval"), autoUpdateDefaultSchedule, "auto-update")
 		},
 		ShouldRunFn: func(ctx context.Context) bool {
-			return dockerService.LocalDockerEnabled() && settingsService.GetBoolSetting(ctx, "autoUpdate") && settingsService.GetBoolSetting(ctx, "pollingEnabled")
+			return (dockerService.LocalDockerEnabled() || envcontext.IsDockerHostTarget(ctx)) && settingsService.GetBoolSetting(ctx, "autoUpdate") && settingsService.GetBoolSetting(ctx, "pollingEnabled")
 		},
 		FallbackFn:      updaterService.ReconcilePending,
 		ValidateRetryFn: updaterService.ValidateAutoUpdateRetry,

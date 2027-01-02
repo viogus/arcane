@@ -111,6 +111,40 @@ func NewEnvironmentProxyMiddleware(cfg EnvironmentProxyConfig) echo.MiddlewareFu
 	}
 }
 
+func isDisabledDockerHostBlockedPath(suffix string) bool {
+	parts := strings.Split(strings.Trim(suffix, "/"), "/")
+	isVolumePolicy := len(parts) == 4 && parts[0] == "volumes" && parts[1] != "" && parts[2] == "backups" && parts[3] == "policy"
+	isProjectTransfer := len(parts) >= 3 && parts[0] == "projects" && parts[1] != "" && parts[2] == "transfer"
+	isSwarm := len(parts) >= 1 && parts[0] == "swarm"
+	return isVolumePolicy || isProjectTransfer || isSwarm
+}
+
+func (m *EnvironmentMiddleware) handleManagerLocalPath(c *echo.Context, next echo.HandlerFunc, envID, suffix string) error {
+	req := c.Request()
+	ctx := req.Context()
+	// Manager-local routes still run in-process, but if the target is an enabled docker-host
+	// environment, attach its envcontext.Target so handlers and plugin hooks scope cleanly.
+	resolved, err := m.resolver(ctx, envID)
+	if err != nil {
+		return next(c)
+	}
+	dockerHost := strings.TrimSpace(resolved.DockerHost)
+	if dockerHost == "" {
+		return next(c)
+	}
+	if !resolved.Enabled {
+		if isDisabledDockerHostBlockedPath(suffix) {
+			return writeProxyError(c, http.StatusBadRequest, "Environment is disabled")
+		}
+		return next(c)
+	}
+	c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
+		EnvironmentID: envID,
+		DockerHost:    dockerHost,
+	})))
+	return next(c)
+}
+
 func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) error {
 	req := c.Request()
 	ctx := req.Context()
@@ -134,26 +168,7 @@ func (m *EnvironmentMiddleware) Handle(c *echo.Context, next echo.HandlerFunc) e
 		return next(c)
 	}
 	if IsManagerLocalPath(req.Method, suffix) {
-		// Manager-local routes still run in-process, but if the target is an enabled docker-host
-		// environment, attach its envcontext.Target so handlers and plugin hooks scope cleanly.
-		if resolved, err := m.resolver(ctx, envID); err == nil {
-			if dockerHost := strings.TrimSpace(resolved.DockerHost); dockerHost != "" {
-				if !resolved.Enabled {
-					parts := strings.Split(strings.Trim(suffix, "/"), "/")
-					isVolumePolicy := len(parts) == 4 && parts[0] == "volumes" && parts[1] != "" && parts[2] == "backups" && parts[3] == "policy"
-					isProjectTransfer := len(parts) >= 3 && parts[0] == "projects" && parts[1] != "" && parts[2] == "transfer"
-					if isVolumePolicy || isProjectTransfer {
-						return writeProxyError(c, http.StatusBadRequest, "Environment is disabled")
-					}
-					return next(c)
-				}
-				c.SetRequest(req.WithContext(envcontext.WithTarget(ctx, envcontext.Target{
-					EnvironmentID: envID,
-					DockerHost:    dockerHost,
-				})))
-			}
-		}
-		return next(c)
+		return m.handleManagerLocalPath(c, next, envID, suffix)
 	}
 	if escaped, found := strings.CutPrefix(req.URL.EscapedPath(), apiEnvironmentsPrefix+envID); found && strings.HasPrefix(escaped, "/") {
 		suffix = escaped

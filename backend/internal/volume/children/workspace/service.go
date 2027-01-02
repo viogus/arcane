@@ -38,6 +38,7 @@ import (
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/arcane/v3/pkg/workspace"
 	"getarcane.dev/types/v3"
@@ -175,8 +176,15 @@ func (s *Service) MaxFileSizeBytes(ctx context.Context) int64 {
 	return workspace.MaxFileSizeBytes(s.deps.Settings.GetIntSetting(ctx, "volumeWorkspaceMaxFileSizeMb"))
 }
 
+func volumeLockKey(ctx context.Context, volumeName string) string {
+	if envID := envcontext.EnvironmentIDOrDefault(ctx); envID != "" && envID != types.LocalDockerEnvironmentID {
+		return envID + "\x00" + volumeName
+	}
+	return volumeName
+}
+
 func (s *Service) GetVolumeWorkspace(ctx context.Context, volumeName, folderPath string) (*types.Workspace, error) {
-	defer s.deps.Locks.RLock(volumeName)()
+	defer s.deps.Locks.RLock(volumeLockKey(ctx, volumeName))()
 
 	totalStartedAt := time.Now()
 	defer func() {
@@ -267,7 +275,7 @@ func (s *Service) listVolumeWorkspaceFolder(ctx context.Context, containerID, re
 }
 
 func (s *Service) GetVolumeWorkspaceFile(ctx context.Context, volumeName, relativePath string) (*types.WorkspaceFileContent, error) {
-	defer s.deps.Locks.RLock(volumeName)()
+	defer s.deps.Locks.RLock(volumeLockKey(ctx, volumeName))()
 
 	if err := s.validateVolumeHelperSupport(ctx, volumeName); err != nil {
 		return nil, classifyVolumeWorkspaceHelperSupportError(err)
@@ -348,7 +356,7 @@ func readVolumeWorkspaceContent(reader io.ReadCloser, size int64) ([]byte, error
 }
 
 func (s *Service) DownloadVolumeWorkspaceFile(ctx context.Context, volumeName, relativePath string) (io.ReadCloser, int64, error) {
-	unlock := s.deps.Locks.RLock(volumeName)
+	unlock := s.deps.Locks.RLock(volumeLockKey(ctx, volumeName))
 	if err := s.validateVolumeHelperSupport(ctx, volumeName); err != nil {
 		unlock()
 		return nil, 0, classifyVolumeWorkspaceHelperSupportError(err)
@@ -528,7 +536,7 @@ func (s *Service) UpdateVolumeWorkspace(
 		return classifyVolumeWorkspaceHelperSupportError(err)
 	}
 	slog.DebugContext(ctx, "volume workspace inspection completed", "volume", volumeName, "duration", time.Since(inspectionStartedAt))
-	defer s.deps.Locks.Lock(volumeName)()
+	defer s.deps.Locks.Lock(volumeLockKey(ctx, volumeName))()
 
 	needsBackups := slices.ContainsFunc(manifest.FileChanges, func(change types.VolumeWorkspaceFileChange) bool {
 		return change.Operation == types.FileOpRestoreFile
@@ -615,7 +623,7 @@ for rel do rm -rf -- "/volume/$rel"; done`, "sh"}, volumeWorkspaceRollbackPaths(
 		ResourceName:  volumeName,
 		UserID:        user.ID,
 		Username:      user.Username,
-		EnvironmentID: "0",
+		EnvironmentID: envcontext.EnvironmentIDOrDefault(ctx),
 		Metadata:      metadata,
 	}); logErr != nil {
 		slog.WarnContext(ctx, "could not log volume workspace update event", "volume", volumeName, "error", logErr.Error())

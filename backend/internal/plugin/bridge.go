@@ -164,18 +164,32 @@ func restrict(ctx context.Context, grants []string) context.Context {
 		grants = authz.AllPermissions()
 	}
 	envID := envcontext.EnvironmentIDOrDefault(ctx)
+	isDockerHost := envcontext.IsDockerHostTarget(ctx) && envID != types.LocalDockerEnvironmentID
 	for _, grant := range grants {
 		switch {
 		case caller.Allows(grant, ""):
 			ps.AddGlobal(grant)
 		case authz.IsOrgLevel(grant):
 			continue
-		case caller.Allows(grant, envID):
-			ps.AddEnv(envID, grant)
-		case caller != nil:
-			for key, perms := range caller.PerResource[envID] {
-				if _, ok := perms[grant]; ok {
-					ps.AddResource(envID, key.Type, key.ID, grant)
+		default:
+			if caller.Allows(grant, envID) {
+				ps.AddEnv(envID, grant)
+			} else if caller != nil {
+				for key, perms := range caller.PerResource[envID] {
+					if _, ok := perms[grant]; ok {
+						ps.AddResource(envID, key.Type, key.ID, grant)
+					}
+				}
+			}
+			if isDockerHost {
+				if caller.Allows(grant, types.LocalDockerEnvironmentID) {
+					ps.AddEnv(types.LocalDockerEnvironmentID, grant)
+				} else if caller != nil {
+					for key, perms := range caller.PerResource[types.LocalDockerEnvironmentID] {
+						if _, ok := perms[grant]; ok {
+							ps.AddResource(types.LocalDockerEnvironmentID, key.Type, key.ID, grant)
+						}
+					}
 				}
 			}
 		}

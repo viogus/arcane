@@ -58,6 +58,8 @@ type (
 
 	GitCommitKey struct{}
 
+	skipGlobalEnvKey struct{}
+
 	envFileCacheEntry struct {
 		mtime        time.Time
 		values       EnvMap
@@ -208,9 +210,17 @@ func (l *EnvLoader) mergeComposeEnvFiles(ctx context.Context, envMap, injectionV
 	mergeComposeEnvFiles(ctx, l.workdir, envMap, parse, onMerged)
 }
 
+// WithoutGlobalEnv prevents LoadComposeProjectFromContent from merging the manager's global variables.
+func WithoutGlobalEnv(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipGlobalEnvKey{}, true)
+}
+
 // mergeGlobalEnv adds the global variables of projectsDir and in-memory runtime variables to envMap,
 // and to injectionVars except the arcane:noinject ones.
 func mergeGlobalEnv(ctx context.Context, projectsDir string, envMap, injectionVars EnvMap) {
+	if skip, _ := ctx.Value(skipGlobalEnvKey{}).(bool); skip {
+		return
+	}
 	mergeRuntimeGlobalEnv(ctx, envMap, injectionVars)
 	if strings.TrimSpace(projectsDir) == "" {
 		return

@@ -9,9 +9,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
-  checks: write
-  pull-requests: write
 
 concurrency:
   group: '${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}'
@@ -21,20 +18,18 @@ jobs:
   go-tests:
     name: Go Tests (${{ matrix.module.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.module.timeout }}
     strategy:
       fail-fast: false
       matrix:
         module:
           - name: backend
             path: backend
-            runner: depot-ubuntu-24.04-8
-            timeout: 30
+            timeout: 45
             gcc: true
             cgo_enabled: '1'
           - name: cli
             path: cli
-            runner: depot-ubuntu-latest
             timeout: 10
             gcc: false
             cgo_enabled: '1'
@@ -226,9 +221,6 @@ jobs:
     timeout-minutes: 45
     env:
       PLAYWRIGHT_DOCKER_IMAGE_REPOSITORY: mcr.microsoft.com/playwright
-    permissions:
-      contents: read
-      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -273,7 +265,7 @@ jobs:
 
       - name: Run Playwright E2E tests
         timeout-minutes: 35
-        run: vp -C packages/tests test run ${{ matrix.database.test_projects }}
+        run: vp -C packages/tests test run --maxWorkers=3 ${{ matrix.database.test_projects }}
         env:
           COMPOSE_FILE: ${{ matrix.database.compose_file }}
           E2E_BASE_URL: http://localhost:${{ matrix.database.port }}
@@ -295,9 +287,6 @@ jobs:
     name: CLI E2E Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

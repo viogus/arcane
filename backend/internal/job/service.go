@@ -36,6 +36,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/scheduler/schedule"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/logging"
 	"getarcane.dev/types/v3"
@@ -505,7 +506,8 @@ func (s *JobService) validateLocalJob(ctx context.Context, jobID string) error {
 		if s.cfg.AgentEnabled && metadata.ManagerOnly {
 			return errors.New("job is manager-only")
 		}
-		if !s.cfg.LocalDockerEnabled && requiresLocalDocker(jobID) {
+		isDockerHostFanOut := jobID == "image-polling" && !s.cfg.AgentEnabled
+		if !s.cfg.LocalDockerEnabled && !envcontext.IsDockerHostTarget(ctx) && !isDockerHostFanOut && requiresLocalDocker(jobID) {
 			return errors.New("job is disabled")
 		}
 		if metadata.EnabledKey != "" && !s.settings.GetBoolSetting(ctx, metadata.EnabledKey) {
@@ -571,12 +573,24 @@ func (s *JobService) executeRun(ctx context.Context, run types.SchedulerRun) (re
 	if err := s.authorizeRun(ctx, run); err != nil {
 		return types.SchedulerOutcome{Status: types.RunStatusFailed}, err
 	}
+	inProcessDockerHost := ""
 	if run.EnvironmentID != "0" {
-		return s.remote.Deliver(ctx, run)
+		if s.environment != nil {
+			inProcessDockerHost = s.environment.DockerHostForEnvironment(ctx, run.EnvironmentID)
+			if inProcessDockerHost == "" {
+				if env, envErr := s.environment.GetEnvironmentByID(ctx, run.EnvironmentID); envErr == nil && environmentInternal.IsDockerHost(env) {
+					return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Environment is disabled"}, nil
+				}
+			}
+		}
+		if inProcessDockerHost == "" {
+			return s.remote.Deliver(ctx, run)
+		}
 	}
-	if requiresLocalDocker(run.JobID) ||
-		strings.HasPrefix(run.JobID, "gitops-sync:") || strings.HasPrefix(run.JobID, "volume-backup:") || strings.HasPrefix(run.JobID, "system-backup:") {
-		status, err := s.environment.TestConnection(ctx, "0")
+	skipLocalDaemonPrecheck := run.EnvironmentID == "0" && run.JobID == "image-polling" && !s.cfg.LocalDockerEnabled && !s.cfg.AgentEnabled
+	if !skipLocalDaemonPrecheck && (inProcessDockerHost != "" || requiresLocalDocker(run.JobID) ||
+		strings.HasPrefix(run.JobID, "gitops-sync:") || strings.HasPrefix(run.JobID, "volume-backup:") || strings.HasPrefix(run.JobID, "system-backup:")) {
+		status, err := s.environment.TestConnection(ctx, run.EnvironmentID)
 		if errors.Is(err, common.ErrLocalDockerDisabled) {
 			// Waiting would retry forever; local Docker stays off until the manager restarts.
 			return types.SchedulerOutcome{Status: types.RunStatusCanceled, Message: "Local Docker is disabled"}, nil
@@ -656,7 +670,7 @@ func (s *JobService) reconcileRun(ctx context.Context, run types.SchedulerRun) (
 	if err := s.authorizeRun(ctx, run); err != nil {
 		return types.SchedulerOutcome{Status: types.RunStatusFailed}, err
 	}
-	if run.EnvironmentID != "0" {
+	if run.EnvironmentID != "0" && (s.environment == nil || s.environment.DockerHostForEnvironment(ctx, run.EnvironmentID) == "") {
 		return s.executeRun(ctx, run)
 	}
 	if job, ok := s.scheduler.GetJob(run.JobID); ok {

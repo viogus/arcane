@@ -133,6 +133,13 @@ func NewService(deps Dependencies) *Service {
 	return &Service{deps: deps}
 }
 
+func volumeLockKey(ctx context.Context, volumeName string) string {
+	if envID := envcontext.EnvironmentIDOrDefault(ctx); envID != "" && envID != types.LocalDockerEnvironmentID {
+		return envID + "\x00" + volumeName
+	}
+	return volumeName
+}
+
 func (s *Service) RestoreBackup(ctx context.Context, volumeName, backupID string, user types.Actor) error {
 	entry, err := s.deps.Run(ctx, backupID)
 	if err != nil {
@@ -147,7 +154,7 @@ func (s *Service) RestoreBackup(ctx context.Context, volumeName, backupID string
 	if s.deps.Engine.Disabled() {
 		return rustic.ErrDisabled
 	}
-	unlock := s.deps.Locks.Lock(volumeName)
+	unlock := s.deps.Locks.Lock(volumeLockKey(ctx, volumeName))
 	defer unlock()
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {
@@ -499,7 +506,7 @@ func (s *Service) RestoreBackupFiles(ctx context.Context, volumeName, backupID s
 	if s.deps.Engine.Disabled() {
 		return rustic.ErrDisabled
 	}
-	unlock := s.deps.Locks.Lock(volumeName)
+	unlock := s.deps.Locks.Lock(volumeLockKey(ctx, volumeName))
 	defer unlock()
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {
@@ -660,7 +667,7 @@ func (s *Service) UploadAndRestore(ctx context.Context, volumeName, uploadID str
 	}
 	slog.DebugContext(ctx, "volume service: upload and restore", "volume", volumeName, "uploadId", uploadID, "user", user.ID)
 
-	unlock := s.deps.Locks.Lock(volumeName)
+	unlock := s.deps.Locks.Lock(volumeLockKey(ctx, volumeName))
 	defer unlock()
 	dockerClient, err := s.deps.Docker.GetClient(ctx)
 	if err != nil {

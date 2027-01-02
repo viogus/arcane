@@ -18,6 +18,7 @@ import (
 	"kit.getarcane.app/docker"
 	"kit.getarcane.app/fs"
 
+	"getarcane.dev/arcane/v3/pkg/envcontext"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 )
@@ -98,6 +99,9 @@ func trustBundle(ctx context.Context) []byte {
 }
 
 func TrustMounts(ctx context.Context, dockerClient *mobyClient.Client, directory string, arcaneMounts []mobyContainer.MountPoint) ([]mobyMount.Mount, error) {
+	if envcontext.IsDockerHostTarget(ctx) {
+		return nil, nil
+	}
 	bundle := trustBundle(ctx)
 	if len(bundle) == 0 {
 		return nil, nil

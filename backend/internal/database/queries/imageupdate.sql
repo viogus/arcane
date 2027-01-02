@@ -133,5 +133,5 @@ DELETE FROM image_updates WHERE environment_id = @environment_id AND container_i
 -- name: DeleteProjectImageUpdates :exec
 DELETE FROM image_updates WHERE environment_id = @environment_id AND project_id = @project_id;
 
--- name: ListPatchedImageRefs :many
-SELECT DISTINCT patched_ref FROM image_patches WHERE status = 'completed';
+-- name: DeleteEnvironmentImageUpdates :exec
+DELETE FROM image_updates WHERE environment_id = @environment_id;

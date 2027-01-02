@@ -25,26 +25,36 @@ import (
 func (s *Service) automationTargets(ctx context.Context, envID string, scanned []Target) ([]Target, error) {
 	cfg := s.settingsService.GetSettingsConfig()
 	refresh, deploy := cfg.ImageAutoPatchRefresh.IsTrue(), cfg.ImageAutoPatchDeploy.IsTrue()
-	if !refresh && !deploy {
-		return scanned, nil
-	}
 	images, err := s.dockerService.ListImages(ctx)
 	if err != nil {
 		return nil, err
 	}
+	presentIDs := make(map[string]struct{}, len(images))
 	local := make(map[string]string)
 	for _, image := range images {
+		presentIDs[image.ID] = struct{}{}
 		for _, tag := range image.RepoTags {
 			if !refs.IsImmutableReference(tag) {
 				local[refs.NormalizeImageUpdateRef(tag)] = image.ID
 			}
 		}
 	}
+	filtered := make([]Target, 0, len(scanned))
+	for _, item := range scanned {
+		_, hasID := presentIDs[item.ImageID]
+		_, hasTag := local[refs.NormalizeImageUpdateRef(item.ImageName)]
+		if hasID || hasTag {
+			filtered = append(filtered, item)
+		}
+	}
+	if !refresh && !deploy {
+		return filtered, nil
+	}
 	history, err := s.db.ListLatestPatchesByRef(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("load patch sources: %w", err)
 	}
-	return planTargets(scanned, history, local, cfg.ImageAutoPatchSources.Value, refresh, deploy), nil
+	return planTargets(filtered, history, local, cfg.ImageAutoPatchSources.Value, refresh, deploy), nil
 }
 
 func planTargets(scanned []Target, history []database.ImagePatch, local map[string]string, sources string, refresh, deploy bool) []Target {

@@ -220,3 +220,32 @@ services:
 	require.Equal(t, "=3.20.1", project.Services["child"].Labels[updaterlabels.LabelUpdateConstraint])
 	require.Equal(t, "true", project.Services["child"].Labels[updaterlabels.LabelUpdater])
 }
+
+func TestLoadComposeProjectFromContent_ConfinesFileReferencesAndHonorsWithoutGlobalEnv(t *testing.T) {
+	workingDir := t.TempDir()
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "victim.env")
+	require.NoError(t, os.WriteFile(secretFile, []byte("SECRET_KEY=leaked\n"), 0o600))
+
+	_, err := LoadComposeProjectFromContent(t.Context(), types.ComposeContentOptions{
+		ProjectName:    "stack",
+		WorkingDir:     workingDir,
+		ComposeContent: "services:\n  app:\n    image: alpine\n    env_file:\n      - " + secretFile + "\n",
+	})
+	require.Error(t, err, "env_file outside workingDir must be rejected")
+
+	SetRuntimeGlobalEnv([]types.EnvVariable{{Key: "GLOBAL_SECRET", Value: "top-secret", InMemory: true}}, nil)
+	t.Cleanup(func() { SetRuntimeGlobalEnv(nil, nil) })
+
+	project, err := LoadComposeProjectFromContent(WithoutGlobalEnv(t.Context()), types.ComposeContentOptions{
+		ProjectName:    "stack",
+		WorkingDir:     workingDir,
+		ComposeContent: "services:\n  app:\n    image: alpine\n    environment:\n      LEAK: \"${GLOBAL_SECRET:-empty}\"\n",
+	})
+	require.NoError(t, err)
+	val := project.Services["app"].Environment["LEAK"]
+	require.NotNil(t, val)
+	require.Equal(t, "empty", *val)
+	_, injected := project.Services["app"].Environment["GLOBAL_SECRET"]
+	require.False(t, injected)
+}
